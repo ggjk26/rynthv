@@ -1,10 +1,10 @@
 //! Portable resource locations and the selected voice relative to its library.
 
+mod file;
+
 use super::voice::{VoiceCatalog, VoiceResources};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -210,73 +210,6 @@ impl SynthesisSettings {
 
     pub fn path() -> Result<PathBuf, String> {
         crate::platform::config_directory().map(|path| path.join("synthesis.json"))
-    }
-
-    pub fn load() -> Result<Self, String> {
-        let path = Self::path()?;
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|error| format!("无法读取合成设置 {}：{error}", path.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(format!("无法读取合成设置 {}：{error}", path.display())),
-        }
-    }
-
-    /// Explicit recovery for unreadable synthesis.json files. Do not silently
-    /// discard a user's configured voicebank paths on application startup.
-    /// Keep the original file intact under a unique backup name.
-    pub fn backup_and_reset_invalid() -> Result<PathBuf, String> {
-        let path = Self::path()?;
-        if Self::load().is_ok() {
-            return Err("当前合成设置可正常读取，无需重置。".to_owned());
-        }
-        let backup = path.with_file_name(format!(
-            "synthesis-{}.json.bak",
-            uuid::Uuid::new_v4()
-        ));
-        fs::rename(&path, &backup).map_err(|error| {
-            format!(
-                "无法备份原合成设置 {}：{error}",
-                path.display()
-            )
-        })?;
-        match Self::default().save() {
-            Ok(()) => Ok(backup),
-            Err(error) => match fs::rename(&backup, &path) {
-                Ok(()) => Err(format!("无法重置合成设置：{error}；原配置已恢复。")),
-                Err(restore_error) => Err(format!(
-                    "无法重置合成设置：{error}；恢复失败：{restore_error}。原配置备份位置：{}",
-                    backup.display()
-                )),
-            },
-        }
-    }
-
-    pub fn save(&self) -> Result<(), String> {
-        let path = Self::path()?;
-        // A malformed existing file needs explicit repair, not replacement by
-        // defaults from a startup that could not deserialize it.
-        Self::load()?;
-        let parent = path.parent().expect("settings path has a parent");
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("无法创建合成设置目录 {}：{error}", parent.display()))?;
-        let bytes = serde_json::to_vec_pretty(self)
-            .map_err(|error| format!("无法序列化合成设置：{error}"))?;
-        let temporary = parent.join(format!("synthesis-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> std::io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temporary, &path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result.map_err(|error| format!("无法保存合成设置 {}：{error}", path.display()))
     }
 
     pub fn selected_directory(&self) -> Result<PathBuf, String> {

@@ -154,7 +154,12 @@ impl Args {
         } else {
             None
         };
-        let settings = SynthesisSettings::load();
+        let settings = SynthesisSettings::load().map(|(settings, backup)| {
+            if let Some(backup) = backup {
+                eprintln!("已用内置配置恢复合成设置。原文件备份在 {}", backup.display());
+            }
+            settings
+        });
         let voice = match values.remove("--voice") {
             Some(path) => PathBuf::from(path),
             None => settings.as_ref().map_err(Clone::clone)?.selected_directory()?,

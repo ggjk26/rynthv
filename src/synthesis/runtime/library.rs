@@ -21,6 +21,7 @@ pub struct VoiceLibrary {
     flat_probe_result: Option<(PathBuf, Result<FlatPreflight, String>)>,
     catalog_error: Option<String>,
     settings_error: Option<String>,
+    settings_backup: Option<PathBuf>,
     invalid_settings: bool,
 }
 
@@ -99,9 +100,9 @@ fn scan_roots(settings: &SynthesisSettings) -> LibraryScan {
 
 impl VoiceLibrary {
     pub(super) fn new(repaint: eframe::egui::Context) -> Self {
-        let (settings, settings_error) = match SynthesisSettings::load() {
-            Ok(settings) => (settings, None),
-            Err(error) => (SynthesisSettings::default(), Some(error)),
+        let (settings, settings_backup, settings_error) = match SynthesisSettings::load() {
+            Ok((settings, backup)) => (settings, backup, None),
+            Err(error) => (SynthesisSettings::default(), None, Some(error)),
         };
         let invalid_settings = settings_error.is_some();
         let mut library = Self {
@@ -112,6 +113,7 @@ impl VoiceLibrary {
             flat_probe_result: None,
             catalog_error: None,
             settings_error,
+            settings_backup,
             invalid_settings,
         };
         if !invalid_settings {
@@ -195,16 +197,8 @@ impl VoiceLibrary {
         self.invalid_settings
     }
 
-    fn recover_invalid_settings(&mut self) -> Result<PathBuf, String> {
-        if !self.invalid_settings {
-            return Err("当前合成设置无需恢复。".into());
-        }
-        let backup = SynthesisSettings::backup_and_reset_invalid()?;
-        self.settings = SynthesisSettings::default();
-        self.invalid_settings = false;
-        self.settings_error = None;
-        self.catalog_error = None;
-        Ok(backup)
+    pub fn settings_backup(&self) -> Option<&Path> {
+        self.settings_backup.as_deref()
     }
 
     fn update(&mut self, settings: SynthesisSettings) -> bool {
@@ -304,16 +298,6 @@ impl Runtime {
         self.library.start_flat_probe(path.to_owned(), self.repaint.clone())
     }
 
-    /// Reset malformed resource settings only after explicit UI confirmation.
-    /// The original configuration remains available in a timestamp-independent
-    /// unique backup for manual path recovery.
-    pub fn recover_invalid_voice_settings(&mut self) -> Result<PathBuf, String> {
-        let backup = self.library.recover_invalid_settings()?;
-        self.clear_voices();
-        self.library.rescan(self.repaint.clone());
-        Ok(backup)
-    }
-
     /// Explicitly apply the detected native Windows voicebank roots.
     /// Do not retain stale legacy roots which would scan old folders too.
     pub fn use_installed_voice_roots(&mut self) -> Result<usize, String> {
@@ -353,7 +337,7 @@ impl Runtime {
         path: Option<PathBuf>,
     ) -> Result<(), String> {
         if self.library.invalid_settings() {
-            return Err("合成配置无法读取，请先备份并恢复 synthesis.json。".into());
+            return Err("合成配置无法读取或自动恢复，请检查 synthesis.json 及其目录的权限。".into());
         }
         if let Some(path) = &path {
             if !path.is_file() {
@@ -404,7 +388,7 @@ impl Runtime {
         path: Option<PathBuf>,
     ) -> Result<(), String> {
         if self.library.invalid_settings() {
-            return Err("声库设置文件无法读取；请先备份并重置损坏的 synthesis.json。".into());
+            return Err("声库配置无法读取或自动恢复，请检查 synthesis.json 及其目录的权限。".into());
         }
         if let Some(path) = &path {
             let metadata = std::fs::metadata(path).map_err(|error| {

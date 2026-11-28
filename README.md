@@ -72,6 +72,8 @@ Linux 可使用 `./target/release/rynthv --graphics=vulkan`。如需同时打开
 
 ## 声库与配置
 
+启动时如果 `synthesis.json` 损坏，RynthV 会先在同一目录保留 `synthesis-*.json.bak`，再写入内置通用配置。恢复后可在声库目录设置中查看备份路径并重新选择本机目录。
+
 首次使用需要在设置中指定声库目录。**普通话（常用字、拼音）、日语（假名、罗马音）和英语（CMUdict）已有内置发音表**，不再强制要求指定外部 `clf-data` 路径。外部词典目录仍可手动指定，供其他语言使用，或覆盖内置资源。工程中的自定义发音词典和音符显式音素仍优先于自动推导。
 
 普通话内置常用字读音取自 `mozillazg/pinyin-data` 的《通用规范汉字表》数据（MIT 许可，参见 `licenses/pinyin-data-MIT.txt`）；部分多音词可在工程词典里指定准确读音。英文词典来自 CMU Pronouncing Dictionary，保留未编号的主读音，许可证见 licenses/cmudict-license.txt。日语内置资源支持常见假名及罗马音，但**不包含汉字自动注音**，需要外部 EDICT 或显式音素。内置音素映射尚需用实际声库核对，遇到未覆盖音素会报错而非静默替代。
