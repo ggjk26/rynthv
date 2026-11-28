@@ -7,6 +7,7 @@ mod nofs;
 mod resource;
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -56,17 +57,40 @@ pub struct VoiceCatalog {
 }
 
 impl VoiceCatalog {
+    pub(crate) fn deduplicate_locations(&mut self) {
+        // Prefer the usable route when the same file is reached through
+        // overlapping roots or filesystem aliases.
+        self.entries.sort_by_key(|entry| !entry.availability.is_loadable());
+        let mut locations = BTreeSet::new();
+        self.entries.retain(|entry| {
+            let physical = fs::canonicalize(&entry.directory)
+                .unwrap_or_else(|_| entry.directory.clone());
+            locations.insert((entry.selection(), physical))
+        });
+    }
+
     /// Discover supported DNNI revisions and original SV1 AI NOFS files without
     /// reading weights. A root can also be one SV1 voice folder or NOFS file.
     pub fn scan(root: &Path) -> Result<Self> {
         Self::scan_with_models(root, None)
     }
 
-    /// Optional separate Flat model directory is for diagnostics, not synthesis.
+    /// Optionally locate the models referenced by Flat NOFS-JSON voices.
     pub fn scan_with_models(root: &Path, flat_models: Option<&Path>) -> Result<Self> {
+        Self::scan_with_resources(root, flat_models, None, None)
+    }
+
+    /// Distinguish external SV2 Duration and Flat Timing references. Neither
+    /// file type is assumed to be compatible with the other model generation.
+    pub fn scan_with_resources(
+        root: &Path,
+        flat_models: Option<&Path>,
+        sv2_duration: Option<&Path>,
+        flat_timing: Option<&Path>,
+    ) -> Result<Self> {
         let mut catalog = Self::default();
         if super::nofs::is_file(root) {
-            match entry_nofs(root, flat_models) {
+            match entry_nofs(root, flat_models, flat_timing) {
                 Ok(entry) => catalog.entries.push(entry),
                 Err(error) => catalog.warnings.push(format!(
                     "声库文件 {} 解析失败：{error}", root.display()
@@ -75,7 +99,7 @@ impl VoiceCatalog {
             return Ok(catalog);
         }
         for path in super::nofs::paths(root)? {
-            match entry_nofs(&path, flat_models) {
+            match entry_nofs(&path, flat_models, flat_timing) {
                 Ok(entry) => catalog.entries.push(entry),
                 Err(error) => catalog.warnings.push(format!(
                     "声库文件 {} 解析失败：{error}", path.display()
@@ -86,8 +110,12 @@ impl VoiceCatalog {
         // Also accept a standalone, human-named folder containing DNNI
         // models (common in manually extracted voicebank collections).
         // Official UUID/revision installations remain handled below.
-        if let Some(entry) = dnni::scan_named(root, &metadata)? {
-            catalog.entries.push(entry);
+        match dnni::scan_named(root, &metadata, sv2_duration) {
+            Ok(Some(entry)) => catalog.entries.push(entry),
+            Ok(None) => {}
+            Err(error) => catalog.warnings.push(format!(
+                "无法检查独立声库目录 {}：{error}", root.display()
+            )),
         }
         for database in fs::read_dir(root)? {
             let database = match database {
@@ -110,13 +138,13 @@ impl VoiceCatalog {
                 }
             }
             if let Ok(database_id) = uuid::Uuid::parse_str(&database.file_name().to_string_lossy()) {
-                if let Err(error) = dnni::scan(&database.path(), database_id, &mut catalog, &metadata) {
+                if let Err(error) = dnni::scan(&database.path(), database_id, &mut catalog, &metadata, sv2_duration) {
                     catalog.warnings.push(format!(
                         "声库 {} 的模型版本扫描失败：{error}", database.path().display()
                     ));
                 }
             } else {
-                match dnni::scan_named(&database.path(), &metadata) {
+                match dnni::scan_named(&database.path(), &metadata, sv2_duration) {
                     Ok(Some(entry)) => catalog.entries.push(entry),
                     Ok(None) => {}
                     Err(error) => catalog.warnings.push(format!(
@@ -127,7 +155,7 @@ impl VoiceCatalog {
             match super::nofs::paths(&database.path()) {
                 Ok(paths) => {
                     for path in paths {
-                        match entry_nofs(&path, flat_models) {
+                        match entry_nofs(&path, flat_models, flat_timing) {
                             Ok(entry) => catalog.entries.push(entry),
                             Err(error) => catalog.warnings.push(format!(
                                 "声库文件 {} 解析失败：{error}", path.display()
@@ -171,7 +199,7 @@ impl VoiceCatalog {
                         match super::nofs::paths(&revision.path()) {
                             Ok(paths) => {
                                 for path in paths {
-                                    match entry_nofs(&path, flat_models) {
+                                    match entry_nofs(&path, flat_models, flat_timing) {
                                         Ok(entry) => catalog.entries.push(entry),
                                         Err(error) => catalog.warnings.push(format!(
                                             "声库文件 {} 解析失败：{error}", path.display()
@@ -192,6 +220,7 @@ impl VoiceCatalog {
                 )),
             }
         }
+        catalog.deduplicate_locations();
         let mut counts = std::collections::BTreeMap::new();
         for entry in &catalog.entries {
             *counts
@@ -216,9 +245,13 @@ impl VoiceCatalog {
 }
 
 
-fn entry_nofs(path: &Path, models: Option<&Path>) -> Result<VoiceCatalogEntry> {
+fn entry_nofs(
+    path: &Path,
+    models: Option<&Path>,
+    flat_timing: Option<&Path>,
+) -> Result<VoiceCatalogEntry> {
     if flat::is_flat(path) || flat::is_flat_package(path) {
-        flat::entry(path, models)
+        flat::entry(path, models, flat_timing)
     } else {
         nofs::entry(path)
     }

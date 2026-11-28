@@ -1,10 +1,10 @@
 //! Portable resource locations and the selected voice relative to its library.
 
-use super::voice::VoiceCatalog;
+mod file;
+
+use super::voice::{VoiceAvailability, VoiceCatalog, VoiceResources};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -15,6 +15,22 @@ pub struct VoiceSelection {
     pub revision: u32,
 }
 
+/// Distinct installation roots. SV1 and SV2 must not be inferred from the
+/// same Synthesizer V installation folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurationModelSlot {
+    Sv2,
+    Flat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceDirectory {
+    Sv1,
+    Sv2,
+    Flat,
+    FlatModels,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SynthesisSettings {
@@ -22,6 +38,12 @@ pub struct SynthesisSettings {
     pub sv1_databases: Option<PathBuf>,
     pub flat_databases: Option<PathBuf>,
     pub flat_models: Option<PathBuf>,
+    /// External DNNI v3 graph used only when an SV2 voice lacks Duration.
+    #[serde(default)]
+    pub sv2_duration_model: Option<PathBuf>,
+    /// Explicit Flat Timing Model .dnni, matched by the NOFS-JSON model ID.
+    #[serde(default)]
+    pub flat_timing_model: Option<PathBuf>,
     pub dictionaries: Option<PathBuf>,
     pub selected_voice: Option<VoiceSelection>,
     /// Older and third-party RynthV builds stored voicebank locations under
@@ -29,6 +51,16 @@ pub struct SynthesisSettings {
     /// JSON so updating another preference never discards those locations.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_legacy_roots")]
     pub roots: Option<serde_json::Value>,
+}
+
+impl SynthesisSettings {
+    pub fn voice_resources(&self) -> VoiceResources {
+        VoiceResources {
+            sv2_duration: self.sv2_duration_model.clone(),
+            flat_models: self.flat_models.clone(),
+            flat_timing: self.flat_timing_model.clone(),
+        }
+    }
 }
 
 /// Collect paths from both the old single-root and multi-root configuration
@@ -159,6 +191,7 @@ impl SynthesisSettings {
                 (&mut settings.databases, documents.join("Dreamtonics/Synthesizer V Studio 2/databases")),
                 (&mut settings.sv1_databases, documents.join("Dreamtonics/Synthesizer V Studio/databases")),
                 (&mut settings.flat_databases, documents.join("OPSV/Dreamtonics/Synthesizer V Studio/databases")),
+                (&mut settings.flat_models, documents.join("OPSV/Dreamtonics/Synthesizer V Studio/models")),
             ] {
                 if candidate.is_dir() {
                     *destination = Some(candidate);
@@ -179,74 +212,7 @@ impl SynthesisSettings {
         crate::platform::config_directory().map(|path| path.join("synthesis.json"))
     }
 
-    pub fn load() -> Result<Self, String> {
-        let path = Self::path()?;
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|error| format!("无法读取合成设置 {}：{error}", path.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(format!("无法读取合成设置 {}：{error}", path.display())),
-        }
-    }
-
-    /// Explicit recovery for unreadable synthesis.json files. Do not silently
-    /// discard a user's configured voicebank paths on application startup.
-    /// Keep the original file intact under a unique backup name.
-    pub fn backup_and_reset_invalid() -> Result<PathBuf, String> {
-        let path = Self::path()?;
-        if Self::load().is_ok() {
-            return Err("当前合成设置可正常读取，无需重置。".to_owned());
-        }
-        let backup = path.with_file_name(format!(
-            "synthesis-{}.json.bak",
-            uuid::Uuid::new_v4()
-        ));
-        fs::rename(&path, &backup).map_err(|error| {
-            format!(
-                "无法备份原合成设置 {}：{error}",
-                path.display()
-            )
-        })?;
-        match Self::default().save() {
-            Ok(()) => Ok(backup),
-            Err(error) => match fs::rename(&backup, &path) {
-                Ok(()) => Err(format!("无法重置合成设置：{error}；原配置已恢复。")),
-                Err(restore_error) => Err(format!(
-                    "无法重置合成设置：{error}；恢复失败：{restore_error}。原配置备份位置：{}",
-                    backup.display()
-                )),
-            },
-        }
-    }
-
-    pub fn save(&self) -> Result<(), String> {
-        let path = Self::path()?;
-        // A malformed existing file needs explicit repair, not replacement by
-        // defaults from a startup that could not deserialize it.
-        Self::load()?;
-        let parent = path.parent().expect("settings path has a parent");
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("无法创建合成设置目录 {}：{error}", parent.display()))?;
-        let bytes = serde_json::to_vec_pretty(self)
-            .map_err(|error| format!("无法序列化合成设置：{error}"))?;
-        let temporary = parent.join(format!("synthesis-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> std::io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temporary, &path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result.map_err(|error| format!("无法保存合成设置 {}：{error}", path.display()))
-    }
-
-    pub fn selected_directory(&self) -> Result<PathBuf, String> {
+    pub fn selected_directory(&self, resources: &VoiceResources) -> Result<PathBuf, String> {
         if !self.has_databases() {
             return Err("尚未设置声库目录。".to_owned());
         }
@@ -254,24 +220,32 @@ impl SynthesisSettings {
             .selected_voice
             .as_ref()
             .ok_or_else(|| "尚未选择声库。".to_owned())?;
-        let mut directories = Vec::new();
+        let mut matches = VoiceCatalog::default();
         let mut errors = Vec::new();
         for (label, root) in self.database_roots() {
-            match VoiceCatalog::scan_with_models(root, self.flat_models.as_deref()) {
-                Ok(catalog) => {
-                    directories.extend(catalog.entries.into_iter().filter_map(|entry| {
-                        (entry.database_id == selected.database_id
-                            && entry.revision == selected.revision)
-                            .then_some(entry.directory)
-                    }))
-                }
+            match VoiceCatalog::scan_with_resources(
+                root,
+                resources.flat_models.as_deref(),
+                resources.sv2_duration.as_deref(),
+                resources.flat_timing.as_deref(),
+            ) {
+                Ok(catalog) => matches.entries.extend(
+                    catalog.entries.into_iter().filter(|entry| entry.selection() == *selected)
+                ),
                 Err(error) => errors.push(format!("{label} {}：{error}", root.display())),
             }
         }
-        directories.sort();
-        directories.dedup();
-        match directories.len() {
-            1 => Ok(directories.pop().expect("one selected directory")),
+        matches.deduplicate_locations();
+        match matches.entries.len() {
+            1 => {
+                let entry = matches.entries.pop().expect("one selected entry");
+                match entry.availability {
+                    VoiceAvailability::Loadable => Ok(entry.directory),
+                    VoiceAvailability::Unsupported(reason) => {
+                        Err(format!("歌声 {} 不可用：{reason}", entry.display_name))
+                    }
+                }
+            }
             0 => {
                 let mut message = format!(
                     "声库 {}/{} 不在已配置的声库目录中。",
