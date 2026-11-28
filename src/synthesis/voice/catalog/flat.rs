@@ -25,9 +25,13 @@ pub(in crate::synthesis::voice) fn is_flat(path: &Path) -> bool {
         .find(|byte| !byte.is_ascii_whitespace()) == Some(b'{')
 }
 
-/// Flat info.nofs is a Flat container even if its package manifest is absent.
+/// A native binary NOFS signature takes precedence over the package filename.
 pub(in crate::synthesis::voice) fn is_flat_package(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("info.nofs"))
+        && !File::open(path).is_ok_and(|mut file| {
+            let mut header = [0; 8];
+            file.read_exact(&mut header).is_ok() && header == super::super::nofs::MAGIC
+        })
 }
 
 pub(super) fn entry(
@@ -99,10 +103,8 @@ pub(super) fn entry(
                     .map(|model| {
                         let status = if model.resolved_path(timing_override).is_some() {
                             "已找到文件"
-                        } else if model_root.is_some() {
-                            "未找到文件"
                         } else {
-                            "未检查：未配置模型目录"
+                            "未找到文件"
                         };
                         format!("{}：{}（{status}）", model.role, model.id)
                     })

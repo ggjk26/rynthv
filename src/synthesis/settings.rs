@@ -2,7 +2,7 @@
 
 mod file;
 
-use super::voice::{VoiceCatalog, VoiceResources};
+use super::voice::{VoiceAvailability, VoiceCatalog, VoiceResources};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -212,7 +212,7 @@ impl SynthesisSettings {
         crate::platform::config_directory().map(|path| path.join("synthesis.json"))
     }
 
-    pub fn selected_directory(&self) -> Result<PathBuf, String> {
+    pub fn selected_directory(&self, resources: &VoiceResources) -> Result<PathBuf, String> {
         if !self.has_databases() {
             return Err("尚未设置声库目录。".to_owned());
         }
@@ -220,24 +220,32 @@ impl SynthesisSettings {
             .selected_voice
             .as_ref()
             .ok_or_else(|| "尚未选择声库。".to_owned())?;
-        let mut directories = Vec::new();
+        let mut matches = VoiceCatalog::default();
         let mut errors = Vec::new();
         for (label, root) in self.database_roots() {
-            match VoiceCatalog::scan_with_models(root, self.flat_models.as_deref()) {
-                Ok(catalog) => {
-                    directories.extend(catalog.entries.into_iter().filter_map(|entry| {
-                        (entry.database_id == selected.database_id
-                            && entry.revision == selected.revision)
-                            .then_some(entry.directory)
-                    }))
-                }
+            match VoiceCatalog::scan_with_resources(
+                root,
+                resources.flat_models.as_deref(),
+                resources.sv2_duration.as_deref(),
+                resources.flat_timing.as_deref(),
+            ) {
+                Ok(catalog) => matches.entries.extend(
+                    catalog.entries.into_iter().filter(|entry| entry.selection() == *selected)
+                ),
                 Err(error) => errors.push(format!("{label} {}：{error}", root.display())),
             }
         }
-        directories.sort();
-        directories.dedup();
-        match directories.len() {
-            1 => Ok(directories.pop().expect("one selected directory")),
+        matches.deduplicate_locations();
+        match matches.entries.len() {
+            1 => {
+                let entry = matches.entries.pop().expect("one selected entry");
+                match entry.availability {
+                    VoiceAvailability::Loadable => Ok(entry.directory),
+                    VoiceAvailability::Unsupported(reason) => {
+                        Err(format!("歌声 {} 不可用：{reason}", entry.display_name))
+                    }
+                }
+            }
             0 => {
                 let mut message = format!(
                     "声库 {}/{} 不在已配置的声库目录中。",

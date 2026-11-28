@@ -43,6 +43,13 @@ impl VoiceConfiguration {
         }
     }
 
+    pub(super) fn matches_sidecar(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.vendor == other.vendor
+            && self.version == other.version
+            && self.model_version == other.model_version
+    }
+
     pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(bytes)
             .map_err(|_| VoiceError::new("Voice configuration is not UTF-8"))?;

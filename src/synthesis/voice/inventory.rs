@@ -13,7 +13,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Result, VoiceError, embedded,
+    Result, VoiceError, dnni_location, embedded,
     archive::Archive,
     config::{CONFIGURATION_ID, VoiceConfiguration},
     format::FormatContext,
@@ -181,40 +181,30 @@ impl VoiceInventory {
         if super::nofs::is_file(directory) {
             return Self::load_nofs(directory, resources);
         }
-        let nofs_files = super::nofs::paths(directory)?;
-        if !nofs_files.is_empty() {
-            if nofs_files.len() != 1 {
-                return Err(VoiceError::new(
-                    "SV1 目录包含多个声库文件，请从声库列表选择明确版本",
-                ));
+        match super::nofs::paths(directory)?.as_slice() {
+            [] => {}
+            [path] if super::catalog::flat::is_flat(path) || super::catalog::flat::is_flat_package(path) => {
+                return Self::load_nofs(path, resources);
             }
-            let has_dnni = fs::read_dir(directory)?.try_fold(false, |found, entry| {
-                let path = entry?.path();
-                Ok::<_, std::io::Error>(
-                    found
-                        || (path.is_file()
-                            && path
-                                .extension()
-                                .is_some_and(|extension| extension.eq_ignore_ascii_case("dnni"))),
-                )
-            })?;
-            if has_dnni {
-                return Err(VoiceError::new(
-                    "目录同时包含 SV1 与 SV2 模型，请选择明确的声库文件或版本目录",
-                ));
+            [path] => {
+                if fs::read_dir(directory)?.try_fold(false, |found, entry| {
+                    Ok::<_, std::io::Error>(found || dnni_location::is_model(&entry?.path()))
+                })? {
+                    return Err(VoiceError::new(
+                        "目录同时包含二进制 NOFS 和 DNNI，请选择明确的 .nofs 文件",
+                    ));
+                }
+                return Self::load_nofs(path, resources);
             }
-            return Self::load_nofs(&nofs_files[0], resources);
+            _ => return Err(VoiceError::new(
+                "目录包含多个 NOFS 声库文件，请选择明确的 .nofs 文件",
+            )),
         }
         let context = FormatContext::dnni_v3();
         let mut paths = fs::read_dir(directory)?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
-        paths.retain(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dnni"))
-        });
+        paths.retain(|path| dnni_location::is_model(path));
         paths.sort();
         if paths.is_empty() {
             return Err(VoiceError::new(format!(
@@ -223,12 +213,7 @@ impl VoiceInventory {
             )));
         }
         let mut inventory = Self {
-            database_id: directory
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_owned(),
+            database_id: dnni_location::identify(directory)?.0,
             directory: directory.to_owned(),
             files: Vec::new(),
             configuration: None,
@@ -242,8 +227,9 @@ impl VoiceInventory {
             preparation: OnceLock::new(),
         };
         for path in paths {
-            let archive = Arc::new(Archive::load(&path, &context)?);
-            archive.verify_all()?;
+            let model_error = |error| VoiceError::new(format!("DNNI 模型 {}：{error}", path.display()));
+            let archive = Arc::new(Archive::load(&path, &context).map_err(model_error)?);
+            archive.verify_all().map_err(model_error)?;
             let (file, trees) = inspect::file(&path, &archive)?;
             if let Some(index) = archive.index(CONFIGURATION_ID) {
                 if inventory.configuration.is_some() {
@@ -262,11 +248,7 @@ impl VoiceInventory {
         // never only for the catalog display.
         if let Some(sidecar) = super::sidecar::load(directory)? {
             if let Some(embedded) = inventory.configuration.as_ref() {
-                if embedded.name != sidecar.config.name
-                    || embedded.vendor != sidecar.config.vendor
-                    || embedded.version != sidecar.config.version
-                    || embedded.model_version != sidecar.config.model_version
-                {
+                if !embedded.matches_sidecar(&sidecar.config) {
                     return Err(VoiceError::new(
                         "DNNI 内部配置与外部 configs.txt 不一致"
                     ));

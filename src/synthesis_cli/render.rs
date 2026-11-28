@@ -13,6 +13,7 @@ pub fn run(
     inventory: &VoiceInventory,
     voice: &PreparedVoice,
 ) -> Result<Value, String> {
+    voice.ensure_renderable().map_err(|error| error.to_string())?;
     if fs::metadata(&args.input)
         .map_err(|error| error.to_string())?
         .len()

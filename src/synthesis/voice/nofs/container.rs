@@ -13,7 +13,7 @@ use std::{
 
 use super::super::{Result, VoiceError};
 
-const MAGIC: [u8; 8] = [0x80, 0xf5, 0, 0, 0x0a, 0, 0, 0];
+pub(in crate::synthesis::voice) const MAGIC: [u8; 8] = [0x80, 0xf5, 0, 0, 0x0a, 0, 0, 0];
 const INDEX_START: usize = 16;
 const INDEX_BYTES: usize = 4096;
 const RECORDS_START: usize = INDEX_START + INDEX_BYTES;

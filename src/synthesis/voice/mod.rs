@@ -7,6 +7,7 @@ mod archive;
 mod bundled;
 mod catalog;
 mod config;
+mod dnni_location;
 mod duration_frontend;
 pub(crate) mod embedded;
 mod family;

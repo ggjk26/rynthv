@@ -7,6 +7,7 @@ mod nofs;
 mod resource;
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -56,6 +57,18 @@ pub struct VoiceCatalog {
 }
 
 impl VoiceCatalog {
+    pub(crate) fn deduplicate_locations(&mut self) {
+        // Prefer the usable route when the same file is reached through
+        // overlapping roots or filesystem aliases.
+        self.entries.sort_by_key(|entry| !entry.availability.is_loadable());
+        let mut locations = BTreeSet::new();
+        self.entries.retain(|entry| {
+            let physical = fs::canonicalize(&entry.directory)
+                .unwrap_or_else(|_| entry.directory.clone());
+            locations.insert((entry.selection(), physical))
+        });
+    }
+
     /// Discover supported DNNI revisions and original SV1 AI NOFS files without
     /// reading weights. A root can also be one SV1 voice folder or NOFS file.
     pub fn scan(root: &Path) -> Result<Self> {
@@ -97,8 +110,12 @@ impl VoiceCatalog {
         // Also accept a standalone, human-named folder containing DNNI
         // models (common in manually extracted voicebank collections).
         // Official UUID/revision installations remain handled below.
-        if let Some(entry) = dnni::scan_named(root, &metadata, sv2_duration)? {
-            catalog.entries.push(entry);
+        match dnni::scan_named(root, &metadata, sv2_duration) {
+            Ok(Some(entry)) => catalog.entries.push(entry),
+            Ok(None) => {}
+            Err(error) => catalog.warnings.push(format!(
+                "无法检查独立声库目录 {}：{error}", root.display()
+            )),
         }
         for database in fs::read_dir(root)? {
             let database = match database {
@@ -203,6 +220,7 @@ impl VoiceCatalog {
                 )),
             }
         }
+        catalog.deduplicate_locations();
         let mut counts = std::collections::BTreeMap::new();
         for entry in &catalog.entries {
             *counts

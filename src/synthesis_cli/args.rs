@@ -160,10 +160,6 @@ impl Args {
             }
             settings
         });
-        let voice = match values.remove("--voice") {
-            Some(path) => PathBuf::from(path),
-            None => settings.as_ref().map_err(Clone::clone)?.selected_directory()?,
-        };
         let mut resources = settings.as_ref().map(SynthesisSettings::voice_resources)
             .unwrap_or_default();
         if let Some(path) = values.remove("--flat-models") {
@@ -172,6 +168,10 @@ impl Args {
         if let Some(path) = values.remove("--flat-timing") {
             resources.flat_timing = Some(PathBuf::from(path));
         }
+        let voice = match values.remove("--voice") {
+            Some(path) => PathBuf::from(path),
+            None => settings.as_ref().map_err(Clone::clone)?.selected_directory(&resources)?,
+        };
         let output = values.remove("--output").map(PathBuf::from);
         let project = if command == Command::Plan {
             Some(PathBuf::from(

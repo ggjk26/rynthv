@@ -94,6 +94,13 @@ impl PreparedVoice {
         })
     }
 
+    pub fn ensure_renderable(&self) -> Result<()> {
+        match &self.summary().stage_preparation_error {
+            Some(error) => Err(VoiceError::new(format!("声库合成阶段初始化失败：{error}"))),
+            None => Ok(()),
+        }
+    }
+
     fn prepare_stages(&self) -> Result<()> {
         use crate::synthesis::stages::{
             compatible_duration::CompatibleDurationStage, f0::F0Stage,

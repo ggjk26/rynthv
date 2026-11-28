@@ -45,6 +45,7 @@ pub(super) fn run(
     let loaded = VoiceInventory::load_with_resources(&path, &resources).and_then(|inventory| {
         loading_checkpoint()?;
         let prepared = inventory.prepare()?;
+        prepared.ensure_renderable()?;
         loading_checkpoint()?;
         let (name, version) = inventory
             .configuration

@@ -61,16 +61,12 @@ fn scan_roots(settings: &SynthesisSettings) -> LibraryScan {
             )),
         }
     }
+    catalog.deduplicate_locations();
     catalog.entries.sort_by(|left, right| {
         left.database_id
             .cmp(&right.database_id)
             .then_with(|| left.revision.cmp(&right.revision))
             .then_with(|| left.directory.cmp(&right.directory))
-    });
-    catalog.entries.dedup_by(|left, right| {
-        left.database_id == right.database_id
-            && left.revision == right.revision
-            && left.directory == right.directory
     });
     for duplicates in catalog.entries.chunk_by_mut(|left, right| {
         left.database_id == right.database_id && left.revision == right.revision

@@ -1,7 +1,7 @@
 //! Seek only the public voice configuration, never tensor or session resources.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -11,7 +11,8 @@ use num_bigint::BigUint;
 use xxhash_rust::xxh3::{Xxh3, xxh3_128};
 
 use super::super::{
-    Result, VoiceError, array, config::CONFIGURATION_ID, format::FormatContext, stream, u32_at,
+    Result, VoiceError, array, config::{CONFIGURATION_ID, VoiceConfiguration}, dnni_location,
+    format::FormatContext, sidecar, stream, u32_at,
 };
 
 const HEADER_BYTES: usize = 0x148;
@@ -19,11 +20,8 @@ const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
 
 pub(super) struct Configuration {
-    pub model_version: u8,
-    pub name: String,
-    pub vendor: String,
-    pub version: String,
-    pub languages: Vec<String>,
+    pub voice: VoiceConfiguration,
+    pub sidecar: Option<sidecar::Metadata>,
     pub models: ModelPresence,
 }
 
@@ -66,13 +64,7 @@ pub(super) fn configuration(directory: &Path, context: &FormatContext) -> Result
     let mut files = fs::read_dir(directory)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
-    files.retain(|path| {
-        path.is_file()
-            && path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("dnni"))
-    });
+    files.retain(|path| dnni_location::is_model(path));
     files.sort();
     if files.is_empty() {
         return Err(VoiceError::new("该版本目录中没有 DNNI 模型文件"));
@@ -80,76 +72,28 @@ pub(super) fn configuration(directory: &Path, context: &FormatContext) -> Result
     let mut configuration = None;
     let mut models = ModelPresence::default();
     for path in files {
-        if let Some(bytes) = read_configuration(&path, context, &mut models)? {
+        let bytes = read_configuration(&path, context, &mut models)
+            .map_err(|error| VoiceError::new(format!("DNNI 模型 {}：{error}", path.display())))?;
+        if let Some(bytes) = bytes {
             if configuration.is_some() {
                 return Err(VoiceError::new("声库含有多个配置资源，需要明确模型路由"));
             }
-            configuration = Some(parse_configuration(&bytes)?);
+            configuration = Some(VoiceConfiguration::parse(&bytes)?);
         }
     }
-    let mut configuration = match configuration {
-        Some(embedded) => {
-            if let Some(sidecar) = super::super::sidecar::load(directory)?
-                && (embedded.name != sidecar.config.name
-                    || embedded.vendor != sidecar.config.vendor
-                    || embedded.version != sidecar.config.version
-                    || embedded.model_version != sidecar.config.model_version)
-            {
+    let sidecar = sidecar::load(directory)?;
+    let (voice, sidecar) = match (configuration, sidecar) {
+        (Some(voice), Some(sidecar)) => {
+            if !voice.matches_sidecar(&sidecar.config) {
                 return Err(VoiceError::new("DNNI 内部配置与外部 configs.txt 不一致"));
             }
-            embedded
+            (voice, Some(sidecar.metadata))
         }
-        None => {
-            let sidecar = super::super::sidecar::load(directory)?
-                .ok_or_else(|| VoiceError::new("声库缺少名称配置资源"))?;
-            Configuration {
-                model_version: sidecar.config.model_version,
-                name: sidecar.config.name,
-                vendor: sidecar.config.vendor,
-                version: sidecar.config.version,
-                languages: sidecar.config.supported_languages,
-                models: ModelPresence::default(),
-            }
-        }
+        (Some(voice), None) => (voice, None),
+        (None, Some(sidecar)) => (sidecar.config, Some(sidecar.metadata)),
+        (None, None) => return Err(VoiceError::new("声库缺少名称配置资源")),
     };
-    configuration.models = models;
-    Ok(configuration)
-}
-
-fn parse_configuration(bytes: &[u8]) -> Result<Configuration> {
-    let text = std::str::from_utf8(bytes).map_err(|_| VoiceError::new("声库配置不是 UTF-8"))?;
-    let mut fields = BTreeMap::new();
-    for line in text.lines() {
-        let (key, value) = line
-            .split_once(' ')
-            .filter(|(key, value)| !key.is_empty() && !value.is_empty())
-            .ok_or_else(|| VoiceError::new("不支持的声库配置行格式"))?;
-        if fields.insert(key, value).is_some() {
-            return Err(VoiceError::new("声库配置包含重复字段"));
-        }
-    }
-    let required = |key| {
-        fields
-            .get(key)
-            .map(|value| (*value).to_owned())
-            .ok_or_else(|| VoiceError::new(format!("声库配置缺少 {key}")))
-    };
-    Ok(Configuration {
-        model_version: match fields.get("model-version").copied() {
-            None | Some("1") => 1,
-            Some("2") => 2,
-            _ => return Err(VoiceError::new("不支持的声库模型代际")),
-        },
-        name: required("name")?,
-        vendor: required("vendor")?,
-        version: required("version")?,
-        languages: fields
-            .get("default_language")
-            .into_iter()
-            .map(|value| (*value).to_owned())
-            .collect(),
-        models: ModelPresence::default(),
-    })
+    Ok(Configuration { voice, sidecar, models })
 }
 
 fn read_configuration(

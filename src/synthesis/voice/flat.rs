@@ -146,7 +146,9 @@ impl FlatVoice {
         let inferred_root = model_root.is_none()
             .then(|| Self::nearby_model_root(path))
             .flatten();
-        let model_root = model_root.or(inferred_root.as_deref());
+        let local = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let model_root = model_root.or(inferred_root.as_deref()).unwrap_or(local);
         let value = read_json(path)?;
         let object = value.as_object().ok_or_else(|| {
             VoiceError::new("Flat NOFS-JSON 顶层必须是对象")
@@ -182,23 +184,19 @@ impl FlatVoice {
                 }
                 continue;
             };
-            let path = model_root.and_then(|root| locate_model(root, &id, folder));
+            let path = locate_model(model_root, &id, folder);
             models.push(FlatModelReference {
                 role, id, installed: path.is_some(), path,
             });
         }
-        if let Some(root) = model_root {
-            if !root.is_dir() {
-                notes.push(format!("Flat 模型目录不存在：{}", root.display()));
-            } else {
-                for model in &models {
-                    if !model.installed {
-                        notes.push(format!("未定位到 {} 模型 {}（仅检查已配置目录）", model.role, model.id));
-                    }
+        if !model_root.is_dir() {
+            notes.push(format!("Flat 模型目录不存在：{}", model_root.display()));
+        } else {
+            for model in &models {
+                if !model.installed {
+                    notes.push(format!("未定位到 {} 模型 {}", model.role, model.id));
                 }
             }
-        } else {
-            notes.push("尚未配置 Flat 模型目录，未进行模型文件检查".to_owned());
         }
 
         let styles = match object.get("styles") {
@@ -275,10 +273,14 @@ impl FlatVoice {
                 .is_some_and(|name| name.eq_ignore_ascii_case("databases"))
             {
                 let root = ancestor.parent()?.join("models");
-                return root.is_dir().then_some(root);
+                if root.is_dir() {
+                    return Some(root);
+                }
+                break;
             }
         }
-        None
+        let local = path.parent()?.join("models");
+        local.is_dir().then_some(local)
     }
 }
 
@@ -449,7 +451,7 @@ pub(in crate::synthesis::voice) fn locate_model(
                 let name = name.to_string_lossy();
                 if (name.eq_ignore_ascii_case(&extension_name)
                     || name.eq_ignore_ascii_case(id))
-                    && entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && entry.path().is_file()
                 {
                     return Some(entry.path());
                 }
