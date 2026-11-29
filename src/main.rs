@@ -23,12 +23,12 @@ fn main() -> eframe::Result {
             path = Some(std::path::PathBuf::from(arg));
         }
     }
-    let configured = rynthv::platform::config_directory()
-        .ok()
-        .and_then(|dir| Preferences::load(&dir.join("preferences.json")).ok())
-        .map(|prefs| prefs.graphics_backend)
+    let (preferences, preferences_error) = rynthv::platform::config_directory()
+        .map(|directory| Preferences::startup(&directory.join("preferences.json")))
         .unwrap_or_default();
-    let selected = override_backend.unwrap_or(configured).on_this_platform();
+    let selected = override_backend
+        .unwrap_or(preferences.graphics_backend)
+        .on_this_platform();
 
     let mut gpu = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     gpu.instance_descriptor.backends = selected.backends();
@@ -58,6 +58,14 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "RynthV",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, path, selected)))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::App::new(
+                cc,
+                path,
+                selected,
+                preferences,
+                preferences_error,
+            )))
+        }),
     )
 }

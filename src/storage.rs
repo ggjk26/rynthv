@@ -68,21 +68,38 @@ fn project_for_write(path: &Path, project: &Project) -> Result<Project, String> 
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_staged(path, bytes, |temp, path| fs::rename(temp, path))
+}
+
+/// Publishes a complete file only if the destination does not already exist.
+pub fn atomic_write_new(path: &Path, bytes: &[u8]) -> Result<bool, String> {
+    write_staged(path, bytes, |temp, path| match fs::hard_link(temp, path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    })
+}
+
+fn write_staged<T>(
+    path: &Path,
+    bytes: &[u8],
+    publish: impl FnOnce(&Path, &Path) -> std::io::Result<T>,
+) -> Result<T, String> {
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let write_error = |error| format!("写入 {} 失败：{error}", path.display());
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)
+        .map_err(write_error)?;
     let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)
+        publish(&temp, path)
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result.map_err(|e| format!("写入 {} 失败：{e}", path.display()))
+    let _ = fs::remove_file(&temp);
+    result.map_err(write_error)
 }
 
 fn validate(p: &Project) -> Result<(), String> {

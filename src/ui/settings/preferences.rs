@@ -16,6 +16,24 @@ pub enum UiLanguage {
 impl UiLanguage {
     pub const ALL: [Self; 3] = [Self::ZhCn, Self::En, Self::Ja];
 
+    fn from_locale(locale: &str) -> Self {
+        let tag = locale
+            .trim()
+            .split(['.', '@'])
+            .next()
+            .unwrap_or_default()
+            .replace('_', "-")
+            .to_ascii_lowercase();
+        let mut subtags = tag.split('-');
+        match subtags.next() {
+            Some("ja") => Self::Ja,
+            Some("zh") if matches!(subtags.next(), None | Some("hans" | "cn" | "sg" | "my")) => {
+                Self::ZhCn
+            }
+            _ => Self::En,
+        }
+    }
+
     /// Translate synthesized runtime status codes at the UI boundary without
     /// changing the language-neutral engine behavior or persisted project data.
     /// Translate UI diagnostics at presentation; preserve source errors for debugging.
@@ -175,11 +193,44 @@ impl Default for Preferences {
 }
 
 impl Preferences {
-    pub fn load(path: &Path) -> Result<Self, String> {
+    pub fn startup(path: &Path) -> (Self, Option<String>) {
+        match Self::load(path) {
+            Ok(Some(preferences)) => (preferences, None),
+            Ok(None) => Self::initialize(path),
+            Err(error) => (Self::default(), Some(error)),
+        }
+    }
+
+    fn initialize(path: &Path) -> (Self, Option<String>) {
+        let preferences = Self {
+            language: rynthv::platform::ui_locale()
+                .as_deref()
+                .map_or(UiLanguage::En, UiLanguage::from_locale),
+            ..Self::default()
+        };
+        let result = (|| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            let bytes = serde_json::to_vec_pretty(&preferences).map_err(|error| error.to_string())?;
+            crate::storage::atomic_write_new(path, &bytes)
+        })();
+        match result {
+            Ok(true) => (preferences, None),
+            // Another instance initialized the settings first.
+            Ok(false) => match Self::load(path) {
+                Ok(saved) => (saved.unwrap_or(preferences), None),
+                Err(error) => (preferences, Some(error)),
+            },
+            Err(error) => (preferences, Some(format!("无法保存初始界面设置：{error}"))),
+        }
+    }
+
+    fn load(path: &Path) -> Result<Option<Self>, String> {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+                return Ok(None);
             }
             Err(error) => return Err(format!("无法读取界面设置：{error}")),
         };
@@ -188,7 +239,7 @@ impl Preferences {
         if !value.zoom.is_finite() || !(0.75..=2.0).contains(&value.zoom) {
             return Err("界面缩放必须为 75% 至 200%".into());
         }
-        Ok(value)
+        Ok(Some(value))
     }
 
     pub fn apply(&self, ctx: &Context) {

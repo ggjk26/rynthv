@@ -77,6 +77,8 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         path: Option<PathBuf>,
         backend: ui::settings::GraphicsBackend,
+        preferences: ui::settings::Preferences,
+        preferences_error: Option<String>,
     ) -> Self {
         ui::theme::install(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
@@ -104,17 +106,7 @@ impl App {
                 Err(e) => error = Some(format!("无法读取工作区：{e}")),
             }
         }
-        let preferences = match settings_path
-            .as_ref()
-            .map(|path| ui::settings::Preferences::load(&path.with_file_name("preferences.json")))
-            .transpose()
-        {
-            Ok(preferences) => preferences.unwrap_or_default(),
-            Err(message) => {
-                error = Some(message);
-                ui::settings::Preferences::default()
-            }
-        };
+        error = preferences_error.or(error);
         preferences.apply(&cc.egui_ctx);
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
