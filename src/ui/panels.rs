@@ -2,6 +2,7 @@ mod controls;
 mod dictionary;
 mod effects;
 pub(crate) use effects::end_frame as end_effect_frame;
+pub(crate) use effects::show_unison;
 mod note;
 mod render;
 pub(crate) use note::end_performance_frame;
@@ -36,7 +37,7 @@ pub fn show(app: &mut App, ui: &mut Ui, column: Column) {
             Rect::from_center_size(icon.center(), Vec2::splat(20.0)),
             MUTED,
         );
-        super::section_title(ui, column.label(), DragPayload::Column(column));
+        super::section_title(ui, column.localized_label(lang), DragPayload::Column(column));
     });
     ui.painter()
         .hline(header.x_range(), header.bottom(), Stroke::new(1.0, EDGE));

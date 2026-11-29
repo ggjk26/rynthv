@@ -48,6 +48,8 @@ fn localized_undo_label<'a>(lang: crate::ui::settings::UiLanguage, label: &'a st
         "编辑拍号" | "Edit time signature" | "拍子を編集" => lang.text("编辑拍号", "Edit time signature", "拍子を編集"),
         "插入拍号" | "Insert time signature" | "拍子を挿入" => lang.text("插入拍号", "Insert time signature", "拍子を挿入"),
         "创建伴奏轨" | "Create instrumental track" | "伴奏トラックを作成" => lang.text("创建伴奏轨", "Create instrumental track", "伴奏トラックを作成"),
+        "调整齐唱" => lang.text("调整齐唱", "Adjust unison", "ユニゾンを調整"),
+        "调整人声效果" | "Adjust vocal effects" | "歌声エフェクトを調整" => lang.text("调整人声效果", "Adjust vocal effects", "歌声エフェクトを調整"),
         "导入伴奏" | "Import instrumental audio" | "伴奏をインポート" => lang.text("导入伴奏", "Import instrumental audio", "伴奏をインポート"),
         "移除伴奏" | "Remove instrumental audio" | "伴奏を削除" => lang.text("移除伴奏", "Remove instrumental audio", "伴奏を削除"),
         "移动伴奏" | "Move instrumental" | "伴奏を移動" => lang.text("移动伴奏", "Move instrumental", "伴奏を移動"),

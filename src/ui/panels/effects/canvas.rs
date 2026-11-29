@@ -1,10 +1,20 @@
-use crate::{model::VocalEffects, ui::theme::*};
+use crate::{
+    model::VocalEffects,
+    ui::{settings::UiLanguage, theme::*},
+};
 use eframe::egui::*;
 use std::collections::VecDeque;
 
 use crate::ui::numeric::wheel;
 
-pub(super) fn eq(ui: &mut Ui, settings: &mut VocalEffects, accent: Color32) -> bool {
+pub(super) fn eq(
+    ui: &mut Ui,
+    settings: &mut VocalEffects,
+    accent: Color32,
+    lang: UiLanguage,
+) -> bool {
+    let selection = ui.make_persistent_id("eq-band");
+    let mut selected = ui.data(|data| data.get_temp::<usize>(selection).unwrap_or(1));
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 116.0), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     painter.rect_filled(rect, 4, CANVAS);
@@ -32,6 +42,9 @@ pub(super) fn eq(ui: &mut Ui, settings: &mut VocalEffects, accent: Color32) -> b
             ui.make_persistent_id(("eq", index)),
             Sense::click_and_drag(),
         );
+        if response.clicked() || response.drag_started() {
+            selected = index;
+        }
         if response.dragged()
             && let Some(p) = response.interact_pointer_pos()
         {
@@ -57,12 +70,63 @@ pub(super) fn eq(ui: &mut Ui, settings: &mut VocalEffects, accent: Color32) -> b
             *band = VocalEffects::default().eq[index];
         }
         dragging |= response.dragged();
-        painter.circle(point, 5.5, accent, Stroke::new(1.0, TEXT));
+        let fill = if index == selected { accent } else { PANEL };
+        painter.circle(point, 7.5, fill, Stroke::new(1.0, accent));
+        painter.text(
+            point,
+            Align2::CENTER_CENTER,
+            if index == 0 {
+                "H".into()
+            } else {
+                index.to_string()
+            },
+            FontId::monospace(9.0),
+            crate::ui::track_color::foreground(fill),
+        );
         response.on_hover_text(format!(
             "{:.0} Hz · {:+.1} dB · Q {:.2}",
             band.hz, band.db, band.q
         ));
     }
+    ui.data_mut(|data| data.insert_temp(selection, selected));
+    let band = &mut settings.eq[selected];
+    ui.horizontal_wrapped(|ui| {
+        let label = if selected == 0 {
+            lang.text("高通", "High-pass", "ハイパス").to_owned()
+        } else {
+            format!("{} {selected}", lang.text("频段", "Band", "バンド"))
+        };
+        ui.weak(label);
+        dragging |= ui
+            .add(
+                DragValue::new(&mut band.hz)
+                    .range(20.0..=20_000.0)
+                    .speed(4.0)
+                    .max_decimals(1)
+                    .suffix(" Hz"),
+            )
+            .dragged();
+        if selected != 0 {
+            dragging |= ui
+                .add(
+                    DragValue::new(&mut band.db)
+                        .range(-18.0..=18.0)
+                        .speed(0.1)
+                        .max_decimals(2)
+                        .suffix(" dB"),
+                )
+                .dragged();
+        }
+        dragging |= ui
+            .add(
+                DragValue::new(&mut band.q)
+                    .range(0.2..=12.0)
+                    .speed(0.02)
+                    .max_decimals(3)
+                    .prefix("Q "),
+            )
+            .dragged();
+    });
     dragging
 }
 
