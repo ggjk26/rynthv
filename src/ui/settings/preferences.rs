@@ -143,7 +143,6 @@ impl UiLanguage {
 
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Preferences {
     #[serde(default)]
     pub language: UiLanguage,
