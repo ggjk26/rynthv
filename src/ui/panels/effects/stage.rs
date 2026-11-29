@@ -13,14 +13,16 @@ pub(super) fn show(
 ) -> bool {
     let mut dragging = false;
     ui.push_id(("unison", track), |ui| {
+        let mut members = unison.members;
         dragging |= slider(
             ui,
             lang.text("人数", "Singers", "人数"),
-            &mut unison.members,
+            &mut members,
             1..=10,
             1.0,
             "",
         );
+        unison.set_members(members);
         let mut spacing = (unison.spacing * 100.0).round();
         ui.label(lang.text("间距", "Spacing", "間隔"));
         let width = ui.available_width();
@@ -49,7 +51,7 @@ pub(super) fn show(
         }
         ui.horizontal_wrapped(|ui| {
             if ui.button(lang.text("弧形", "Arc", "弧形")).clicked() {
-                unison.positions = Unison::default().positions;
+                unison.arrange_arc();
             }
             if ui
                 .button(lang.text("单排", "Single row", "横一列"))

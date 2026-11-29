@@ -98,23 +98,50 @@ impl Default for Unison {
             gender: 0.15,
             depth: 0.35,
             seed: 1,
-            positions: [
-                [0.0, 0.0],
-                [-0.55, 0.15],
-                [0.55, 0.15],
-                [-0.28, 0.45],
-                [0.28, 0.45],
-                [-0.85, 0.45],
-                [0.85, 0.45],
-                [0.0, 0.65],
-                [-0.68, 0.8],
-                [0.68, 0.8],
-            ],
+            positions: Self::arc_positions(1),
         }
     }
 }
 
 impl Unison {
+    pub fn set_members(&mut self, members: u8) {
+        if self.members == members || !(1..=10).contains(&members) {
+            return;
+        }
+        if self.positions == Self::arc_positions(self.members) {
+            self.positions = Self::arc_positions(members);
+        }
+        self.members = members;
+    }
+
+    pub fn arrange_arc(&mut self) {
+        self.positions = Self::arc_positions(self.members);
+    }
+
+    fn arc_positions(members: u8) -> [[f32; 2]; 10] {
+        let active = usize::from(members);
+        std::array::from_fn(|index| {
+            // Keep spare seats spread out when a manually edited group grows.
+            let count = if index < active { active } else { 10 };
+            if count == 1 {
+                return [0.0, 0.0];
+            }
+
+            // The lead gets the innermost seat. Odd groups have a center seat;
+            // even groups place their innermost pair equally far from center.
+            let (distance, right) = if count.is_multiple_of(2) {
+                (2 * (index / 2) + 1, !index.is_multiple_of(2))
+            } else {
+                (2 * index.div_ceil(2), index.is_multiple_of(2))
+            };
+            let normalized = distance as f32 / (count - 1) as f32;
+            let half_width = (0.45 + 0.12 * (count - 2) as f32).min(0.92);
+            let pan = normalized * half_width * if right { 1.0 } else { -1.0 };
+            let depth = 0.16 + 0.43 * normalized * normalized;
+            [pan, depth]
+        })
+    }
+
     pub fn valid(self) -> bool {
         (1..=10).contains(&self.members)
             && (0.0..=1.0).contains(&self.spacing)
