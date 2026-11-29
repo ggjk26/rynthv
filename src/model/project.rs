@@ -60,7 +60,7 @@ impl Note {
     }
 }
 
-fn fresh_note_uuid() -> String {
+pub(crate) fn fresh_note_uuid() -> String {
     format!("{:016x}", uuid::Uuid::new_v4().as_u64_pair().0)
 }
 
