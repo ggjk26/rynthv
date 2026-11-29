@@ -2,11 +2,11 @@ use super::Editor;
 use crate::model::*;
 
 impl Editor {
-    pub fn add_instrumental_track(&mut self) -> EntityId {
+    pub fn add_instrumental_track(&mut self, name: String) -> EntityId {
         self.begin("创建伴奏轨");
         let mut track = Track::new(self.project.tracks.len());
         track.disp_color = self.project.next_track_color();
-        track.name = format!("伴奏 {}", self.project.tracks.len() + 1);
+        track.name = name;
         track.instrumental = Some(InstrumentalTrack::default());
         track
             .main_ref

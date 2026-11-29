@@ -51,7 +51,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                     });
                 }
                 MidiImportPhase::Failed(error) => {
-                    ui.label(RichText::new(error.as_str()).color(Color32::from_rgb(232, 147, 127)));
+                    ui.label(RichText::new(lang.diagnostic(error)).color(Color32::from_rgb(232, 147, 127)));
                 }
                 MidiImportPhase::Ready { file, selected } => {
                     ui.horizontal(|ui| {
@@ -127,7 +127,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                 }
             }
             if let Some(error) = &import.validation_error {
-                ui.label(RichText::new(error).color(Color32::from_rgb(232, 147, 127)));
+                ui.label(RichText::new(lang.diagnostic(error)).color(Color32::from_rgb(232, 147, 127)));
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {

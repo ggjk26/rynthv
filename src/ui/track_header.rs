@@ -90,11 +90,11 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, track: &Track) {
             ui.close();
         }
         if ui.button(lang.text("新增音轨", "Add track", "トラックを追加")).clicked() {
-            app.editor.add_track();
+            app.add_track();
             ui.close();
         }
         if ui.button(lang.text("新增伴奏轨…", "Add instrumental track…", "伴奏トラックを追加…")).clicked() {
-            let id = app.editor.add_instrumental_track();
+            let id = app.add_instrumental_track();
             ui.close();
             app.import_audio(Some(id), ui.ctx());
         }

@@ -59,9 +59,10 @@ impl Editor {
         }
         self.finish();
     }
-    pub fn add_track(&mut self) {
+    pub fn add_track(&mut self, name: String) {
         self.begin("创建音轨");
         let mut t = Track::new(self.project.tracks.len());
+        t.name = name;
         t.disp_color = self.project.next_track_color();
         self.track = t.id;
         self.reference = None;

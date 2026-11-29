@@ -1,5 +1,10 @@
 use super::App;
-use crate::{editor::Editor, midi::MidiFile, model::beats, ui};
+use crate::{
+    editor::{Editor, ImportSummary},
+    midi::MidiFile,
+    model::beats,
+    ui::{self, settings::UiLanguage},
+};
 use eframe::egui::Context;
 use std::{
     path::PathBuf,
@@ -32,9 +37,13 @@ impl App {
         ui::tempo_input::finish(self);
         self.commit_lyric();
         self.editor.finish();
+        let lang = self.preferences.language;
         let Some(path) = rfd::FileDialog::new()
-            .set_title("导入 MIDI")
-            .add_filter("MIDI 文件", &["mid", "midi"])
+            .set_title(lang.text("导入 MIDI", "Import MIDI", "MIDI をインポート"))
+            .add_filter(
+                lang.text("MIDI 文件", "MIDI files", "MIDI ファイル"),
+                &["mid", "midi"],
+            )
             .pick_file()
         else {
             return;
@@ -97,10 +106,11 @@ impl App {
             .collect();
         self.commit_lyric();
         self.editor.finish();
-        let summary: crate::editor::ImportSummary = match import.mode {
+        let summary = match import.mode {
             MidiImportMode::NewProject => {
                 // Construct and validate before retiring the current project.
-                let (editor, summary) = Editor::from_midi(file, &indices)?;
+                let blank = Self::blank_project(self.preferences.language);
+                let (editor, summary) = Editor::from_midi(file, &indices, blank)?;
                 self.synthesis.reset_project();
                 self.editor = editor;
                 self.path = None;
@@ -131,14 +141,28 @@ impl App {
             self.view.arrangement.start = start;
             self.view.top_pitch = (first.pitch + 9).clamp(12, 127) as f32;
         }
-        self.status = format!(
-            "已导入 {} 个音符到 {} 条音轨",
-            summary.notes, summary.tracks
-        );
-        if summary.split_tracks > 0 {
-            self.status
-                .push_str(&format!(" · 重叠音符拆出 {} 条声部", summary.split_tracks));
-        }
+        self.status = midi_summary(self.preferences.language, summary);
         Ok(())
     }
+}
+
+fn midi_summary(lang: UiLanguage, summary: ImportSummary) -> String {
+    let ImportSummary {
+        notes,
+        tracks,
+        split_tracks,
+    } = summary;
+    let mut message = match lang {
+        UiLanguage::ZhCn => format!("已导入 {notes} 个音符到 {tracks} 条音轨"),
+        UiLanguage::En => format!("Imported {notes} notes across {tracks} tracks"),
+        UiLanguage::Ja => format!("{notes} 個のノートを {tracks} トラックにインポートしました"),
+    };
+    if split_tracks > 0 {
+        message.push_str(&match lang {
+            UiLanguage::ZhCn => format!(" · 重叠音符拆出 {split_tracks} 条声部"),
+            UiLanguage::En => format!(" · Additional parts from overlapping notes: {split_tracks}"),
+            UiLanguage::Ja => format!(" · 重なったノートを {split_tracks} パートに分割しました"),
+        });
+    }
+    message
 }

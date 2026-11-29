@@ -3,6 +3,8 @@ use crate::model::Language;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+mod diagnostics;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UiLanguage {
@@ -15,6 +17,15 @@ pub enum UiLanguage {
 
 impl UiLanguage {
     pub const ALL: [Self; 3] = [Self::ZhCn, Self::En, Self::Ja];
+
+    pub(crate) fn untitled(self) -> &'static str {
+        self.text("未命名", "Untitled", "無題")
+    }
+
+    pub(crate) fn track_name(self, number: usize) -> String {
+        let label = self.text("未命名音轨", "Untitled track", "無題のトラック");
+        format!("{label} {number}")
+    }
 
     fn from_locale(locale: &str) -> Self {
         let tag = locale
@@ -121,6 +132,15 @@ impl UiLanguage {
             "伴奏轨不能设置唱法" => self.text("伴奏轨不能设置唱法", "Cannot set vocal styles on an instrumental track", "伴奏トラックに歌唱スタイルは設定できません"),
             "保存的工作区尺寸或结构无效，已重置布局" => self.text("保存的工作区尺寸或结构无效，已重置布局", "Saved workspace layout is invalid and has been reset", "保存されたワークスペース配置が無効なためリセットしました"),
             "界面缩放必须为 75% 至 200%" => self.text("界面缩放必须为 75% 至 200%", "Interface scale must be between 75% and 200%", "画面拡大率は75%〜200%である必要があります"),
+            "工程超过 64 MiB 读取上限" => self.text("工程超过 64 MiB 读取上限", "The project exceeds the 64 MiB size limit", "プロジェクトが上限の64 MiBを超えています"),
+            "MIDI 读取线程意外停止。" => self.text("MIDI 读取线程意外停止。", "MIDI import stopped unexpectedly.", "MIDI のインポートが予期せず停止しました。"),
+            "MIDI 尚未读取完成。" => self.text("MIDI 尚未读取完成。", "The MIDI file is still loading.", "MIDI ファイルを読み込み中です。"),
+            "MIDI 文件不能超过 64 MiB" => self.text("MIDI 文件不能超过 64 MiB", "The MIDI file exceeds the 64 MiB size limit", "MIDI ファイルが上限の64 MiBを超えています"),
+            "暂不支持 Format 2 MIDI；请先转换为 Format 0 或 Format 1" => self.text("暂不支持 Format 2 MIDI；请先转换为 Format 0 或 Format 1", "Convert Format 2 MIDI to Format 0 or Format 1 before importing", "Format 2 の MIDI は、Format 0 または Format 1 に変換してからインポートしてください"),
+            "暂不支持使用 SMPTE 时间码计时的 MIDI" => self.text("暂不支持使用 SMPTE 时间码计时的 MIDI", "MIDI with SMPTE timing is unsupported", "SMPTE タイムコードを使用する MIDI には対応していません"),
+            "请等待当前工程合成完成后再导出" => self.text("请等待当前工程合成完成后再导出", "Wait for synthesis to finish before exporting", "合成が完了してから書き出してください"),
+            "伴奏文件尚未准备就绪，无法完成高音质导出。" => self.text("伴奏文件尚未准备就绪，无法完成高音质导出。", "Instrumental audio must be ready before high-quality export.", "高品質で書き出すには伴奏音声の準備が必要です。"),
+            "所选音轨均没有可导出的音频。" => self.text("所选音轨均没有可导出的音频。", "The selected tracks contain no exportable audio.", "選択したトラックには書き出し可能な音声がありません。"),
             _ => message,
         }
     }

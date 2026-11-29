@@ -20,7 +20,7 @@ pub fn render_status(app: &mut App, ui: &mut Ui) {
         lang.text("失败", "Failed", "失敗"), stats.failed
     ));
     if let Some(error) = &app.synthesis.error {
-        ui.colored_label(Color32::from_rgb(218, 142, 126), error);
+        ui.colored_label(Color32::from_rgb(218, 142, 126), lang.diagnostic(error));
     }
     for (selection, name) in app.synthesis.context_import_targets() {
         if ui.button(format!("{} {name}…", lang.text("导入模型上下文：", "Import model context for", "モデルコンテキストをインポート："))).clicked() {
@@ -30,7 +30,7 @@ pub fn render_status(app: &mut App, ui: &mut Ui) {
     if !app.synthesis.failures.is_empty() {
         ui.collapsing(lang.text("失败详情", "Failure details", "失敗の詳細"), |ui| {
             for (owner, error) in &app.synthesis.failures {
-                ui.label(format!("{} {}: {error}", lang.text("音符组", "Note group", "ノートグループ"), owner.0));
+                ui.label(format!("{} {}: {}", lang.text("音符组", "Note group", "ノートグループ"), owner.0, lang.diagnostic(error)));
             }
         });
     }

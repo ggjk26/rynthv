@@ -241,7 +241,7 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
         });
         ui.menu_button(lang.text("项目", "Project", "プロジェクト"), |ui| {
             if item(ui, lang.text("创建音轨", "Add track", "トラックを追加"), "", true) {
-                app.editor.add_track();
+                app.add_track();
             }
             if item(
                 ui,
@@ -252,7 +252,7 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
                 app.editor.add_group();
             }
             if item(ui, lang.text("创建伴奏轨", "Add instrumental track", "伴奏トラックを追加"), "", true) {
-                let id = app.editor.add_instrumental_track();
+                let id = app.add_instrumental_track();
                 app.import_audio(Some(id), &ctx);
             }
             item(ui, lang.text("设置歌声", "Set voice", "歌声を設定"), "", false);

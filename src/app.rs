@@ -8,7 +8,7 @@ use crate::{
     editor::Editor,
     model::*,
     storage, synthesis,
-    ui::{self, state::ViewState},
+    ui::{self, settings::UiLanguage, state::ViewState},
 };
 use eframe::egui::*;
 use std::{
@@ -118,7 +118,7 @@ impl App {
             preferences.graphics_backend,
         );
         let mut app = Self {
-            editor: Editor::new(Project::default()),
+            editor: Editor::new(Self::blank_project(preferences.language)),
             synthesis: synthesis::runtime::Runtime::new(cc.egui_ctx.clone()),
             view,
             preferences,
@@ -255,8 +255,20 @@ impl App {
     fn project_file_name(&self, extension: &str) -> String {
         let stem = self.path.as_ref().and_then(|path| path.file_stem())
             .and_then(|stem| stem.to_str())
-            .unwrap_or(self.preferences.language.text("未命名", "Untitled", "無題"));
+            .unwrap_or(self.preferences.language.untitled());
         format!("{stem}.{extension}")
+    }
+
+    fn blank_project(lang: UiLanguage) -> Project {
+        let mut project = Project::default();
+        project.tracks[0].name = lang.track_name(1);
+        project.render_config.insert("filename".into(), lang.untitled().into());
+        project
+    }
+
+    pub fn add_track(&mut self) {
+        let name = self.preferences.language.track_name(self.editor.project.tracks.len() + 1);
+        self.editor.add_track(name);
     }
 
     pub fn export_svp(&mut self) {
@@ -313,7 +325,7 @@ impl App {
         self.bpm_edit = None;
         match action {
             FileAction::New => {
-                self.editor = Editor::new(Project::default());
+                self.editor = Editor::new(Self::blank_project(self.preferences.language));
                 self.synthesis.reset_project();
                 self.path = None;
             }
@@ -413,7 +425,7 @@ impl App {
             Modal::new(Id::new("error")).show(ctx, |ui| {
                 ui.set_max_width(480.0);
                 ui.heading(lang.text("操作未完成", "Operation incomplete", "操作を完了できませんでした"));
-                ui.label(lang.editor_message(&error));
+                ui.label(lang.diagnostic(&error));
                 if ui.button(lang.text("确定", "OK", "確認")).clicked() {
                     self.error = None;
                 }
@@ -484,7 +496,7 @@ impl eframe::App for App {
                 .as_ref()
                 .and_then(|p| p.file_stem())
                 .and_then(|p| p.to_str())
-                .unwrap_or(lang.text("未命名", "Untitled", "無題")),
+                .unwrap_or(lang.untitled()),
             if self.editor.dirty() { " *" } else { "" }
         );
         ctx.send_viewport_cmd(ViewportCommand::Title(title));

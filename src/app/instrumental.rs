@@ -10,6 +10,13 @@ pub struct AudioImport {
 }
 
 impl App {
+    pub fn add_instrumental_track(&mut self) -> EntityId {
+        let lang = self.preferences.language;
+        let label = lang.text("伴奏", "Instrumental", "伴奏");
+        let name = format!("{label} {}", self.editor.project.tracks.len() + 1);
+        self.editor.add_instrumental_track(name)
+    }
+
     pub fn import_audio(&mut self, target: Option<EntityId>, ctx: &Context) {
         crate::ui::phonemes::phoneme_deactivate(self);
         let Some(path) = rfd::FileDialog::new()
@@ -21,7 +28,7 @@ impl App {
         };
         self.commit_lyric();
         self.editor.finish();
-        let track = target.unwrap_or_else(|| self.editor.add_instrumental_track());
+        let track = target.unwrap_or_else(|| self.add_instrumental_track());
         self.begin_audio_import(track, path, ctx);
     }
 

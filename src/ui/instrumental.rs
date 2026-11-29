@@ -14,12 +14,12 @@ pub fn create_menu(app: &mut App, ui: &mut Ui) {
     let lang = app.preferences.language;
     if ui.button(lang.text("创建新的音轨", "Create new track", "新しいトラックを作成")).clicked() {
         app.commit_lyric();
-        app.editor.add_track();
+        app.add_track();
         ui.close();
     }
     if ui.button(lang.text("创建新的伴奏轨", "Create new instrumental track", "新しい伴奏トラックを作成")).clicked() {
         app.commit_lyric();
-        let id = app.editor.add_instrumental_track();
+        let id = app.add_instrumental_track();
         ui.close();
         app.import_audio(Some(id), ui.ctx());
     }

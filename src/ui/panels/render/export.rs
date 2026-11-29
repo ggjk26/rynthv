@@ -29,6 +29,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, has_tracks: bool) {
                 .min_size(vec2(ui.available_width(), 28.0)),
         );
         if let Some(reason) = reason {
+            let reason = lang.diagnostic(reason);
             if exporting {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -57,7 +58,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, has_tracks: bool) {
                         },
                     );
                 }
-                Err(message) => error(ui, lang.editor_message(message)),
+                Err(message) => error(ui, &lang.diagnostic(message)),
             }
         }
     });
