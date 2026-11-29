@@ -141,8 +141,9 @@ pub fn show(app: &mut App, ctx: &Context) {
             content.visuals_mut().widgets.inactive.corner_radius = CornerRadius::same(4);
             ScrollArea::vertical()
                 .id_salt(("settings-page-scroll", page))
+                .auto_shrink([false, false])
                 .show(&mut content, |ui| {
-                    ui.set_width(ui.available_width());
+                    ui.set_width((ui.available_width() - 8.0).max(1.0));
                     ui.label(
                         RichText::new(page.label(app.preferences.language))
                             .font(section_title_font())

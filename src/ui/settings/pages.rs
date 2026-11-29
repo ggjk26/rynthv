@@ -149,6 +149,20 @@ pub(super) fn recording(ui: &mut Ui, lang: super::UiLanguage) {
 
 pub(super) fn rendering(app: &mut App, ui: &mut Ui) {
     let lang = app.preferences.language;
+    section(ui, lang.text("渲染偏好", "Rendering preference", "レンダリング方針"));
+    row(ui, lang.text("实时合成", "Live synthesis", "リアルタイム合成"), |ui| {
+        let preference = &mut app.preferences.quality_rendering;
+        let performance = lang.text("性能优先", "Performance first", "性能優先");
+        let quality = lang.text("音质优先", "Quality first", "音質優先");
+        ComboBox::from_id_salt("rendering-preference").width(ui.available_width())
+            .selected_text(if *preference { quality } else { performance })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(preference, false, performance);
+                ui.selectable_value(preference, true, quality);
+            });
+    });
+    toggle(ui, lang.text("导出 WAV 时始终最高音质", "Always use highest quality for WAV", "WAV 書き出しは常に最高音質"),
+        &mut app.preferences.export_high_quality);
     section(ui, lang.text("声库与模型", "Voices & models", "歌声とモデル"));
     row(ui, lang.text("SV1 / SV2 / Flat 路径", "SV1 / SV2 / Flat folders", "SV1 / SV2 / Flat のパス"), |ui| {
         if ui.button(lang.text("配置声库目录…", "Configure voice folders…", "歌声フォルダーを設定…")).clicked() {
@@ -159,6 +173,30 @@ pub(super) fn rendering(app: &mut App, ui: &mut Ui) {
         if ui.button(lang.text("管理歌声…", "Manage voices…", "歌声を管理…")).clicked() {
             app.settings = false;
             app.voice_manager = true;
+        }
+    });
+    let mut cache = app.synthesis.library.settings.disk_weight_cache;
+    let before = cache;
+    toggle(ui, lang.text("本地模型权重缓存", "Local model weight cache", "モデル重みキャッシュ"), &mut cache);
+    if cache != before && let Err(error) = app.synthesis.set_disk_weight_cache(cache) {
+        app.error = Some(error);
+    }
+    let cache_id = ui.make_persistent_id("model-cache-size");
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(lang.text("查看占用", "Check usage", "使用量を確認")).clicked() {
+            match crate::synthesis::voice::weight_cache::size() {
+                Ok(bytes) => { ui.data_mut(|data| data.insert_temp(cache_id, bytes)); }
+                Err(error) => app.error = Some(error),
+            }
+        }
+        if ui.button(lang.text("清理", "Clear", "削除")).clicked() {
+            match crate::synthesis::voice::weight_cache::clear() {
+                Ok(()) => { ui.data_mut(|data| data.insert_temp(cache_id, 0_u64)); }
+                Err(error) => app.error = Some(error),
+            }
+        }
+        if let Some(bytes) = ui.data(|data| data.get_temp::<u64>(cache_id)) {
+            ui.weak(format!("{:.1} MiB", bytes as f64 / 1_048_576.0));
         }
     });
     section(ui, lang.text("音频导出", "Audio export", "音声書き出し"));

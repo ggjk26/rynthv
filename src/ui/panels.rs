@@ -1,5 +1,7 @@
 mod controls;
 mod dictionary;
+mod effects;
+pub(crate) use effects::end_frame as end_effect_frame;
 mod note;
 mod render;
 pub(crate) use note::end_performance_frame;
@@ -51,7 +53,7 @@ pub fn show(app: &mut App, ui: &mut Ui, column: Column) {
             ui.spacing_mut().interact_size.y = 28.0;
             ui.visuals_mut().widgets.inactive.corner_radius = CornerRadius::same(4);
             if app.editor.current_track().is_instrumental()
-                && matches!(column, Column::Note | Column::Voice | Column::Dictionary)
+                && matches!(column, Column::Note | Column::Voice | Column::Dictionary | Column::Effects)
             {
                 controls::padded(ui, |ui| {
                     ui.weak(lang.text("当前选择的是伴奏轨，请选择歌声音轨以编辑此项。", "An instrumental track is selected. Select a vocal track to edit these properties.", "伴奏トラックが選択されています。歌声トラックを選択してください。"));
@@ -61,6 +63,7 @@ pub fn show(app: &mut App, ui: &mut Ui, column: Column) {
             match column {
                 Column::Note => note::show(app, ui),
                 Column::Voice => super::voice_library::show(app, ui),
+                Column::Effects => effects::show(app, ui),
                 Column::Render => render::show(app, ui),
                 Column::Dictionary => dictionary::show(app, ui, rect.height() - header.height()),
                 Column::Script => controls::padded(ui, |ui| {

@@ -175,6 +175,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     super::pitch_anchor::draw(app, ui, canvas);
     super::retakes::show(app, ui, canvas, &references);
     scene::headers(app, ui, canvas, &references);
+    crate::ui::pitch_decoration::paint(app, ui, canvas);
+    crate::ui::pitch_decoration::hud(app, ui, canvas);
     if let Some(Gesture::Select { origin, .. }) = &app.gesture
         && let Some(p) = ui.input(|i| i.pointer.interact_pos())
     {

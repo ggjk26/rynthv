@@ -141,7 +141,14 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
             if item(ui, lang.text("导入音频…", "Import audio…", "オーディオをインポート…"), "", true) {
                 app.import_audio(None, &ctx);
             }
-            item(ui, lang.text("导出音频", "Export audio", "オーディオを書き出す"), "", false);
+            if item(ui, lang.text("导出 SVP…", "Export SVP…", "SVP を書き出す…"), "", true) {
+                app.export_svp();
+            }
+            if item(ui, lang.text("导出音频", "Export audio", "オーディオを書き出す"), "", true)
+                && !app.view.columns.contains(&Column::Render)
+            {
+                app.view.toggle(Column::Render);
+            }
         });
         ui.menu_button(lang.text("编辑", "Edit", "編集"), |ui| {
             if item(
@@ -220,7 +227,9 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
             item(ui, lang.text("解除组链接", "Unlink group", "グループのリンクを解除"), "", false);
         });
         ui.menu_button(lang.text("自动处理", "Automation", "自動処理"), |ui| {
-            item(ui, lang.text("装饰所选音符", "Decorate selected notes", "選択ノートを装飾"), "", false);
+            if item(ui, lang.text("装饰所选音符", "Decorate selected notes", "選択ノートを装飾"), "", !app.editor.selected.is_empty()) {
+                app.decoration = super::pitch_decoration::Draft::open(app);
+            }
             ui.add_enabled_ui(
                 !super::lanes::parameter_active(app) && !super::phonemes::phoneme_active(app),
                 |ui| {
@@ -268,6 +277,9 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
             item(ui, lang.text("打开脚本文件夹", "Open scripts folder", "スクリプトフォルダーを開く"), "", false);
         });
         ui.menu_button(lang.text("其他", "Other", "その他"), |ui| {
+            if item(ui, lang.text("人工神经网络性能调整工具…", "Neural network performance tuning…", "ニューラルネットワークの性能調整…"), "", true) {
+                app.cpu_tool.open = true;
+            }
             if item(ui, lang.text("关于 RynthV", "About RynthV", "RynthV について"), "", true) {
                 app.about = true;
             }

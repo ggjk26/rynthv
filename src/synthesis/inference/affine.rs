@@ -4,7 +4,10 @@ mod batch;
 
 use std::sync::Arc;
 
-use super::matrix::{DenseMatrix, MatrixError, check_length};
+use super::{
+    matrix::{DenseMatrix, MatrixError, check_length},
+    quantized::{self, FixedInput, Kernel},
+};
 
 pub const AFFINE_TYPE_ID: [u8; 16] = [
     0xff, 0xe7, 0x93, 0xdc, 0x27, 0x62, 0x4c, 0x3d, 0x31, 0xda, 0xe4, 0x51, 0x2f, 0x20, 0xf1, 0xc1,
@@ -50,14 +53,44 @@ impl Affine {
     pub fn execute_accumulate(&self, input: &[f32], output: &mut [f32]) -> Result<(), MatrixError> {
         check_length("affine input", self.input_channels(), input.len())?;
         check_length("affine output", self.output_channels(), output.len())?;
+        let mut scratch = FixedInput::default();
+        let fixed = self.fixed(input, crate::synthesis::execution::kernel(), &mut scratch);
         for (channel, target) in output.iter_mut().enumerate() {
-            let mut value = baseline_dot_from(self.matrix.row(channel), input, *target);
+            let mut value = self.dot(channel, input, fixed, *target);
             if let Some(bias) = &self.bias {
                 value += bias[channel];
             }
             *target = value;
         }
         Ok(())
+    }
+
+    fn fixed<'a>(
+        &self,
+        input: &[f32],
+        kernel: Kernel,
+        scratch: &'a mut FixedInput,
+    ) -> Option<&'a FixedInput> {
+        if !self
+            .matrix
+            .quantization()
+            .is_some_and(|value| value.bits == 8)
+        {
+            return None;
+        }
+        FixedInput::prepare(scratch, input, kernel)
+    }
+
+    fn dot(&self, row: usize, input: &[f32], fixed: Option<&FixedInput>, initial: f32) -> f32 {
+        if let Some((weights, scale)) = self.matrix.compact(row) {
+            quantized::dot(weights, scale, input, fixed, initial)
+        } else {
+            baseline_dot_from(
+                self.matrix.float_row(row).expect("prepared float weights"),
+                input,
+                initial,
+            )
+        }
     }
 
     pub fn execute(&self, input: &[f32], output: &mut [f32]) -> Result<(), MatrixError> {
@@ -86,10 +119,6 @@ impl Affine {
         check_length("affine output", outputs, output.len())?;
         self.execute_frames(input, output, frames)
     }
-}
-
-fn baseline_dot(weights: &[f32], input: &[f32]) -> f32 {
-    baseline_dot_from(weights, input, 0.0)
 }
 
 fn baseline_dot_from(weights: &[f32], input: &[f32], mut sum: f32) -> f32 {

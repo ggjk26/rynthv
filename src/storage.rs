@@ -2,15 +2,19 @@ use crate::model::*;
 use std::{collections::HashSet, fs, io::Write, path::Path};
 
 mod identity;
+mod rvp;
+mod svp;
+
+pub fn is_native_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rvp"))
+}
 
 pub fn load(path: &Path) -> Result<Project, String> {
     if fs::metadata(path).map_err(|e| e.to_string())?.len() > 64 * 1024 * 1024 {
         return Err("工程超过 64 MiB 读取上限".into());
     }
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let mut project: Project =
-        serde_json::from_slice(&bytes).map_err(|e| format!("SVP 解析失败：{e}"))?;
-    normalize_legacy_project(&mut project);
+    let mut project = if is_native_path(path) { rvp::decode(&bytes)? } else { svp::decode(&bytes)? };
     validate(&project)?;
     let base = std::path::absolute(path).map_err(|e| e.to_string())?;
     for track in &mut project.tracks {
@@ -32,6 +36,17 @@ pub fn load(path: &Path) -> Result<Project, String> {
 }
 
 pub fn save(path: &Path, project: &Project) -> Result<(), String> {
+    if !is_native_path(path) {
+        return Err("原生工程文件扩展名必须为 .rvp".into());
+    }
+    atomic_write(path, &rvp::encode(&project_for_write(path, project)?)?)
+}
+
+pub fn export_svp(path: &Path, project: &Project) -> Result<(), String> {
+    atomic_write(path, &svp::encode(project_for_write(path, project)?)?)
+}
+
+fn project_for_write(path: &Path, project: &Project) -> Result<Project, String> {
     validate(project)?;
     let mut ordered = project.clone();
     let base = std::path::absolute(path).map_err(|e| e.to_string())?;
@@ -49,8 +64,7 @@ pub fn save(path: &Path, project: &Project) -> Result<(), String> {
     {
         group.notes.sort_by_key(|n| n.onset);
     }
-    let bytes = serde_json::to_vec_pretty(&ordered).map_err(|e| e.to_string())?;
-    atomic_write(path, &bytes)
+    Ok(ordered)
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -161,6 +175,7 @@ fn validate(p: &Project) -> Result<(), String> {
         }
     }
     for track in &p.tracks {
+        if !track.effects.valid() || !track.unison.valid() { return bad("音轨效果或齐唱参数超出范围"); }
         if track.audio_clip().is_some_and(|c| !c.valid()) {
             return bad("伴奏文件路径或时间范围无效");
         }

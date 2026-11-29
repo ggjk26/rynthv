@@ -152,7 +152,13 @@ pub struct Preferences {
     pub control_hints: bool,
     #[serde(default)]
     pub graphics_backend: super::GraphicsBackend,
+    #[serde(default)]
+    pub quality_rendering: bool,
+    #[serde(default = "default_export_quality")]
+    pub export_high_quality: bool,
 }
+
+fn default_export_quality() -> bool { true }
 
 impl Default for Preferences {
     fn default() -> Self {
@@ -162,6 +168,8 @@ impl Default for Preferences {
             show_status_bar: true,
             control_hints: false,
             graphics_backend: super::GraphicsBackend::default(),
+            quality_rendering: false,
+            export_high_quality: true,
         }
     }
 }

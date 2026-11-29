@@ -1,9 +1,10 @@
 use super::{Runtime, events::WakeOnExit, mixer};
 use crate::{
-    model::{Extra, Project},
+    model::{Extra, Project, Unison, VocalEffects},
     synthesis::audio::{self, ChannelLayout, WaveFormat},
 };
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -27,6 +28,7 @@ enum AspirationMode {
 pub struct ExportRequest {
     pub outputs: Vec<(PathBuf, Option<u64>, ExportPart)>,
     format: WaveFormat,
+    processing: BTreeMap<u64, (VocalEffects, Unison)>,
 }
 
 fn add_outputs(
@@ -209,9 +211,29 @@ impl ExportRequest {
                 options.mode,
             );
         }
+        let bypass = project
+            .render_config
+            .get("bypassEffects")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let processing = project
+            .tracks
+            .iter()
+            .filter(|track| !track.is_instrumental())
+            .filter_map(|track| {
+                let effects = if bypass {
+                    VocalEffects::default()
+                } else {
+                    track.effects
+                };
+                (effects.active() || track.unison.members > 1)
+                    .then_some((track.id, (effects, track.unison)))
+            })
+            .collect();
         Ok(Self {
             outputs,
             format: options.format,
+            processing,
         })
     }
 }
@@ -245,6 +267,75 @@ impl Runtime {
             self.export_result = Some(Err("请等待当前工程合成完成后再导出".into()));
             return;
         }
+        let mut request = request;
+        if self.ensembles.export_quality
+            && !self.ensembles.quality_active
+            && (request
+                .processing
+                .values()
+                .any(|(_, unison)| unison.members > 1)
+                || (!self.export_owners.is_empty()
+                    && crate::synthesis::cpu::kernel(false) != crate::synthesis::cpu::kernel(true)))
+        {
+            self.export_result = None;
+            self.pending_quality_export = Some((request, revision));
+            self.update_render_mode();
+            return;
+        }
+        if self.ensembles.quality_active && !self.prepare_quality_mix(&mut request) {
+            return;
+        }
+        self.write_export(request);
+    }
+
+    pub(super) fn poll_quality_export(&mut self) {
+        let Some((_, revision)) = &self.pending_quality_export else {
+            return;
+        };
+        if self.last_revision != Some(*revision) || self.is_busy() {
+            return;
+        }
+        let (mut request, _) = self.pending_quality_export.take().unwrap();
+        if !self.prepare_quality_mix(&mut request) {
+            self.update_render_mode();
+            return;
+        }
+        self.export_override = true;
+        self.write_export(request);
+        if self.export.is_none() {
+            self.export_override = false;
+            self.update_render_mode();
+        }
+    }
+
+    fn prepare_quality_mix(&mut self, request: &mut ExportRequest) -> bool {
+        if let Some((_, error)) = self.failures.iter().find(|(id, _)| {
+            self.ensembles.is_companion(*id)
+                && self.voices.values().any(|voice| {
+                    voice.plan.output_controls.get(id).is_some_and(|track| {
+                        !track.reference_muted
+                            && track.mixer.get("mute").and_then(serde_json::Value::as_bool)
+                                != Some(true)
+                            && (self.solo_tracks.is_empty()
+                                || self.solo_tracks.contains(&track.track_id))
+                            && request
+                                .outputs
+                                .iter()
+                                .any(|(_, id, _)| id.is_none_or(|id| id == track.track_id))
+                    })
+                })
+        }) {
+            self.export_result = Some(Err(format!("齐唱重录失败：{error}")));
+            return false;
+        }
+        request.processing.retain(|_, (effects, unison)| {
+            *unison = Unison::default();
+            effects.active()
+        });
+        true
+    }
+
+    fn write_export(&mut self, request: ExportRequest) {
         let owners = self.export_owners.clone();
         let recordings = self.recordings.layers.clone();
         let solo = self.solo_tracks.clone();
@@ -269,7 +360,7 @@ impl Runtime {
                             .filter(|layer| track.is_none_or(|id| layer.track_id == id));
                         let mix = mixer::Mix::prepare(stems, &solo, backing)?;
                         for (path, _, part) in target {
-                            if let Some(audio) = mix.render(*part)? {
+                            if let Some(audio) = mix.render_tracks(*part, &request.processing)? {
                                 sources.push((path, audio));
                             }
                         }

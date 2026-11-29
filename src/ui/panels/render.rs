@@ -24,7 +24,11 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if editing || exporting {
             ui.disable();
         }
-        ui.weak(lang.text("目标文件夹", "Destination folder", "保存先フォルダー"));
+        ui.horizontal(|ui| {
+            let (icon, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+            crate::ui::icons::Icon::Project.paint(ui, icon, MUTED);
+            ui.weak(lang.text("目标文件夹", "Destination folder", "保存先フォルダー"));
+        });
         let directory_before = string(&config, "destination");
         let mut directory = directory_before.clone();
         ui.horizontal(|ui| {
@@ -125,6 +129,10 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             ],
             lang,
         );
+        let mut dry = config.get("bypassEffects").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        if ui.checkbox(&mut dry, lang.text("跳过人声效果", "Bypass vocal effects", "歌声エフェクトをバイパス")).changed() {
+            config.insert("bypassEffects".into(), dry.into());
+        }
         ui.weak(lang.text("气声输出", "Aspiration output", "息成分の書き出し"));
         ui.small(lang.text(
             "基于 vocoder 的 primary / secondary 原始分量导出；分离模式的主音与气声分别保留一致的采样时间、音量和声像。",

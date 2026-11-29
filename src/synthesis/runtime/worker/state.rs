@@ -113,6 +113,7 @@ impl<'network, 'tree> WorkState<'network, 'tree> {
                 self.force_publication = true;
             }
             Command::Retry => {
+                self.rebuild_source = true;
                 self.force_publication = true;
                 self.last_status_revision = None;
                 for owner in self.plan.requests.keys() {

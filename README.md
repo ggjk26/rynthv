@@ -70,6 +70,12 @@ Linux 可使用 `./target/release/rynthv --graphics=vulkan`。如需同时打开
 
 在「设置 → 常规 → 界面语言」切换简体中文、English、日本語，选择会随界面偏好保存，旧配置文件在缺少 language 字段时仍使用简体中文。当前已完成设置导航、常规设置和部分声库管理界面翻译；其他编辑器工具、错误消息和声库详情仍在逐步本地化。声库自身支持的歌唱语言与**界面语言**是两项独立设置。
 
+## 工程、试听与导出
+
+「文件 → 保存」创建原生 `.rvp` 工程，保留音轨效果、齐唱设置和项目词典。「文件 → 导出 SVP」生成兼容工程副本。伴奏仍引用外部音频文件。
+
+通过右侧「效果」面板调整当前人声轨的房间、均衡、压缩、混响和齐唱站位。「设置 → 渲染」可切换性能优先和音质优先。WAV 导出可自动启用音质优先，也可跳过人声效果。
+
 ## 声库与配置
 
 启动时如果 `synthesis.json` 损坏，RynthV 会先在同一目录保留 `synthesis-*.json.bak`，再写入内置通用配置。恢复后可在声库目录设置中查看备份路径并重新选择本机目录。
@@ -90,7 +96,7 @@ RynthV 使用清单里的 128 维 `duration_style`、32 维 `f0_style` 和唱法
 .\rynthv-synth.exe render-score --voice "D:\FlatVoice\info.200.nofs" --flat-models "D:\FlatModels" --input "D:\score.json" --wav "D:\render.wav"
 ```
 
-`--input` 接受 `examples/synthesis/mandarin-phrase.json` 所示的显式音素乐谱格式。可用 `--flat-timing` 指定独立时长模型文件。
+`--input` 接受 `examples/synthesis/mandarin-phrase.json` 所示的显式音素乐谱。`phones` 条目可填写 `duration_seconds`，未指定的音素按模型预测分配剩余时长。`--dump-duration FILE` 输出预测和应用后的音素时值。Flat 可用 `--flat-timing` 指定独立时长模型文件。
 
 ### Flat 模型预检
 

@@ -180,22 +180,26 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, track: &Track) {
             .get(field)
             .and_then(serde_json::Value::as_f64)
             .unwrap_or(reset);
-        let (value, response) = knob(ui, (track.id, field), center, old, min, max, reset);
-        let response = response.on_hover_text(format!("{label}  {old:.2}\n{}", lang.text("拖动调整，双击复位", "Drag to adjust; double-click to reset", "ドラッグで調整、ダブルクリックでリセット")));
-        if response.drag_started() || response.double_clicked() {
+        let mut value = old;
+        let pan = field == "pan";
+        let accent = super::track_color::TrackColors::new(track).accent;
+        let result = super::numeric::knob(
+            ui, Id::new((track.id, field)), center, 9.5, &mut value,
+            super::numeric::Spec {
+                range: (min, max), step: if pan { 0.05 } else { 1.0 },
+                fine_step: if pan { 0.01 } else { 0.1 }, decimals: 1,
+                unit: if pan { "pan" } else { " dB" }, reset, accent, snap_input: false,
+            }, lang,
+        );
+        ui.interact(Rect::from_center_size(center + vec2(0.0, 19.0), vec2(23.0, 14.0)),
+            Id::new((track.id, field, "label")), Sense::hover()).on_hover_text(label);
+        if result.changed {
             app.editor.begin(lang.text("调整混音", "Adjust mixer", "ミキサー調整"));
+            if let Some(target) = app.editor.project.tracks.iter_mut().find(|t| t.id == track.id) {
+                target.mixer.insert(field.into(), value.into());
+            }
         }
-        if value != old {
-            app.editor
-                .project
-                .tracks
-                .iter_mut()
-                .find(|t| t.id == track.id)
-                .unwrap()
-                .mixer
-                .insert(field.into(), value.into());
-        }
-        if response.drag_stopped() || response.double_clicked() {
+        if result.finished || (result.cancelled && result.changed) {
             app.editor.finish();
         }
         if field == "pan" {
@@ -261,42 +265,4 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, track: &Track) {
             app.editor.finish();
         }
     }
-}
-fn knob(
-    ui: &mut Ui,
-    id: (u64, &str),
-    center: Pos2,
-    value: f64,
-    min: f64,
-    max: f64,
-    reset: f64,
-) -> (f64, Response) {
-    let rect = Rect::from_center_size(center, vec2(21.0, 25.0));
-    let response = ui.interact(rect, Id::new(id), Sense::click_and_drag());
-    ui.painter().circle_filled(
-        center,
-        9.5,
-        if response.hovered() {
-            BUTTON_HOVER
-        } else {
-            Color32::from_rgb(77, 75, 81)
-        },
-    );
-    let normalized = if value <= reset {
-        ((value - reset) / (reset - min).max(1e-6)) * 0.5 + 0.5
-    } else {
-        ((value - reset) / (max - reset).max(1e-6)) * 0.5 + 0.5
-    };
-    let angle = (-225.0 + normalized as f32 * 270.0).to_radians();
-    let end = center + vec2(angle.cos(), angle.sin()) * 8.0;
-    ui.painter()
-        .line_segment([center, end], Stroke::new(1.0, MUTED));
-    let next = if response.double_clicked() {
-        reset
-    } else if response.dragged() {
-        (value - response.drag_delta().y as f64 * (max - min) / 160.0).clamp(min, max)
-    } else {
-        value
-    };
-    (next, response)
 }

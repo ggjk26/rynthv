@@ -12,7 +12,7 @@ pub const HELP: &str = r#"RynthV synthesis tools
   rynthv-synth import-context --identity U64 [OPTIONS]
   rynthv-synth import-context --process-id PID [OPTIONS] (Windows x64 only)
   rynthv-synth import-context --session-file PATH [OPTIONS] (Windows x64 only)
-  rynthv-synth plan-project --project SVP [OPTIONS]
+  rynthv-synth plan-project --project RVP_OR_SVP [OPTIONS]
   rynthv-synth run-module --file INDEX --tree INDEX --node INDEX --input JSON [OPTIONS]
   rynthv-synth resolve-phone --file INDEX --tree INDEX --language NAME --phone TOKEN [OPTIONS]
 
@@ -34,7 +34,8 @@ a voice reads only the saved RynthV context. Native SV1 voices do not need model
 contexts.
 Only the matching voice and model generation are imported; raw session data and
 model-condition values are not printed in the report.
-render-score: --profile FILE (requires a build with --features synth-profile)
+render-score: --dump-duration FILE (write the predicted and applied phone timeline)
+              --profile FILE (requires a build with --features synth-profile)
               --duration-identity U64 (explicit research conditioning;
               otherwise uses the saved RynthV context;
               not used by original SV1 models)
@@ -72,6 +73,7 @@ pub struct RenderArgs {
     pub input: PathBuf,
     pub wav: PathBuf,
     pub duration_identity: Option<u64>,
+    pub dump_duration: Option<PathBuf>,
     #[cfg(feature = "synth-profile")]
     pub profile: Option<PathBuf>,
 }
@@ -135,6 +137,7 @@ impl Args {
                         "--phone",
                         "--wav",
                         "--duration-identity",
+                        "--dump-duration",
                         "--profile",
                     ]
                     .contains(key)
@@ -235,12 +238,23 @@ impl Args {
                         .ok_or("render-score requires --wav FILE")?,
                 ),
                 duration_identity,
+                dump_duration: values.remove("--dump-duration").map(PathBuf::from),
                 #[cfg(feature = "synth-profile")]
                 profile,
             })
         } else {
             None
         };
+        if let Some(render) = &render {
+            let mut paths = std::collections::BTreeSet::new();
+            for path in [Some(&render.input), Some(&render.wav), render.dump_duration.as_ref(), output.as_ref()]
+                .into_iter().flatten()
+            {
+                let path = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))
+                    .map_err(|error| error.to_string())?;
+                if !paths.insert(path) { return Err("Input, WAV, duration dump, and report must be different files".into()); }
+            }
+        }
         if !values.is_empty() {
             return Err(format!(
                 "Options are not valid for this command: {}",

@@ -15,6 +15,9 @@ use crate::synthesis::{
 pub struct ScorePhone {
     pub language: String,
     pub token: String,
+    /// Explicit time for this phone on the model record's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<f64>,
     #[serde(default)]
     pub source: Option<crate::model::SourcePhone>,
     #[serde(default)]
@@ -128,7 +131,8 @@ impl ExplicitScore {
             }
             for phone in &note.phones {
                 phone.attributes.validate().map_err(VoiceError::new)?;
-                if phone.token.is_empty()
+                if phone.duration_seconds.is_some_and(|seconds| !seconds.is_finite() || !(0.0..=600.0).contains(&seconds))
+                    || phone.token.is_empty()
                     || phone.token.chars().any(char::is_whitespace)
                     || phone
                         .source_note_onset_seconds
@@ -186,6 +190,7 @@ impl ExplicitScore {
                     .map(|phone| ExplicitPhone {
                         language: phone.language.clone(),
                         token: phone.token.clone(),
+                        duration_seconds: phone.duration_seconds,
                         source: phone.source,
                         attributes: phone.attributes,
                         source_note_onset_seconds: phone.source_note_onset_seconds,

@@ -11,7 +11,7 @@ use super::{
     events::{Events, WakeOnExit},
 };
 use crate::synthesis::{
-    audio::{LiveAudio, RenderedAudio},
+    audio::RenderedAudio,
     plan::{OwnerId, RenderPlan},
     render_cache::{CacheStats, PublishedOwner},
     rendered::{PhonemeSnapshot, VisualPatch, VisualSnapshot},
@@ -65,7 +65,7 @@ pub(super) enum Event {
     },
     Source {
         revision: u64,
-        source: Option<Arc<LiveAudio>>,
+        source: Option<super::mixer::TrackSources>,
     },
     Publication {
         revision: u64,

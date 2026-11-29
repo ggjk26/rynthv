@@ -1,5 +1,7 @@
+use super::piano::score::PianoScore;
 use super::{LiveAudio, RenderedAudio, metronome::Metronome};
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, sync::{Arc, Mutex}};
+use super::fx::{self, MixControl, VocalChain};
 
 /// A decoded recording and cheap placement/mixer metadata. Moving or mixing a
 /// recording never copies its PCM or recomputes its waveform index.
@@ -37,11 +39,26 @@ impl AudioLayer {
 
 /// Both sources share one device clock. Pending vocal/recording regions stop
 /// the whole mix, so accompaniment cannot run ahead while vocals are loading.
+pub(crate) struct VocalTrack {
+    pub sources: Vec<Arc<LiveAudio>>,
+    pub control: Arc<MixControl>,
+    pub render: Mutex<TrackPlayback>,
+}
+
+pub(crate) struct TrackPlayback {
+    pub chain: VocalChain,
+    pub position: Option<usize>,
+    pub previous: [f32; 2],
+    pub current: [f32; 2],
+}
+
 pub struct PlaybackSource {
     pub(crate) metronome: Option<Arc<Metronome>>,
     pub(crate) vocals: Vec<Arc<LiveAudio>>,
+    pub(crate) tracks: Vec<VocalTrack>,
     pub(crate) layers: Vec<AudioLayer>,
     pub(crate) pending: Vec<Range<usize>>,
+    pub(crate) piano: Option<Arc<PianoScore>>,
     total_frames: usize,
 }
 
@@ -57,7 +74,9 @@ impl PlaybackSource {
             .max(layers.iter().map(AudioLayer::end_frame).max().unwrap_or(0));
         Self {
             metronome: None,
+            piano: None,
             vocals,
+            tracks: Vec::new(),
             layers,
             pending,
             total_frames,
@@ -66,6 +85,30 @@ impl PlaybackSource {
 
     pub fn total_frames(&self) -> usize {
         self.total_frames
+    }
+
+    pub(crate) fn with_tracks(
+        mut self, tracks: impl Iterator<Item = (Vec<Arc<LiveAudio>>, Arc<MixControl>)>,
+    ) -> Self {
+        for (sources, control) in tracks {
+            let (effects, unison) = control.settings().unwrap_or_default();
+            let end = sources.iter().map(|source| source.total_frames()).max().unwrap_or(0);
+            self.total_frames = self.total_frames.max(end.saturating_add(fx::tail(effects, unison)));
+            self.tracks.push(VocalTrack {
+                sources, control,
+                render: Mutex::new(TrackPlayback {
+                    chain: VocalChain::new(effects, unison), position: None,
+                    previous: [0.0; 2], current: [0.0; 2],
+                }),
+            });
+        }
+        self
+    }
+
+    pub(crate) fn with_piano(mut self, piano: Option<Arc<PianoScore>>) -> Self {
+        if let Some(score) = &piano { self.total_frames = self.total_frames.max(score.end_frame()); }
+        self.piano = piano;
+        self
     }
 
     pub fn with_metronome(mut self, metronome: Arc<Metronome>) -> Self {

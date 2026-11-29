@@ -1,6 +1,7 @@
 mod context;
 mod control;
 mod events;
+mod ensemble;
 mod export;
 mod library;
 mod metronome;
@@ -55,6 +56,9 @@ pub struct Runtime {
     pending_voices: BTreeSet<OwnerId>,
     project_error: Option<String>,
     recordings: mixer::RecordingMix,
+    piano: Option<std::sync::Arc<super::audio::piano::score::PianoScore>>,
+    source_end_seconds: std::cell::Cell<f64>,
+    effects: BTreeMap<u64, std::sync::Arc<super::audio::fx::MixControl>>,
     last_audio_generation: u64,
     metronome: metronome::MetronomeState,
     playback: playback::Playback,
@@ -62,6 +66,9 @@ pub struct Runtime {
     visuals: BTreeMap<OwnerId, VisualTimeline>,
     phonemes: BTreeMap<OwnerId, PhonemeSnapshot>,
     export: Option<Receiver<Result<Vec<PathBuf>, String>>>,
+    ensembles: ensemble::Ensembles,
+    pending_quality_export: Option<(ExportRequest, u64)>,
+    export_override: bool,
     last_revision: Option<u64>,
     request_serial: u64,
     desired_playing: bool,
@@ -91,6 +98,9 @@ impl Runtime {
             pending_voices: BTreeSet::new(),
             project_error: None,
             recordings: mixer::RecordingMix::default(),
+            piano: None,
+            source_end_seconds: std::cell::Cell::new(0.0),
+            effects: BTreeMap::new(),
             last_audio_generation: 0,
             metronome: metronome::MetronomeState::default(),
             playback: playback::Playback::new(repaint.clone()),
@@ -98,6 +108,9 @@ impl Runtime {
             visuals: BTreeMap::new(),
             phonemes: BTreeMap::new(),
             export: None,
+            ensembles: ensemble::Ensembles::default(),
+            pending_quality_export: None,
+            export_override: false,
             last_revision: None,
             request_serial: 0,
             desired_playing: false,
@@ -114,15 +127,20 @@ impl Runtime {
         self.poll_library();
         self.poll_context_import();
         self.poll_voices();
+        self.poll_quality_export();
         if let Some(rx) = &self.export {
             match rx.try_recv() {
                 Ok(result) => {
                     self.export_result = Some(result);
                     self.export = None;
+                    self.export_override = false;
+                    self.update_render_mode();
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.export_result = Some(Err("音频导出线程意外终止。".into()));
                     self.export = None;
+                    self.export_override = false;
+                    self.update_render_mode();
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -165,9 +183,16 @@ impl Runtime {
         // previous project's audio-generation identity.
         self.export_result = None;
         self.export = None;
+        self.pending_quality_export = None;
+        self.export_override = false;
+        self.ensembles.clear();
+        self.update_render_mode();
         self.last_audio_generation = 0;
         self.instrumentals = super::instrumental::AudioLibrary::default();
         self.recordings = mixer::RecordingMix::default();
+        self.piano = None;
+        self.source_end_seconds.set(0.0);
+        self.effects.clear();
         self.recording_error = None;
         self.planner.reset();
         self.routes.clear();
@@ -223,7 +248,7 @@ impl Runtime {
             })
     }
     pub fn has_audio(&self) -> bool {
-        self.voices.values().any(|v| v.audio.is_some()) || !self.recordings.layers.is_empty()
+        self.voices.values().any(|v| v.audio.is_some()) || !self.recordings.layers.is_empty() || self.piano.is_some()
     }
     pub fn visuals(&self, owner: OwnerId) -> Option<&VisualTimeline> {
         self.visuals.get(&owner)
@@ -232,7 +257,7 @@ impl Runtime {
         self.phonemes.get(&owner)
     }
     pub fn is_exporting(&self) -> bool {
-        self.export.is_some()
+        self.export.is_some() || self.pending_quality_export.is_some()
     }
     pub fn audio_duration(&self) -> Option<f64> {
         let seconds = self
@@ -256,7 +281,9 @@ impl Runtime {
             "歌声需要导入模型上下文"
         } else if self.desired_playing && self.playback.snapshot().buffering {
             "正在准备播放位置的音频"
-        } else if self.stats.running > 0 || self.stats.queued > 0 {
+        } else if self.voices.values().any(|voice| voice.waiting)
+            || self.stats.running > 0 || self.stats.queued > 0
+        {
             "正在合成歌声"
         } else if self.error.is_some() || self.stats.failed > 0 {
             "歌声合成失败 · 查看渲染面板"

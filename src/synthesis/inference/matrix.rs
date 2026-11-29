@@ -1,4 +1,4 @@
-//! Prepared dense weights for CPU float execution.
+//! Prepared dense weights for CPU execution.
 
 use std::{fmt, sync::Arc};
 
@@ -57,8 +57,17 @@ pub struct Quantization {
 pub struct DenseMatrix {
     rows: usize,
     columns: usize,
-    values: Arc<[f32]>,
+    weights: Weights,
     quantization: Option<Quantization>,
+}
+
+#[derive(Clone)]
+enum Weights {
+    Float(Arc<[f32]>),
+    I8 {
+        values: Arc<[i8]>,
+        scales: Arc<[f32]>,
+    },
 }
 
 impl DenseMatrix {
@@ -72,7 +81,7 @@ impl DenseMatrix {
         Ok(Self {
             rows,
             columns,
-            values,
+            weights: Weights::Float(values),
             quantization: None,
         })
     }
@@ -105,23 +114,33 @@ impl DenseMatrix {
         {
             return Err(MatrixError::InvalidScale);
         }
-        let mut decoded = vec![0.0; count];
-        for (output, &scale) in scales.iter().enumerate() {
-            let factor = scale * divisor;
-            for input in 0..columns {
-                let index = (input * rows + output) * bytes;
-                let signed = if bits == 8 {
-                    values[index] as i8 as f32
-                } else {
-                    i16::from_le_bytes([values[index], values[index + 1]]) as f32
-                };
-                decoded[output * columns + input] = signed * factor;
+        let weights = if bits == 8 {
+            let mut packed = vec![0_i8; count];
+            for output in 0..rows {
+                for input in 0..columns {
+                    packed[output * columns + input] = values[input * rows + output] as i8;
+                }
             }
-        }
+            Weights::I8 {
+                values: packed.into(),
+                scales: scales.iter().map(|scale| scale * divisor).collect(),
+            }
+        } else {
+            let mut decoded = vec![0.0; count];
+            for (output, &scale) in scales.iter().enumerate() {
+                let factor = scale * divisor;
+                for input in 0..columns {
+                    let index = (input * rows + output) * bytes;
+                    let signed = i16::from_le_bytes([values[index], values[index + 1]]) as f32;
+                    decoded[output * columns + input] = signed * factor;
+                }
+            }
+            Weights::Float(decoded.into())
+        };
         Ok(Self {
             rows,
             columns,
-            values: decoded.into(),
+            weights,
             quantization: Some(Quantization {
                 bits,
                 input_exponent,
@@ -141,8 +160,32 @@ impl DenseMatrix {
         self.quantization
     }
 
-    pub(super) fn row(&self, output: usize) -> &[f32] {
-        &self.values[output * self.columns..(output + 1) * self.columns]
+    pub(super) fn compact(&self, output: usize) -> Option<(&[i8], f32)> {
+        let Weights::I8 { values, scales } = &self.weights else {
+            return None;
+        };
+        let start = output * self.columns;
+        Some((&values[start..start + self.columns], scales[output]))
+    }
+
+    pub(super) fn float_row(&self, output: usize) -> Option<&[f32]> {
+        let Weights::Float(values) = &self.weights else {
+            return None;
+        };
+        let start = output * self.columns;
+        Some(&values[start..start + self.columns])
+    }
+
+    pub(super) fn row(&self, output: usize) -> impl Iterator<Item = f32> + '_ {
+        let float = self.float_row(output);
+        let compact = self.compact(output);
+        (0..self.columns).map(move |i| match float {
+            Some(values) => values[i],
+            None => {
+                let (weights, scale) = compact.expect("matrix row storage");
+                f32::from(weights[i]) * scale
+            }
+        })
     }
 }
 

@@ -123,9 +123,8 @@ pub(super) fn update_gesture(app: &mut App, ui: &Ui, rect: Rect) {
             let mut delta = if snapping {
                 ticks(
                     app.view
-                        .snap_beat(beats(anchor + reference.blick_offset + raw)),
-                ) - reference.blick_offset
-                    - anchor
+                        .snap_beat(beats(anchor.saturating_add(reference.blick_offset).saturating_add(raw))),
+                ).saturating_sub(reference.blick_offset).saturating_sub(*anchor)
             } else {
                 raw
             };
@@ -141,16 +140,17 @@ pub(super) fn update_gesture(app: &mut App, ui: &Ui, rect: Rect) {
             let max_pitch = notes.iter().map(|n| n.pitch).max().unwrap_or(127);
             pitch = pitch.clamp(-min_pitch, 127 - max_pitch);
             let min_onset = notes.iter().map(|n| n.onset).min().unwrap_or(0);
-            // Limit the shared resize delta by the shortest selected note. Notes
-            // already shorter than this grid may grow, but cannot shrink further.
+            let max_end = notes.iter().map(|n| n.onset.saturating_add(n.duration)).max().unwrap_or(0);
+            let first = reference.blick_absolute_begin.saturating_sub(reference.blick_offset);
+            let last = reference.visible_end().saturating_sub(reference.blick_offset);
+            let left_growth = first.saturating_sub(min_onset).min(0);
+            let right_growth = last.saturating_sub(max_end).max(0);
             let shortest = notes.iter().map(|n| n.duration).min().unwrap_or(minimum);
             let max_shrink = (shortest - minimum).max(0);
             delta = match kind {
-                NoteDrag::Move => delta.max(-min_onset - reference.blick_offset),
-                NoteDrag::Left => {
-                    delta.clamp((-min_onset - reference.blick_offset).min(0), max_shrink)
-                }
-                NoteDrag::Right => delta.max(-max_shrink),
+                NoteDrag::Move => delta.clamp(left_growth, right_growth),
+                NoteDrag::Left => delta.clamp(left_growth, max_shrink),
+                NoteDrag::Right => delta.clamp(-max_shrink, right_growth),
             };
             if let Some(neighbor) = adjacent {
                 // The boundary moves, but the combined time span is invariant.

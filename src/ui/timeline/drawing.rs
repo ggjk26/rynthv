@@ -77,14 +77,13 @@ pub fn playhead_line(ui: &Ui, rect: Rect, view: &Viewport, position: i64) {
 }
 
 pub fn playhead(ui: &Ui, rect: Rect, baseline: f32, view: &Viewport, position: i64) {
-    playhead_line(
-        ui,
-        Rect::from_min_max(pos2(rect.left(), baseline), rect.max),
-        view,
-        position,
-    );
-    let x = x_at(rect, view, beats(position));
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    draw_playhead(&painter, rect, baseline, view, position);
+}
+
+pub(crate) fn draw_playhead(painter: &Painter, rect: Rect, baseline: f32, view: &Viewport, position: i64) {
+    let x = x_at(rect, view, beats(position));
+    painter.vline(x, baseline..=rect.bottom(), Stroke::new(1.0, TEXT));
     let top = baseline - 14.0;
     painter.rect_filled(
         Rect::from_min_size(pos2(x - 4.0, top), vec2(8.0, 9.0)),

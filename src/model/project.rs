@@ -176,9 +176,15 @@ pub struct Track {
         skip_serializing_if = "Option::is_none"
     )]
     pub instrumental: Option<InstrumentalTrack>,
+    #[serde(default, rename = "rynthvEffects", skip_serializing_if = "default_value")]
+    pub effects: VocalEffects,
+    #[serde(default, rename = "rynthvUnison", skip_serializing_if = "default_value")]
+    pub unison: Unison,
     #[serde(flatten)]
     pub extra: Extra,
 }
+fn default_value<T: Default + PartialEq>(value: &T) -> bool { *value == T::default() }
+
 impl Track {
     pub fn new(index: usize) -> Self {
         let main_group = Group::new("main");
@@ -199,6 +205,8 @@ impl Track {
             ]),
             extra: BTreeMap::from([("renderEnabled".into(), json!(false))]),
             instrumental: None,
+            effects: VocalEffects::default(),
+            unison: Unison::default(),
         }
     }
     pub fn references(&self) -> impl Iterator<Item = &GroupRef> {
@@ -247,7 +255,7 @@ impl Default for Project {
             render_config: BTreeMap::from([
                 ("destination".into(), json!("")),
                 ("filename".into(), json!("未命名")),
-                ("numChannels".into(), json!(1)),
+                ("numChannels".into(), json!(2)),
                 ("aspirationFormat".into(), json!("noAspiration")),
                 ("bitDepth".into(), json!(16)),
                 ("sampleRate".into(), json!(44100)),

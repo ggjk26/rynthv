@@ -4,6 +4,7 @@
 //! Decoded model resources are not serialized.
 
 mod archive;
+pub mod weight_cache;
 mod bundled;
 mod catalog;
 mod config;

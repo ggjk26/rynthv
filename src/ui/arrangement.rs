@@ -4,12 +4,12 @@ use super::{
     label,
     state::DragPayload,
     theme::*,
-    timeline::*,
+    timeline::{ARRANGEMENT_GRID, draw_ruler, follow_playhead, grid, loop_region, scroll},
 };
 use crate::{app::App, model::*};
 use eframe::egui::*;
 
-pub fn show(app: &mut App, ui: &mut Ui) {
+pub fn show(app: &mut App, ui: &mut Ui) -> Option<impl FnOnce(i64) + use<>> {
     let lang = app.preferences.language;
     let rect = ui.max_rect();
     if ui.rect_contains_pointer(rect) && ui.input(|input| input.pointer.any_pressed()) {
@@ -85,7 +85,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         });
     });
     if app.view.arrangement_collapsed {
-        return;
+        return None;
     }
     let ruler = Rect::from_min_max(
         pos2(rect.left() + gutter, rect.top()),
@@ -225,11 +225,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         &mut app.view.arrangement,
         beats(app.editor.project.end()) + 32.0,
     );
-    playhead(
-        ui,
-        Rect::from_min_max(ruler.min, body.max),
-        ruler.bottom(),
-        &app.view.arrangement,
-        app.editor.transport.position,
-    );
+    let rect = Rect::from_min_max(ruler.min, body.max);
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let view = app.view.arrangement.clone();
+    Some(move |position| super::timeline::draw_playhead(&painter, rect, ruler.bottom(), &view, position))
 }

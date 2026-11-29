@@ -38,6 +38,8 @@ pub struct SynthesisSettings {
     pub sv1_databases: Option<PathBuf>,
     pub flat_databases: Option<PathBuf>,
     pub flat_models: Option<PathBuf>,
+    #[serde(default)]
+    pub disk_weight_cache: bool,
     /// External DNNI v3 graph used only when an SV2 voice lacks Duration.
     #[serde(default)]
     pub sv2_duration_model: Option<PathBuf>,
@@ -59,6 +61,7 @@ impl SynthesisSettings {
             sv2_duration: self.sv2_duration_model.clone(),
             flat_models: self.flat_models.clone(),
             flat_timing: self.flat_timing_model.clone(),
+            disk_weight_cache: self.disk_weight_cache.then(|| super::voice::weight_cache::directory().ok()).flatten(),
         }
     }
 }

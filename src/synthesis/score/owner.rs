@@ -126,6 +126,7 @@ impl ExplicitScore {
                     duration_seconds: gap_seconds,
                     pitch: previous_pitch,
                     phones: vec![ScorePhone {
+                                duration_seconds: None,
                         language: language.id().to_owned(),
                         token: "sil".to_owned(),
                         source: None,
@@ -198,6 +199,7 @@ impl ExplicitScore {
                             let index = phone_index;
                             phone_index += 1;
                             ScorePhone {
+                                duration_seconds: None,
                                 language: note_language.id().to_owned(),
                                 token,
                                 source: Some(crate::model::SourcePhone {

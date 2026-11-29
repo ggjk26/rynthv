@@ -5,22 +5,22 @@
 mod live;
 mod recordings;
 use super::export::ExportPart;
-pub(super) use live::LiveMixer;
+pub(super) use live::{LiveMixer, TrackSources};
 pub(super) use recordings::{RecordingMix, recordings};
 
 use crate::{
-    model::Extra,
+    model::{Extra, Unison, VocalEffects},
     synthesis::{
-        audio::{AudioLayer, ChannelLayout, RenderedAudio},
+        audio::{AudioLayer, ChannelLayout, RenderedAudio, fx::{self, VocalChain}},
         render_cache::PublishedOwner,
     },
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 const NATIVE_SAMPLE_RATE: u32 = 48_000;
 
-struct Controls {
-    mute: bool,
+pub(super) struct Controls {
+    pub(super) mute: bool,
     solo: bool,
     gain: f64,
     pan: f64,
@@ -121,43 +121,78 @@ impl<'a> Mix<'a> {
     }
 
     pub fn render(&self, part: ExportPart) -> Result<Option<Arc<RenderedAudio>>, String> {
-        if self.spans.is_empty() {
-            return Ok(None);
-        }
-        let sample_count = self.frames.checked_mul(2).ok_or("混音样本数量溢出")?;
-        let mut samples = Vec::new();
-        samples
-            .try_reserve_exact(sample_count)
-            .map_err(|error| format!("无法分配立体声混音缓冲区：{error}"))?;
-        samples.resize(sample_count, 0.0_f32);
+        self.render_tracks(part, &BTreeMap::new())
+    }
+
+    pub fn render_tracks(
+        &self, part: ExportPart, processing: &BTreeMap<u64, (VocalEffects, Unison)>,
+    ) -> Result<Option<Arc<RenderedAudio>>, String> {
+        if self.spans.is_empty() { return Ok(None); }
+        let mut tracks = BTreeMap::<u64, (usize, usize, Vec<&Span<'_>>)>::new();
         for span in &self.spans {
-            let pcm = match (part, span.owner) {
-                (ExportPart::Full, _) | (ExportPart::Primary, None) => span.audio.samples(),
-                (ExportPart::Secondary, None) => continue,
-                (part, Some(owner)) => owner
-                    .components
-                    .component_samples(span.audio, part == ExportPart::Secondary)
-                    .map_err(|error| format!("音符组 {} 分量拆分失败：{error}", owner.owner.0))?,
-            };
-            let channels = span.audio.layout().channels();
-            let source =
-                &pcm[span.source_start * channels..(span.source_start + span.frames) * channels];
-            let destination =
-                &mut samples[span.output_start * 2..(span.output_start + span.frames) * 2];
-            for (input, output) in source
-                .chunks_exact(channels)
-                .zip(destination.as_chunks_mut::<2>().0)
+            if let Some(owner) = span.owner && processing.contains_key(&owner.controls.track_id) {
+                let (start, end, spans) = tracks.entry(owner.controls.track_id)
+                    .or_insert((span.output_start, 0, Vec::new()));
+                *start = (*start).min(span.output_start);
+                *end = (*end).max(span.output_start + span.frames);
+                spans.push(span);
+            }
+        }
+        let frames = tracks.iter().try_fold(self.frames, |end, (id, (_, last, _))| {
+            let (effects, unison) = processing[id];
+            last.checked_add(fx::tail(effects, unison)).map(|last| end.max(last))
+                .ok_or("效果尾音结束位置溢出")
+        })?;
+        let mut samples = mix_buffer(frames)?;
+        for span in &self.spans {
+            if span.owner.is_none_or(|owner| !tracks.contains_key(&owner.controls.track_id)) {
+                mix_span(span, part, 0, &mut samples)?;
+            }
+        }
+        for (id, (start, end, spans)) in tracks {
+            let (effects, unison) = processing[&id];
+            let mut dry = mix_buffer(end - start + fx::tail(effects, unison))?;
+            for span in spans { mix_span(span, part, start, &mut dry)?; }
+            let mut chain = VocalChain::new(effects, unison);
+            chain.seek(start);
+            for (input, output) in dry.as_chunks::<2>().0.iter()
+                .zip(samples[start * 2..].as_chunks_mut::<2>().0)
             {
-                let right = input[channels - 1];
-                output[0] = (f64::from(output[0]) + f64::from(input[0]) * span.left) as f32;
-                output[1] = (f64::from(output[1]) + f64::from(right) * span.right) as f32;
+                let wet = chain.process(*input);
+                output[0] += wet[0];
+                output[1] += wet[1];
             }
         }
         RenderedAudio::new(NATIVE_SAMPLE_RATE, 0.0, ChannelLayout::Stereo, samples)
-            .map(Arc::new)
-            .map(Some)
+            .map(Arc::new).map(Some)
             .map_err(|error| format!("混音输出无效：{error}"))
     }
+}
+
+fn mix_buffer(frames: usize) -> Result<Vec<f32>, String> {
+    let size = frames.checked_mul(2).ok_or("混音样本数量溢出")?;
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(size).map_err(|error| format!("无法分配混音缓冲区：{error}"))?;
+    samples.resize(size, 0.0);
+    Ok(samples)
+}
+
+fn mix_span(span: &Span<'_>, part: ExportPart, origin: usize, output: &mut [f32]) -> Result<(), String> {
+    let pcm = match (part, span.owner) {
+        (ExportPart::Full, _) | (ExportPart::Primary, None) => span.audio.samples(),
+        (ExportPart::Secondary, None) => return Ok(()),
+        (part, Some(owner)) => owner.components.component_samples(span.audio, part == ExportPart::Secondary)
+            .map_err(|error| format!("音符组 {} 分量拆分失败：{error}", owner.owner.0))?,
+    };
+    let channels = span.audio.layout().channels();
+    let source = &pcm[span.source_start * channels..(span.source_start + span.frames) * channels];
+    let start = span.output_start - origin;
+    let destination = &mut output[start * 2..(start + span.frames) * 2];
+    for (input, output) in source.chunks_exact(channels).zip(destination.as_chunks_mut::<2>().0) {
+        output[0] = (f64::from(output[0]) + f64::from(input[0]) * span.left) as f32;
+        output[1] = (f64::from(output[1]) + f64::from(input[channels - 1]) * span.right) as f32;
+    }
+    Ok(())
 }
 
 fn prepare_span(owner: &PublishedOwner, controls: Controls) -> Result<Option<Span<'_>>, String> {
@@ -200,7 +235,7 @@ fn prepare_span(owner: &PublishedOwner, controls: Controls) -> Result<Option<Spa
 }
 
 impl Controls {
-    fn gains(&self, layout: ChannelLayout) -> (f64, f64) {
+    pub(super) fn gains(&self, layout: ChannelLayout) -> (f64, f64) {
         let (left, right) = match layout {
             ChannelLayout::Mono => {
                 let angle = (self.pan + 1.0) * std::f64::consts::FRAC_PI_4;
@@ -223,7 +258,7 @@ fn native_bound(project_sample: i64, project_rate: u32) -> Result<usize, String>
 }
 
 impl Controls {
-    fn read(extra: &Extra) -> Result<Self, String> {
+    pub(super) fn read(extra: &Extra) -> Result<Self, String> {
         crate::synthesis::mixing_options::validate_mixer(extra)?;
         let mute = boolean(extra, "mute")?;
         let solo = boolean(extra, "solo")?;

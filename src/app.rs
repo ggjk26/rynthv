@@ -35,6 +35,8 @@ pub struct App {
     pub settings: bool,
     pub voice_manager: bool,
     pub about: bool,
+    pub cpu_tool: ui::cpu_tool::Tool,
+    pub decoration: Option<ui::pitch_decoration::Draft>,
     pub piano_tool: ui::piano::Tool,
     pub piano_anchor: ui::piano::AnchorSelection,
     pub parameter_lane: ui::lanes::ParameterSelection,
@@ -134,6 +136,8 @@ impl App {
             settings: false,
             voice_manager: false,
             about: false,
+            cpu_tool: ui::cpu_tool::Tool::default(),
+            decoration: None,
             piano_tool: ui::piano::Tool::NoteSelect,
             piano_anchor: ui::piano::AnchorSelection::default(),
             parameter_lane: ui::lanes::ParameterSelection::default(),
@@ -217,23 +221,22 @@ impl App {
             Err(e) => self.error = Some(e),
         }
     }
-    pub fn save_project(&mut self, save_as: bool) -> bool {
+    fn finish_project_edits(&mut self) {
         ui::phonemes::phoneme_deactivate(self);
         ui::piano::cancel_audition(self);
         ui::tempo_input::finish(self);
         self.commit_lyric();
         self.commit_phoneme_text();
         self.editor.finish();
-        let path = if save_as || self.path.is_none() {
-            let name = self
-                .path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or(self.preferences.language.text("未命名.svp", "Untitled.svp", "無題.svp"));
+    }
+
+    pub fn save_project(&mut self, save_as: bool) -> bool {
+        self.finish_project_edits();
+        let lang = self.preferences.language;
+        let path = if save_as || self.path.as_deref().is_none_or(|path| !storage::is_native_path(path)) {
             rfd::FileDialog::new()
-                .add_filter(self.preferences.language.text("Synthesizer V 工程", "Synthesizer V project", "Synthesizer V プロジェクト"), &["svp"])
-                .set_file_name(name)
+                .add_filter(lang.text("RynthV 工程", "RynthV project", "RynthV プロジェクト"), &["rvp"])
+                .set_file_name(self.project_file_name("rvp"))
                 .save_file()
         } else {
             self.path.clone()
@@ -241,8 +244,8 @@ impl App {
         let Some(mut path) = path else {
             return false;
         };
-        if path.extension().is_none() {
-            path.set_extension("svp");
+        if !storage::is_native_path(&path) {
+            path.set_extension("rvp");
         }
         match storage::save(&path, &self.editor.project) {
             Ok(()) => {
@@ -257,6 +260,30 @@ impl App {
             }
         }
     }
+    fn project_file_name(&self, extension: &str) -> String {
+        let stem = self.path.as_ref().and_then(|path| path.file_stem())
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(self.preferences.language.text("未命名", "Untitled", "無題"));
+        format!("{stem}.{extension}")
+    }
+
+    pub fn export_svp(&mut self) {
+        self.finish_project_edits();
+        let lang = self.preferences.language;
+        let Some(mut path) = rfd::FileDialog::new()
+            .add_filter(lang.text("Synthesizer V 工程", "Synthesizer V project", "Synthesizer V プロジェクト"), &["svp"])
+            .set_file_name(self.project_file_name("svp"))
+            .save_file()
+        else { return };
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svp")) {
+            path.set_extension("svp");
+        }
+        match storage::export_svp(&path, &self.editor.project) {
+            Ok(()) => self.status = lang.text("已导出 SVP", "SVP exported", "SVP を書き出しました").into(),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
     pub fn request_file(&mut self, action: FileAction, ctx: &Context) {
         ui::phonemes::phoneme_deactivate(self);
         ui::piano::cancel_audition(self);
@@ -300,7 +327,7 @@ impl App {
             }
             FileAction::Open => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter(self.preferences.language.text("Synthesizer V 工程", "Synthesizer V project", "Synthesizer V プロジェクト"), &["svp"])
+                    .add_filter(self.preferences.language.text("工程文件", "Project files", "プロジェクトファイル"), &["rvp", "svp"])
                     .pick_file()
                 {
                     self.open_path(path);
@@ -433,7 +460,8 @@ impl eframe::App for App {
         } else {
             self.editor.transport.update(
                 &self.editor.project.time,
-                self.editor.project.end().max(32 * QUARTER),
+                self.editor.project.end().max(32 * QUARTER)
+                    .max(self.editor.project.time.position_at(self.synthesis.playback_end_seconds())),
                 audio_seconds,
             )
         };
@@ -448,6 +476,7 @@ impl eframe::App for App {
             && !self.voice_manager
             && self.synthesis.context_import.dialog.is_none()
             && !self.about
+            && self.decoration.is_none()
             && self.rename.is_none()
             && self.time_edit.is_none()
             && self.bpm_edit.is_none()
@@ -526,6 +555,8 @@ impl eframe::App for App {
         }
         self.dialogs(&ctx);
         ui::rename::show(self, &ctx);
+        ui::pitch_decoration::show(self, &ctx);
+        ui::cpu_tool::show(self, &ctx);
         if self.pending.is_none() && self.error.is_none() {
             ui::time_edit::show(self, &ctx);
             ui::fill_lyrics::show(self, &ctx);
@@ -538,7 +569,9 @@ impl eframe::App for App {
         ui::lanes::end_parameter_frame(self, &ctx);
         ui::phonemes::end_phoneme_frame(self, &ctx);
         ui::panels::end_performance_frame(self, &ctx);
+        ui::panels::end_effect_frame(self, &ctx);
         ui::voice_library::end_parameter_frame(self, &ctx);
+        self.synthesis.set_render_preference(self.preferences.quality_rendering, self.preferences.export_high_quality);
         if !self.editor.is_editing() {
             self.freeze_rendered_phonemes();
             self.synthesis

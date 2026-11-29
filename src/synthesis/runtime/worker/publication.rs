@@ -26,6 +26,9 @@ impl<'network, 'tree> WorkState<'network, 'tree> {
             self.rebuild_source = false;
             let built = (|| {
                 let mut live = LiveMixer::new(&self.plan, &self.solo_tracks)?;
+                for &owner in self.plan.requests.keys() {
+                    if self.cache.failure(owner).is_some() { live.fail(owner)?; }
+                }
                 for owner in snapshot.as_deref().unwrap_or_default() {
                     live.complete(owner.owner, Arc::clone(&owner.audio))?;
                 }

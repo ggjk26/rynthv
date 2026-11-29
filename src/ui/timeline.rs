@@ -3,6 +3,7 @@ use crate::model::{TimeAxis, beats, ticks};
 use eframe::egui::*;
 
 mod drawing;
+pub(crate) use drawing::draw_playhead;
 pub mod loop_region;
 pub use drawing::{draw_ruler, grid, playhead, playhead_line};
 

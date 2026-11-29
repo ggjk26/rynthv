@@ -51,7 +51,7 @@ impl Embedding {
         let mut values = vec![0.0; features * entries];
         for feature in 0..features {
             let row = matrix.row(feature);
-            for (entry, &value) in row.iter().enumerate() {
+            for (entry, value) in row.enumerate() {
                 values[entry * features + feature] = value;
             }
         }

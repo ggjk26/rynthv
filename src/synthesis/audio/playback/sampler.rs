@@ -1,7 +1,7 @@
-use crate::synthesis::audio::PlaybackSource;
+use crate::synthesis::audio::{PlaybackSource, source::{TrackPlayback, VocalTrack}};
 use crate::synthesis::audio::live::{LIVE_BLOCK_FRAMES, LiveAudio, LiveBlock};
 use crate::synthesis::audio::metronome::MetronomeSampler;
-use std::sync::RwLockReadGuard;
+use std::sync::{MutexGuard, RwLockReadGuard};
 
 type Block<'a> = (usize, RwLockReadGuard<'a, LiveBlock>);
 
@@ -61,9 +61,55 @@ impl<'a> Sampler<'a> {
     }
 }
 
+struct TrackSampler<'a> {
+    track: &'a VocalTrack,
+    paths: smallvec::SmallVec<[Sampler<'a>; 2]>,
+    render: MutexGuard<'a, TrackPlayback>,
+}
+
+impl<'a> TrackSampler<'a> {
+    fn new(track: &'a VocalTrack) -> Option<Self> {
+        let mut render = track.render.try_lock().ok()?;
+        if let Some((effects, unison)) = track.control.settings() { render.chain.set(effects, unison); }
+        Some(Self { track, render, paths: track.sources.iter().map(|source| Sampler::new(source)).collect() })
+    }
+
+    fn sample(&mut self, position: f64) -> Option<[f32; 2]> {
+        let first = position.floor() as usize;
+        let last = position.ceil() as usize;
+        if self.render.position.is_none_or(|prior| first.saturating_add(1) < prior || first > prior.saturating_add(48)) {
+            self.render.chain.seek(first);
+            self.render.position = None;
+        }
+        let next = self.render.position.map_or(first, |prior| prior + 1);
+        for frame in next..=last {
+            let mut dry = [0.0; 2];
+            for path in &mut self.paths {
+                let sample = path.sample(frame as f64)?;
+                dry[0] += sample[0];
+                dry[1] += sample[1];
+            }
+            self.render.previous = self.render.current;
+            self.render.current = self.render.chain.process(dry);
+            self.render.position = Some(frame);
+        }
+        if self.render.position == Some(first) { return Some(self.render.current); }
+        let fraction = position.fract() as f32;
+        Some(std::array::from_fn(|channel| {
+            let start = self.render.previous[channel];
+            start + (self.render.current[channel] - start) * fraction
+        }))
+    }
+}
+
+impl Drop for TrackSampler<'_> {
+    fn drop(&mut self) { self.track.control.publish(self.render.chain.meter()); }
+}
+
 pub(super) struct MixSampler<'a> {
     source: &'a PlaybackSource,
     vocals: smallvec::SmallVec<[Sampler<'a>; 8]>,
+    tracks: smallvec::SmallVec<[TrackSampler<'a>; 12]>,
     metronome: Option<MetronomeSampler<'a>>,
 }
 
@@ -72,13 +118,14 @@ impl<'a> MixSampler<'a> {
         Self {
             source,
             vocals: source.vocals.iter().map(|v| Sampler::new(v)).collect(),
+            tracks: source.tracks.iter().filter_map(TrackSampler::new).collect(),
             metronome: source.metronome.as_deref().map(MetronomeSampler::new),
         }
     }
 
     pub fn sample(&mut self, position: f64) -> Option<[f32; 2]> {
         let frame = position.floor() as usize;
-        if self.source.pending.iter().any(|r| r.contains(&frame)) {
+        if self.tracks.len() != self.source.tracks.len() || self.source.pending.iter().any(|r| r.contains(&frame)) {
             return None;
         }
         let mut output = [0.0; 2];
@@ -87,8 +134,18 @@ impl<'a> MixSampler<'a> {
             output[0] += sample[0];
             output[1] += sample[1];
         }
+        for track in &mut self.tracks {
+            let sample = track.sample(position)?;
+            output[0] += sample[0];
+            output[1] += sample[1];
+        }
         for layer in &self.source.layers {
             let sample = layer.sample(position);
+            output[0] += sample[0];
+            output[1] += sample[1];
+        }
+        if let Some(piano) = &self.source.piano {
+            let sample = piano.sample(position);
             output[0] += sample[0];
             output[1] += sample[1];
         }

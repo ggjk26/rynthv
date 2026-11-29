@@ -44,11 +44,14 @@ impl PreparedVoiceControls {
             ));
         }
         let scalars = VoiceParameter::BASIC.map(|parameter| {
+            if parameter == VoiceParameter::Gender && let Some(ensemble) = input.ensemble {
+                return (settings.scalar(parameter).unwrap_or_default() + ensemble.gender).clamp(-1.0, 1.0);
+            }
             settings
                 .scalar(parameter)
                 .unwrap_or_else(|| parameter.default_value())
         });
-        let tuning_semitones = settings.tuning_semitones();
+        let tuning_semitones = settings.tuning_semitones() + input.ensemble.map_or(0.0, |part| part.pitch);
         let styles: BTreeMap<_, _> = settings
             .vocal_modes
             .into_iter()

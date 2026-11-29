@@ -110,7 +110,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
     ui.add_space(8.0);
     text(ui, lang.text("可选外部发音词典（不设置则使用内置普通话 / 日语 / 英语词典）", "External pronunciation dictionaries (optional; Mandarin, Japanese and English are built in)", "外部発音辞書（任意、中国語・日本語・英語は内蔵）"));
     path_label(ui, app.synthesis.dictionaries(), lang);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button(lang.text("选择词典目录…", "Choose dictionary folder…", "辞書フォルダーを選択…")).clicked() {
             choose_dictionaries(app);
         }
@@ -157,8 +157,8 @@ fn duration_model_editor(
     let mut apply = false;
     let mut browse = false;
     let mut clear = false;
-    ui.horizontal(|ui| {
-        let width = (ui.available_width() - 170.0).max(130.0);
+    ui.horizontal_wrapped(|ui| {
+        let width = (ui.available_width() - 170.0).max(1.0);
         let response = ui.add(
             TextEdit::singleline(&mut draft)
                 .id(id.with("edit"))
@@ -251,8 +251,8 @@ fn voice_root_editor(
     let mut apply = false;
     let mut browse = false;
     let mut clear = false;
-    ui.horizontal(|ui| {
-        let available = (ui.available_width() - 170.0).max(130.0);
+    ui.horizontal_wrapped(|ui| {
+        let available = (ui.available_width() - 170.0).max(1.0);
         let response = ui.add(
             TextEdit::singleline(&mut draft)
                 .id(id.with("edit"))
@@ -354,7 +354,10 @@ pub(super) fn choose_dictionaries(app: &mut App) {
 
 fn path_label(ui: &mut Ui, path: Option<&Path>, lang: UiLanguage) {
     match path {
-        Some(path) => weak(ui, path.display().to_string()),
+        Some(path) => {
+            let text = path.display().to_string();
+            ui.add(Label::new(RichText::new(&text).weak()).truncate()).on_hover_text(text);
+        }
         None => weak(ui, lang.text("未指定", "Not specified", "未指定")),
     }
 }

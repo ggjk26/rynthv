@@ -136,6 +136,8 @@ impl TempoMapping {
 /// unchecked collisions. Unknown synthesis fields are retained, not defaulted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OwnerInput {
+    pub ensemble: Option<EnsembleVoice>,
+    pub(crate) kernel: crate::synthesis::inference::quantized::Kernel,
     pub group_id: String,
     pub content_offset: GlobalBlick,
     pub visible_begin: GlobalBlick,
@@ -156,6 +158,12 @@ pub struct OwnerInput {
     pub project_options: Extra,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EnsembleVoice {
+    pub pitch: f64,
+    pub gender: f64,
+}
+
 impl OwnerInput {
     /// Reject stale visual snapshots before deriving editable controls from them.
     pub fn matches_project(
@@ -165,14 +173,9 @@ impl OwnerInput {
         reference: &GroupRef,
         group: &Group,
     ) -> bool {
-        *self
-            == Self::new(
-                project,
-                track,
-                reference,
-                group,
-                self.voice.model_content_identity.as_deref(),
-            )
+        let mut current = Self::new(project, track, reference, group, self.voice.model_content_identity.as_deref());
+        current.kernel = self.kernel;
+        *self == current
     }
 
     pub(super) fn new(
@@ -202,6 +205,8 @@ impl OwnerInput {
         // The editor's export enable switch is not a neural model input.
         track_options.remove("renderEnabled");
         Self {
+            ensemble: None,
+            kernel: Default::default(),
             group_id: group.uuid.clone(),
             content_offset: GlobalBlick(reference.blick_offset),
             visible_begin: GlobalBlick(reference.blick_absolute_begin),

@@ -20,6 +20,7 @@ pub enum Icon {
     Notes,
     Dictionary,
     Render,
+    Effects,
     Script,
     Cloud,
     Settings,
@@ -37,6 +38,10 @@ pub enum Icon {
     Curve,
     Swap,
     Phonemes,
+    Cpu,
+    Stage,
+    Decorate,
+    Project,
     Brand,
 }
 impl Icon {
@@ -60,6 +65,7 @@ impl Icon {
             Self::Microphone => Image::new(include_image!("../../assets/icons/microphone.svg")),
             Self::Notes => Image::new(include_image!("../../assets/icons/notes.svg")),
             Self::Dictionary => Image::new(include_image!("../../assets/icons/dictionary.svg")),
+            Self::Effects => Image::new(include_image!("../../assets/icons/effects.svg")),
             Self::Render => Image::new(include_image!("../../assets/icons/render.svg")),
             Self::Script => Image::new(include_image!("../../assets/icons/script.svg")),
             Self::Cloud => Image::new(include_image!("../../assets/icons/cloud.svg")),
@@ -78,6 +84,10 @@ impl Icon {
             Self::Curve => Image::new(include_image!("../../assets/icons/curve.svg")),
             Self::Swap => Image::new(include_image!("../../assets/icons/swap.svg")),
             Self::Phonemes => Image::new(include_image!("../../assets/icons/phonemes.svg")),
+            Self::Cpu => Image::new(include_image!("../../assets/icons/cpu.svg")),
+            Self::Stage => Image::new(include_image!("../../assets/icons/stage.svg")),
+            Self::Decorate => Image::new(include_image!("../../assets/icons/decorate.svg")),
+            Self::Project => Image::new(include_image!("../../assets/icons/project.svg")),
             Self::Brand => Image::new(include_image!("../../assets/icons/brand.svg")),
         }
     }

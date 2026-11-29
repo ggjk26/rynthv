@@ -64,6 +64,21 @@ pub fn run(
         rynthv::storage::atomic_write(path, &bytes)?;
     }
     let output = output?;
+    if let Some(path) = &args.dump_duration {
+        let duration = &output.state.duration;
+        let report = json!({
+            "schema": 1,
+            "start_seconds": output.state.prepared.phrase.start_seconds,
+            "frame_seconds": rynthv::synthesis::score::FRAME_SECONDS,
+            "predicted": duration.default_durations,
+            "applied": duration.durations,
+            "phones": output.state.prepared.phones.iter().map(|phone| json!({
+                "record_index": phone.note_index, "language": phone.language, "token": phone.token,
+            })).collect::<Vec<_>>(),
+        });
+        let bytes = serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?;
+        rynthv::storage::atomic_write(path, &bytes)?;
+    }
     let started = Instant::now();
     save_wav(&args.wav, &output.audio).map_err(|error| error.to_string())?;
     let wav_write_ms = started.elapsed().as_secs_f64() * 1000.0;

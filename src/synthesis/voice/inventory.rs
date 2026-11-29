@@ -60,6 +60,7 @@ pub struct VoiceResources {
     pub sv2_duration: Option<PathBuf>,
     pub flat_models: Option<PathBuf>,
     pub flat_timing: Option<PathBuf>,
+    pub disk_weight_cache: Option<PathBuf>,
 }
 
 enum LoadedTree {
@@ -228,8 +229,10 @@ impl VoiceInventory {
         };
         for path in paths {
             let model_error = |error| VoiceError::new(format!("DNNI 模型 {}：{error}", path.display()));
-            let archive = Arc::new(Archive::load(&path, &context).map_err(model_error)?);
+            let mut archive = Archive::load(&path, &context).map_err(model_error)?;
             archive.verify_all().map_err(model_error)?;
+            archive.enable_weight_cache(resources.disk_weight_cache.as_deref());
+            let archive = Arc::new(archive);
             let (file, trees) = inspect::file(&path, &archive)?;
             if let Some(index) = archive.index(CONFIGURATION_ID) {
                 if inventory.configuration.is_some() {

@@ -37,8 +37,12 @@ fn contents(app: &mut App, ui: &mut Ui, lane: &mut Lane) {
             }
         }
     }
-    parameter_combo(ui, ("foreground", lane.id), &mut lane.foreground, &styles, lang)
-        .on_hover_text(lang.text("设置要在前景中编辑的参数", "Choose foreground editing parameter", "前景で編集するパラメーターを選択"));
+    if parameter_combo(ui, ("foreground", lane.id), &mut lane.foreground, &styles, lang)
+        .on_hover_text(lang.text("选择前景参数，右键恢复音高偏差", "Choose the foreground parameter, right-click to restore Pitch deviation", "前景パラメーターを選択、右クリックでピッチ偏差に戻す"))
+        .secondary_clicked()
+    {
+        lane.foreground = AutomationTarget::Parameter(Parameter::Pitch);
+    }
     if ui
         .add(
             IconButton::new(Icon::Swap, lang.text("交换前景与背景参数", "Swap foreground/background parameters", "前景と背景のパラメーターを交換"))

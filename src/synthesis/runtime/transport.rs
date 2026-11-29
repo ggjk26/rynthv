@@ -1,6 +1,8 @@
 use super::{Runtime, worker};
 
 impl Runtime {
+    pub fn playback_end_seconds(&self) -> f64 { self.source_end_seconds.get() }
+
     pub fn set_loop_range(&mut self, range: Option<(f64, f64)>) {
         if range == self.loop_range {
             return;
@@ -31,6 +33,7 @@ impl Runtime {
         // the worker or device is still preparing the first requested block.
         (!self.planner.plan().requests.is_empty()
             || self.recordings.end > 0
+            || self.piano.is_some()
             || self.metronome_enabled()
             || self.loop_range.is_some())
         .then_some(self.desired_seconds)

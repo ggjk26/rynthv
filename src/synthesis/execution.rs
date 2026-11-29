@@ -3,7 +3,7 @@
 
 use super::voice::{Result, VoiceError};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -41,6 +41,21 @@ impl Cancellation {
     pub(crate) fn cancel(&self) {
         self.flag.store(true, Ordering::Release);
     }
+}
+
+use super::inference::quantized::Kernel;
+
+thread_local! {
+    static KERNEL: Cell<Kernel> = const { Cell::new(Kernel::Precise) };
+}
+
+pub(crate) fn kernel() -> Kernel { KERNEL.get() }
+
+pub(crate) fn with_kernel<T>(kernel: Kernel, run: impl FnOnce() -> T) -> T {
+    struct Restore(Kernel);
+    impl Drop for Restore { fn drop(&mut self) { KERNEL.set(self.0); } }
+    let _restore = Restore(KERNEL.replace(kernel));
+    run()
 }
 
 thread_local! {

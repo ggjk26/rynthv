@@ -1,6 +1,6 @@
 use super::{Runtime, VoiceState, worker};
 use crate::synthesis::{
-    audio::{LiveAudio, RenderedAudio},
+    audio::RenderedAudio,
     plan::RenderPlan,
     render_cache::{CacheStats, PublishedOwner},
     settings::VoiceSelection,
@@ -25,7 +25,7 @@ pub(super) struct VoiceSlot {
     pub waiting: bool,
     pub stats: CacheStats,
     pub failures: Vec<(crate::synthesis::plan::OwnerId, String)>,
-    pub live: Option<Arc<LiveAudio>>,
+    pub live: Option<super::mixer::TrackSources>,
     pub audio: Option<Arc<RenderedAudio>>,
     pub owners: Vec<PublishedOwner>,
 }

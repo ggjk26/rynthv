@@ -18,7 +18,7 @@ pub use duration::DurationInputLayout;
 pub use summary::*;
 pub use transposed_convolution::PreparedTransposedConvolution;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::{Arc, OnceLock}};
 
 use crate::synthesis::inference::{
     ModelRuntime, Sequence, UnaryOperator,
@@ -67,6 +67,7 @@ pub struct PreparedNode {
 
 pub enum PreparedModule {
     Tensor(Arc<TensorStorage>),
+    PackedTensor(TensorLayout, OnceLock<Result<TensorStorage>>),
     Unary(UnaryOperator),
     LeakyRelu(LeakyRelu),
     Affine(PreparedAffine),
@@ -197,6 +198,26 @@ impl PreparedTree {
         } else {
             None
         };
+        // Packed-only children can release redundant raw matrices. Any
+        // tensor shared with Embedding or another direct reader stays resident.
+        let mut packed = vec![false; nodes.len()];
+        let mut retain = vec![false; nodes.len()];
+        retain[root] = true;
+        for node in &nodes {
+            let packed_parent = matches!(&node.module,
+                PreparedModule::Affine(_) | PreparedModule::Convolution(_) | PreparedModule::TransposedConvolution(_));
+            for &child in &node.children {
+                if packed_parent { packed[child] = true; } else { retain[child] = true; }
+            }
+        }
+        for (index, node) in nodes.iter_mut().enumerate() {
+            if packed[index] && !retain[index]
+                && let PreparedModule::Tensor(storage) = &node.module
+                && storage.matrix_shape().is_some()
+            {
+                node.module = PreparedModule::PackedTensor(storage.layout(), OnceLock::new());
+            }
+        }
         Ok(Self {
             nodes,
             root,
@@ -236,6 +257,9 @@ impl PreparedTree {
     pub fn tensor(&self, index: usize) -> Result<&TensorStorage> {
         match &self.node(index)?.module {
             PreparedModule::Tensor(tensor) => Ok(tensor),
+            PreparedModule::PackedTensor(_, storage) => storage
+                .get_or_init(|| self.resource_bytes(index).and_then(|bytes| tensor::load(&bytes)))
+                .as_ref().map_err(Clone::clone),
             _ => Err(VoiceError::new("Expected a tensor storage node")),
         }
     }

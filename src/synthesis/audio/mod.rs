@@ -4,8 +4,10 @@
 //! using complete immutable PCM, while the device consumes one live revision.
 pub(crate) mod conversion;
 pub mod live;
+pub(crate) mod fx;
+pub use fx::eq_response;
 pub mod metronome;
-mod piano;
+pub(crate) mod piano;
 mod playback;
 mod source;
 mod wav;

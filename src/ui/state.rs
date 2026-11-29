@@ -10,14 +10,16 @@ pub enum Column {
     Note,
     Dictionary,
     Render,
+    Effects,
     Script,
 }
 impl Column {
-    pub const PANELS: [Self; 5] = [
+    pub const PANELS: [Self; 6] = [
         Self::Voice,
         Self::Note,
         Self::Dictionary,
         Self::Render,
+        Self::Effects,
         Self::Script,
     ];
     pub fn label(self) -> &'static str {
@@ -27,6 +29,7 @@ impl Column {
             Self::Note => "音符",
             Self::Dictionary => "词典",
             Self::Render => "渲染",
+            Self::Effects => "效果",
             Self::Script => "脚本",
         }
     }
@@ -37,6 +40,7 @@ impl Column {
             Self::Voice => language.text("歌声", "Voice", "歌声"),
             Self::Note => language.text("音符", "Note", "ノート"),
             Self::Dictionary => language.text("词典", "Dictionary", "辞書"),
+            Self::Effects => language.text("效果", "Effects", "エフェクト"),
             Self::Render => language.text("渲染", "Render", "レンダリング"),
             Self::Script => language.text("脚本", "Scripts", "スクリプト"),
         }
@@ -49,6 +53,7 @@ impl Column {
             Self::Note => Icon::Notes,
             Self::Dictionary => Icon::Dictionary,
             Self::Render => Icon::Render,
+            Self::Effects => Icon::Effects,
             Self::Script => Icon::Script,
         }
     }

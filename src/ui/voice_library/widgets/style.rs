@@ -170,6 +170,8 @@ fn percentage() -> Spec<'static> {
         fine_step: 1.0,
         decimals: 0,
         unit: "%",
+        reset: 0.0,
+        accent: GREEN,
         snap_input: false,
     }
 }

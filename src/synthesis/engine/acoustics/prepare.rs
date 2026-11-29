@@ -44,7 +44,7 @@ pub fn prepare_acoustics(
     let started = Instant::now();
     #[cfg(feature = "synth-profile")]
     let profile = crate::synthesis::profiling::span("stage.duration");
-    let duration = match voice.family {
+    let mut duration = match voice.family {
         VoiceFamily::Sv1 => {
             if duration_identity.is_some() {
                 return Err(VoiceError::new(
@@ -92,6 +92,7 @@ pub fn prepare_acoustics(
             "A requested phoneme is absent from the duration model",
         ));
     }
+    super::explicit::apply(&prepared_phrase, &mut duration, voice.family)?;
     let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
     #[cfg(feature = "synth-profile")]
     drop(profile);

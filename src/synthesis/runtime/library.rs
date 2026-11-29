@@ -288,6 +288,15 @@ impl VoiceLibrary {
 }
 
 impl Runtime {
+    pub fn set_disk_weight_cache(&mut self, enabled: bool) -> Result<(), String> {
+        let mut settings = self.library.settings.clone();
+        settings.disk_weight_cache = enabled;
+        if !self.library.update(settings) {
+            return Err(self.library.settings_error().unwrap_or("无法保存模型缓存设置").to_owned());
+        }
+        Ok(())
+    }
+
     /// Validate a Flat voice's actual installed model archives off the UI thread.
     /// This does not mark Flat voice synthesis as supported.
     pub fn inspect_flat_models(&mut self, path: &Path) -> Result<(), String> {

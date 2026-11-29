@@ -62,13 +62,15 @@ pub(super) fn validate_export_bypass(config: &Extra) -> Result<(), String> {
     for (key, label) in [
         ("bypassPan", "绕过声像"),
         ("bypassGain", "绕过音量"),
-        ("bypassEffects", "绕过效果"),
     ] {
         match config.get(key) {
             None | Some(Value::Bool(false)) => {}
             Some(Value::Bool(true)) => return Err(format!("暂不支持导出选项“{label}”（{key}）")),
             Some(_) => return Err(format!("导出选项 {key} 必须为布尔值")),
         }
+    }
+    if config.get("bypassEffects").is_some_and(|value| !value.is_boolean()) {
+        return Err("导出选项 bypassEffects 必须为布尔值".into());
     }
     Ok(())
 }

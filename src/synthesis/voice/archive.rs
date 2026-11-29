@@ -51,6 +51,7 @@ pub(super) struct Archive {
     pub resources: Vec<Resource>,
     indices: HashMap<ResourceId, usize>,
     pub sha256: String,
+    disk: Option<super::weight_cache::ArchiveCache>,
 }
 
 impl Archive {
@@ -148,12 +149,21 @@ impl Archive {
         }
         Ok(Self {
             sha256: super::hex(&Sha256::digest(&bytes)),
+            disk: None,
             bytes,
             constants: context.constants,
             material,
             resources,
             indices,
         })
+    }
+
+    pub fn enable_weight_cache(&mut self, path: Option<&Path>) {
+        if let Some(path) = path {
+            self.disk = super::weight_cache::ArchiveCache::new(
+                path, &self.sha256, &[self.constants.as_slice(), self.material.as_slice()].concat(),
+            );
+        }
     }
 
     pub fn file_bytes(&self) -> usize {
@@ -183,13 +193,15 @@ impl Archive {
         if resource.flag == 0 {
             return Ok(Cow::Borrowed(source));
         }
-        Ok(Cow::Owned(stream::decode(
-            source,
-            &self.constants,
-            &self.material,
-            &resource.nonce,
-            0,
-        )?))
+        let cache = self.disk.as_ref().filter(|_| source.len() >= 16_384);
+        if let Some(cache) = cache && let Some(bytes) = cache.read(index, source.len()) {
+            return Ok(Cow::Owned(bytes));
+        }
+        let decoded = stream::decode(source, &self.constants, &self.material, &resource.nonce, 0)?;
+        if let Some(cache) = cache && super::tensor::is_known(&decoded) {
+            cache.write(index, &decoded);
+        }
+        Ok(Cow::Owned(decoded))
     }
 
     /// Inspect structure without allocating or decoding entire weight resources.

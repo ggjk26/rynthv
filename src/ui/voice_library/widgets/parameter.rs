@@ -40,6 +40,8 @@ pub(crate) fn parameter_slider(
                 VoiceParameter::KeyShift => lang.text("半音", "semitones", "半音"),
                 _ => parameter.unit(),
             },
+            reset: 0.0,
+            accent: GREEN,
             snap_input: tuning,
         },
         lang,
