@@ -1,5 +1,6 @@
 //! Validate synthesis options against the selected voice family's support.
-//! Unimplemented options are reported, never silently discarded.
+//! Unknown options are reported. Legacy take metadata has an explicit,
+//! non-destructive compatibility fallback.
 
 use serde_json::Value;
 
@@ -62,6 +63,10 @@ pub(super) fn validate_owner(input: &OwnerInput, family: VoiceFamily) -> Result<
                 }
                 "takes" => {
                     super::retakes::validate_instance(value)?;
+                    true
+                }
+                "pitchTakes" | "timbreTakes" => {
+                    legacy_take_fallback(key, value);
                     true
                 }
                 _ => false,
@@ -153,6 +158,10 @@ pub(super) fn validate_note(note: &NoteInput, family: VoiceFamily) -> Result<()>
             "detune" => value.as_f64() == Some(0.0),
             "takes" => {
                 super::retakes::validate(value, family)?;
+                true
+            }
+            "pitchTakes" | "timbreTakes" => {
+                legacy_take_fallback(key, value);
                 true
             }
             _ => false,
@@ -293,4 +302,91 @@ fn unsupported<T>(feature: impl std::fmt::Display) -> Result<T> {
     Err(VoiceError::new(format!(
         "Synthesis does not yet support {feature}"
     )))
+}
+
+
+/// Legacy SVP stores pitch and timbre takes separately as expression records,
+/// not as the integer seeds used by the native TakeSet. Do not reinterpret
+/// expression values as random seeds. The original fields remain in Extra
+/// for project round-tripping; only synthesis falls back to native takes
+/// (or their default seeds when absent).
+fn legacy_take_fallback(key: &str, value: &Value) {
+    if !legacy_take_is_default(value) {
+        eprintln!(
+            "RynthV: legacy {key} selection is not supported; using native/default take for synthesis (original data preserved)"
+        );
+    }
+}
+
+fn legacy_take_is_default(value: &Value) -> bool {
+    value.get("activeTakeId").and_then(Value::as_u64) == Some(0)
+        && value.get("takes").and_then(Value::as_array).is_some_and(|takes| {
+            takes.iter().any(|take| {
+                take.get("id").and_then(Value::as_u64) == Some(0)
+                    && take.get("expr").and_then(Value::as_f64) == Some(0.0)
+            })
+        })
+}
+
+#[cfg(test)]
+mod legacy_take_tests {
+    use super::*;
+    use crate::{model::{Note, Project, QUARTER}, synthesis::plan::Planner};
+    use serde_json::json;
+
+    fn legacy_default() -> Value {
+        json!({"activeTakeId": 0, "takes": [{"id": 0, "expr": 0.0, "liked": false}]})
+    }
+
+    #[test]
+    fn legacy_take_fields_do_not_block_owner_or_note_synthesis() {
+        let mut project = Project::default();
+        let track = &mut project.tracks[0];
+        let mut note = Note::new(0, QUARTER, 60);
+        note.extra.remove("takes");
+        for key in ["pitchTakes", "timbreTakes"] {
+            track.main_ref.extra.insert(key.into(), legacy_default());
+            note.extra.insert(key.into(), legacy_default());
+        }
+        track.main_ref.extra.remove("takes");
+        track.main_group.notes.push(note);
+        let mut planner = Planner::default();
+        let plan = planner.update(&project, 1, |_| None);
+        let input = &plan.requests.values().next().unwrap().input;
+        for family in [VoiceFamily::Sv1, VoiceFamily::Sv2Compatible, VoiceFamily::Sv2] {
+            validate_owner(input, family).unwrap();
+            validate_note(&input.notes[0], family).unwrap();
+            assert_eq!(
+                super::super::retakes::note_seeds(&input.notes[0], family).unwrap(),
+                crate::model::RetakeSeeds::default()
+            );
+        }
+        assert_eq!(project.tracks[0].main_ref.extra["pitchTakes"], legacy_default());
+        assert_eq!(project.tracks[0].main_group.notes[0].extra["timbreTakes"], legacy_default());
+    }
+
+    #[test]
+    fn nondefault_and_malformed_legacy_take_data_falls_back_without_mutation() {
+        let mut note = Note::new(0, QUARTER, 60);
+        let selected = json!({"activeTakeId": 1, "takes": [
+            {"id": 0, "expr": 0, "liked": false},
+            {"id": 1, "expr": 0.75, "liked": true}
+        ]});
+        assert!(legacy_take_is_default(&legacy_default()));
+        assert!(!legacy_take_is_default(&selected));
+        assert!(!legacy_take_is_default(&Value::Null));
+        note.extra.insert("pitchTakes".into(), selected.clone());
+        note.extra.insert("timbreTakes".into(), Value::Null);
+        let input = NoteInput::from(&note);
+        validate_note(&input, VoiceFamily::Sv1).unwrap();
+        assert_eq!(note.extra["pitchTakes"], selected);
+        assert_eq!(note.extra["timbreTakes"], Value::Null);
+    }
+
+    #[test]
+    fn unrelated_unsupported_options_still_fail() {
+        let mut note = Note::new(0, QUARTER, 60);
+        note.extra.insert("unknownSynthesisOption".into(), json!(true));
+        assert!(validate_note(&NoteInput::from(&note), VoiceFamily::Sv1).is_err());
+    }
 }
