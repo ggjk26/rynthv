@@ -236,28 +236,16 @@ fn validate(p: &Project) -> Result<(), String> {
 }
 
 
-/// Normalize obsolete SV1 controls on import only. Modern dF0VbrMod is a
-/// supported per-note vibrato control and must not be erased.
+/// Supply missing legacy export defaults without modifying authored controls.
+/// Unsupported legacy controls are excluded only from the synthesis projection.
 fn normalize_legacy_project(project: &mut Project) {
     // Older SVP revisions can omit render settings entirely. Supply only
     // absent keys, leaving any explicitly configured export options intact.
     for (key, value) in Project::default().render_config {
         project.render_config.entry(key).or_insert(value);
     }
-    for group in project.library.iter_mut()
-        .chain(project.tracks.iter_mut().map(|track| &mut track.main_group))
-    {
-        for key in ["dF0Vbr", "dF0VbrEnv"] {
-            group.parameters.remove(key);
-            group.vocal_modes.remove(key);
-        }
-        for note in &mut group.notes {
-            for key in ["dF0Vbr", "dF0VbrEnv"] {
-                note.attributes.remove(key);
-                note.extra.remove(key);
-            }
-        }
-    }
+    // Keep legacy dF0Vbr / dF0VbrEnv values in the project, including RVP
+    // saves and SVP exports. They are not equivalent to dF0VbrMod.
 }
 
 #[cfg(test)]
@@ -285,18 +273,67 @@ mod legacy_compat_tests {
     }
 
     #[test]
-    fn old_vibrato_is_removed_but_supported_modulator_remains() {
+    fn legacy_vibrato_survives_svp_rvp_svp_but_is_not_a_model_input() {
+        use crate::synthesis::plan::Planner;
         let mut project = Project::default();
+        project.version = 113;
         let group = &mut project.tracks[0].main_group;
-        group.parameters.insert("dF0Vbr".into(), Automation::default());
+        let legacy_curve = Automation {
+            points: vec![(0, 0.3), (QUARTER, 0.8)],
+            ..Automation::default()
+        };
+        group.parameters.insert("dF0Vbr".into(), legacy_curve.clone());
+        group.parameters.insert("dF0VbrEnv".into(), legacy_curve.clone());
         let mut note = Note::new(0, QUARTER, 60);
         note.attributes.insert("dF0Vbr".into(), json!(0.3));
         note.attributes.insert("dF0VbrMod".into(), json!(1.2));
+        note.extra.insert("dF0VbrEnv".into(), json!(0.8));
         group.notes.push(note);
-        normalize_legacy_project(&mut project);
-        let group = &project.tracks[0].main_group;
-        assert!(!group.parameters.contains_key("dF0Vbr"));
-        assert!(!group.notes[0].attributes.contains_key("dF0Vbr"));
+        let imported = svp::decode(&svp::encode(project).unwrap()).unwrap();
+        let native = rvp::decode(&rvp::encode(&imported).unwrap()).unwrap();
+        let roundtrip = svp::decode(&svp::encode(native).unwrap()).unwrap();
+        validate(&roundtrip).unwrap();
+        let group = &roundtrip.tracks[0].main_group;
+        assert_eq!(group.parameters["dF0Vbr"], legacy_curve);
+        assert_eq!(group.parameters["dF0VbrEnv"], legacy_curve);
+        assert_eq!(group.notes[0].attributes["dF0Vbr"], json!(0.3));
+        assert_eq!(group.notes[0].extra["dF0VbrEnv"], json!(0.8));
         assert_eq!(group.notes[0].attributes["dF0VbrMod"], json!(1.2));
+        let mut planner = Planner::default();
+        let plan = planner.update(&roundtrip, 1, |_| None);
+        let input = &plan.requests.values().next().unwrap().input;
+        assert!(!input.automation.contains_key("dF0Vbr"));
+        assert!(!input.automation.contains_key("dF0VbrEnv"));
+        assert!(!input.notes[0].attributes.contains_key("dF0Vbr"));
+        assert!(!input.notes[0].extensions.contains_key("dF0VbrEnv"));
+        assert_eq!(input.notes[0].attributes["dF0VbrMod"], json!(1.2));
+    }
+
+    #[test]
+    fn legacy_takes_and_numeric_vocal_mode_survive_roundtrip() {
+        let mut project = Project::default();
+        project.version = 153;
+        let reference = &mut project.tracks[0].main_ref;
+        let takes = json!({"activeTakeId": 1, "takes": [
+            {"id": 0, "expr": 0.0, "liked": false},
+            {"id": 1, "expr": 0.5, "liked": true}
+        ]});
+        reference.extra.remove("takes");
+        reference.extra.insert("pitchTakes".into(), takes.clone());
+        reference.extra.insert("timbreTakes".into(), takes.clone());
+        reference.extra.insert("voice".into(), json!({
+            "vocalModeInherited": false, "vocalModePreset": "",
+            "vocalModeParams": {"Ballade": 150.0}
+        }));
+        let imported = svp::decode(&svp::encode(project).unwrap()).unwrap();
+        let native = rvp::decode(&rvp::encode(&imported).unwrap()).unwrap();
+        let exported = svp::decode(&svp::encode(native).unwrap()).unwrap();
+        validate(&exported).unwrap();
+        let extra = &exported.tracks[0].main_ref.extra;
+        assert_eq!(extra["pitchTakes"], takes);
+        assert_eq!(extra["timbreTakes"], takes);
+        assert_eq!(extra["voice"]["vocalModeParams"]["Ballade"], json!(150.0));
+        assert_eq!(VoiceSettings::from_extra(extra).unwrap().style("Ballade").as_array(),
+            [150.0; 3]);
     }
 }

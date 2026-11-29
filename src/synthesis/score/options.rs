@@ -264,7 +264,8 @@ fn validate_voice(value: &Value, scope: &str) -> Result<()> {
                 validate_vocal_modes(value, scope)?;
                 true
             }
-            "choirSeatingSeparation" => value.as_f64() == Some(f64::from(0.7_f32)),
+            // Accept both Studio's f32 representation and JSON decimal 0.7.
+            "choirSeatingSeparation" => value.as_f64().is_some_and(|v| v as f32 == 0.7_f32),
             _ => false,
         };
         if !supported {
@@ -381,6 +382,14 @@ mod legacy_take_tests {
         validate_note(&input, VoiceFamily::Sv1).unwrap();
         assert_eq!(note.extra["pitchTakes"], selected);
         assert_eq!(note.extra["timbreTakes"], Value::Null);
+    }
+
+    #[test]
+    fn default_choir_seating_accepts_decimal_and_f32_encoding() {
+        for separation in [0.7_f64, f64::from(0.7_f32)] {
+            assert!(validate_voice(&json!({"choirSeatingSeparation": separation}), "instance").is_ok());
+        }
+        assert!(validate_voice(&json!({"choirSeatingSeparation": 0.5}), "instance").is_err());
     }
 
     #[test]

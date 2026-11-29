@@ -29,8 +29,8 @@ impl From<&Note> for NoteInput {
             lyrics: note.lyrics.clone(),
             phonemes: note.phonemes.clone(),
             musical_type: note.musical_type.clone(),
-            attributes: synthesis_extensions(&note.attributes),
-            extensions: synthesis_extensions(&note.extra),
+            attributes: note_extensions(&note.attributes),
+            extensions: note_extensions(&note.extra),
         }
     }
 }
@@ -214,17 +214,17 @@ impl OwnerInput {
                 .then_some(GlobalBlick(reference.blick_absolute_end)),
             pitch_offset: reference.pitch_offset,
             notes: group.notes.iter().map(NoteInput::from).collect(),
-            automation: group.parameters.clone(),
-            vocal_modes: group.vocal_modes.clone(),
+            automation: synthesis_automation(&group.parameters),
+            vocal_modes: synthesis_automation(&group.vocal_modes),
             track_automation: if reference.id == track.main_ref.id {
                 BTreeMap::new()
             } else {
-                track.main_group.parameters.clone()
+                synthesis_automation(&track.main_group.parameters)
             },
             track_vocal_modes: if reference.id == track.main_ref.id {
                 BTreeMap::new()
             } else {
-                track.main_group.vocal_modes.clone()
+                synthesis_automation(&track.main_group.vocal_modes)
             },
             track_automation_offset: GlobalBlick(track.main_ref.blick_offset),
             pitch_controls: group.pitch_controls.clone(),
@@ -293,6 +293,26 @@ fn synthesis_extensions(extra: &Extra) -> Extra {
         .iter()
         .filter(|(key, _)| key.as_str() != "scriptData")
         .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+// These legacy vibrato fields have no native stage implementation. Keep
+// their original values in Project and exclude them only from model inputs,
+// including projects reopened from RVP. Do not filter dF0VbrMod.
+fn legacy_vibrato(key: &str) -> bool {
+    matches!(key, "dF0Vbr" | "dF0VbrEnv")
+}
+
+fn note_extensions(extra: &Extra) -> Extra {
+    let mut options = synthesis_extensions(extra);
+    options.retain(|key, _| !legacy_vibrato(key));
+    options
+}
+
+fn synthesis_automation(curves: &BTreeMap<String, Automation>) -> BTreeMap<String, Automation> {
+    curves.iter()
+        .filter(|(key, _)| !legacy_vibrato(key))
+        .map(|(key, curve)| (key.clone(), curve.clone()))
         .collect()
 }
 
