@@ -250,7 +250,7 @@ fn validate_voice(value: &Value, scope: &str) -> Result<()> {
         }
         let supported = match key.as_str() {
             "vocalModeInherited" => value.is_boolean(),
-            "vocalModePreset" => value.as_str() == Some(""),
+            "vocalModePreset" => matches!(value.as_str(), Some("" | "Customized")),
             "vocalModeParams" => {
                 validate_vocal_modes(value, scope)?;
                 true
@@ -270,6 +270,10 @@ fn validate_vocal_modes(value: &Value, scope: &str) -> Result<()> {
         return unsupported(format!("{scope} non-object vocal mode parameters"));
     };
     for (name, values) in modes {
+        // The typed settings parser already validated shared percentages.
+        if values.is_number() {
+            continue;
+        }
         let Some(values) = values.as_object() else {
             return unsupported(format!("{scope} non-object vocal mode {name}"));
         };

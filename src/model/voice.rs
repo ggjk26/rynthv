@@ -2,6 +2,7 @@ mod parameter;
 mod write;
 
 use super::Extra;
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub use parameter::VoiceParameter;
@@ -78,9 +79,34 @@ impl VocalModeValues {
     }
 
     pub fn valid(self) -> bool {
-        self.as_array()
-            .into_iter()
-            .all(|value| (Self::MIN..=Self::MAX).contains(&value))
+        self.as_array().into_iter().all(Self::valid_weight)
+    }
+
+    fn valid_weight(value: f64) -> bool {
+        (Self::MIN..=Self::MAX).contains(&value)
+    }
+
+    fn from_value(name: &str, value: &Value) -> Result<Self, String> {
+        // Studio 2 projects can store a single shared percentage per style.
+        if let Some(weight) = value.as_f64() {
+            return Self::valid_weight(weight)
+                .then(|| Self::uniform(weight))
+                .ok_or_else(|| format!("唱法 {name} 的强度必须为 0 到 150"));
+        }
+        let fields = value
+            .as_object()
+            .ok_or_else(|| format!("唱法 {name} 的参数必须是数值或对象"))?;
+        let mut values = Self::DEFAULT;
+        for component in VocalModeComponent::ALL {
+            if let Some(value) = fields.get(component.key()) {
+                let value = value
+                    .as_f64()
+                    .filter(|&value| Self::valid_weight(value))
+                    .ok_or_else(|| format!("唱法 {name} 的{}必须为 0 到 150", component.label()))?;
+                values.set_component(component, value);
+            }
+        }
+        Ok(values)
     }
 }
 
@@ -129,24 +155,9 @@ impl VoiceSettings {
         if let Some(value) = voice.get("vocalModeParams") {
             let modes = value.as_object().ok_or("唱法参数必须是对象")?;
             for (name, value) in modes {
-                let fields = value
-                    .as_object()
-                    .ok_or_else(|| format!("唱法 {name} 的参数必须是对象"))?;
-                let mut values = VocalModeValues::DEFAULT;
-                for component in VocalModeComponent::ALL {
-                    if let Some(value) = fields.get(component.key()) {
-                        let value = value
-                            .as_f64()
-                            .filter(|value| {
-                                (VocalModeValues::MIN..=VocalModeValues::MAX).contains(value)
-                            })
-                            .ok_or_else(|| {
-                                format!("唱法 {name} 的{}必须为 0 到 150", component.label())
-                            })?;
-                        values.set_component(component, value);
-                    }
-                }
-                settings.vocal_modes.insert(name.clone(), values);
+                settings
+                    .vocal_modes
+                    .insert(name.clone(), VocalModeValues::from_value(name, value)?);
             }
         }
         Ok(settings)

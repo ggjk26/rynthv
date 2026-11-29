@@ -36,16 +36,26 @@ impl VoiceSettings {
             .as_object_mut()
             .expect("validated mode map");
         for (name, value) in values {
-            let fields = modes
+            let stored = modes
                 .entry(name)
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-                .expect("validated mode object");
+                .or_insert_with(|| Value::Object(Map::new()));
+            if stored.is_number() {
+                if *value == VocalModeValues::uniform(value.pitch) {
+                    *stored = value.pitch.into();
+                    continue;
+                }
+                *stored = Value::Object(Map::new());
+            }
+            let fields = stored.as_object_mut().expect("validated mode value");
             for component in VocalModeComponent::ALL {
                 fields.insert(component.key().into(), value.component(component).into());
             }
         }
-        voice.insert("vocalModePreset".into(), "".into());
+        // A named preset no longer describes edited values. An imported
+        // Customized marker already indicates that the weights are explicit.
+        if voice.get("vocalModePreset").and_then(Value::as_str) != Some("Customized") {
+            voice.insert("vocalModePreset".into(), "".into());
+        }
         Ok(())
     }
 }
