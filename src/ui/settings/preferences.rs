@@ -7,6 +7,7 @@ use std::path::Path;
 #[serde(rename_all = "kebab-case")]
 pub enum UiLanguage {
     #[default]
+    #[serde(alias = "Chinese")]
     ZhCn,
     En,
     Ja,
