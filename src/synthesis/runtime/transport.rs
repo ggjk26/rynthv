@@ -1,7 +1,9 @@
 use super::{Runtime, worker};
 
 impl Runtime {
-    pub fn playback_end_seconds(&self) -> f64 { self.source_end_seconds.get() }
+    pub fn playback_end_seconds(&self) -> f64 {
+        self.source_end_seconds.get()
+    }
 
     pub fn set_loop_range(&mut self, range: Option<(f64, f64)>) {
         if range == self.loop_range {
@@ -29,6 +31,9 @@ impl Runtime {
                 .then_some(snapshot.position_seconds)
                 .flatten();
         }
+        if snapshot.error.is_some() {
+            return None;
+        }
         // Loading a new source must not advance the editor's wall clock while
         // the worker or device is still preparing the first requested block.
         (!self.planner.plan().requests.is_empty()
@@ -36,7 +41,7 @@ impl Runtime {
             || self.piano.is_some()
             || self.metronome_enabled()
             || self.loop_range.is_some())
-        .then_some(self.desired_seconds)
+        .then(|| snapshot.position_seconds.unwrap_or(self.desired_seconds))
     }
 
     pub fn sync_transport(&mut self, playing: bool, seconds: f64, seek: bool) {
@@ -50,7 +55,9 @@ impl Runtime {
         // seek notification when its clock jumps back to the loop entrance.
         let wrapped = playing && self.loop_range.is_some() && seconds < self.desired_seconds;
         if changed || seek {
-            self.playback.control(playing, Some(seconds));
+            // Pause/resume preserves the device frame and its effect history.
+            // A new playhead position still starts a fresh processing segment.
+            self.playback.control(playing, seek.then_some(seconds));
         }
         let block = (seconds * 2.0).floor() as u64;
         if changed || seek || wrapped || self.demand_block != Some(block) {

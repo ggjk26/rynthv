@@ -11,7 +11,6 @@ use super::{
     events::{Events, WakeOnExit},
 };
 use crate::synthesis::{
-    audio::RenderedAudio,
     plan::{OwnerId, RenderPlan},
     render_cache::{CacheStats, PublishedOwner},
     rendered::{PhonemeSnapshot, VisualPatch, VisualSnapshot},
@@ -69,7 +68,6 @@ pub(super) enum Event {
     },
     Publication {
         revision: u64,
-        audio: Option<Arc<RenderedAudio>>,
         owners: Vec<PublishedOwner>,
         visuals: BTreeMap<OwnerId, VisualSnapshot>,
     },

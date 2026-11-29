@@ -1,6 +1,9 @@
-use crate::synthesis::audio::{PlaybackSource, source::{TrackPlayback, VocalTrack}};
 use crate::synthesis::audio::live::{LIVE_BLOCK_FRAMES, LiveAudio, LiveBlock};
 use crate::synthesis::audio::metronome::MetronomeSampler;
+use crate::synthesis::audio::{
+    PlaybackSource,
+    source::{TrackPlayback, VocalTrack},
+};
 use std::sync::{MutexGuard, RwLockReadGuard};
 
 type Block<'a> = (usize, RwLockReadGuard<'a, LiveBlock>);
@@ -68,17 +71,32 @@ struct TrackSampler<'a> {
 }
 
 impl<'a> TrackSampler<'a> {
-    fn new(track: &'a VocalTrack) -> Option<Self> {
+    fn new(track: &'a VocalTrack, seek_serial: u64) -> Option<Self> {
         let mut render = track.render.try_lock().ok()?;
-        if let Some((effects, unison)) = track.control.settings() { render.chain.set(effects, unison); }
-        Some(Self { track, render, paths: track.sources.iter().map(|source| Sampler::new(source)).collect() })
+        if render.seek_serial != Some(seek_serial) {
+            render.seek_serial = Some(seek_serial);
+            render.position = None;
+        }
+        if let Some((effects, unison)) = track.control.settings() {
+            render.chain.set(effects, unison);
+        }
+        Some(Self {
+            track,
+            render,
+            paths: track
+                .sources
+                .iter()
+                .map(|source| Sampler::new(source))
+                .collect(),
+        })
     }
 
     fn sample(&mut self, position: f64) -> Option<[f32; 2]> {
         let first = position.floor() as usize;
         let last = position.ceil() as usize;
-        if self.render.position.is_none_or(|prior| first.saturating_add(1) < prior || first > prior.saturating_add(48)) {
-            self.render.chain.seek(first);
+        if self.render.position.is_some_and(|prior| {
+            first.saturating_add(1) < prior || first > prior.saturating_add(48)
+        }) {
             self.render.position = None;
         }
         let next = self.render.position.map_or(first, |prior| prior + 1);
@@ -89,11 +107,16 @@ impl<'a> TrackSampler<'a> {
                 dry[0] += sample[0];
                 dry[1] += sample[1];
             }
+            if self.render.position.is_none() {
+                self.render.chain.seek(frame);
+            }
             self.render.previous = self.render.current;
             self.render.current = self.render.chain.process(dry);
             self.render.position = Some(frame);
         }
-        if self.render.position == Some(first) { return Some(self.render.current); }
+        if self.render.position == Some(first) {
+            return Some(self.render.current);
+        }
         let fraction = position.fract() as f32;
         Some(std::array::from_fn(|channel| {
             let start = self.render.previous[channel];
@@ -103,7 +126,9 @@ impl<'a> TrackSampler<'a> {
 }
 
 impl Drop for TrackSampler<'_> {
-    fn drop(&mut self) { self.track.control.publish(self.render.chain.meter()); }
+    fn drop(&mut self) {
+        self.track.control.publish(self.render.chain.meter());
+    }
 }
 
 pub(super) struct MixSampler<'a> {
@@ -114,18 +139,34 @@ pub(super) struct MixSampler<'a> {
 }
 
 impl<'a> MixSampler<'a> {
-    pub fn new(source: &'a PlaybackSource) -> Self {
+    pub fn new(source: &'a PlaybackSource, seek_serial: u64) -> Self {
         Self {
             source,
             vocals: source.vocals.iter().map(|v| Sampler::new(v)).collect(),
-            tracks: source.tracks.iter().filter_map(TrackSampler::new).collect(),
+            tracks: source
+                .tracks
+                .iter()
+                .filter_map(|track| TrackSampler::new(track, seek_serial))
+                .collect(),
             metronome: source.metronome.as_deref().map(MetronomeSampler::new),
         }
     }
 
+    pub fn restart_loop(&mut self) -> bool {
+        if self.tracks.len() != self.source.tracks.len() {
+            return false;
+        }
+        for track in &mut self.tracks {
+            track.render.position = None;
+        }
+        true
+    }
+
     pub fn sample(&mut self, position: f64) -> Option<[f32; 2]> {
         let frame = position.floor() as usize;
-        if self.tracks.len() != self.source.tracks.len() || self.source.pending.iter().any(|r| r.contains(&frame)) {
+        if self.tracks.len() != self.source.tracks.len()
+            || self.source.pending.iter().any(|r| r.contains(&frame))
+        {
             return None;
         }
         let mut output = [0.0; 2];

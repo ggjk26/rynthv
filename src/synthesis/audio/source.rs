@@ -1,7 +1,10 @@
+use super::fx::{self, MixControl, VocalChain};
 use super::piano::score::PianoScore;
 use super::{LiveAudio, RenderedAudio, metronome::Metronome};
-use std::{ops::Range, sync::{Arc, Mutex}};
-use super::fx::{self, MixControl, VocalChain};
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
 /// A decoded recording and cheap placement/mixer metadata. Moving or mixing a
 /// recording never copies its PCM or recomputes its waveform index.
@@ -48,6 +51,7 @@ pub(crate) struct VocalTrack {
 pub(crate) struct TrackPlayback {
     pub chain: VocalChain,
     pub position: Option<usize>,
+    pub seek_serial: Option<u64>,
     pub previous: [f32; 2],
     pub current: [f32; 2],
 }
@@ -88,17 +92,28 @@ impl PlaybackSource {
     }
 
     pub(crate) fn with_tracks(
-        mut self, tracks: impl Iterator<Item = (Vec<Arc<LiveAudio>>, Arc<MixControl>)>,
+        mut self,
+        tracks: impl Iterator<Item = (Vec<Arc<LiveAudio>>, Arc<MixControl>)>,
     ) -> Self {
         for (sources, control) in tracks {
             let (effects, unison) = control.settings().unwrap_or_default();
-            let end = sources.iter().map(|source| source.total_frames()).max().unwrap_or(0);
-            self.total_frames = self.total_frames.max(end.saturating_add(fx::tail(effects, unison)));
+            let end = sources
+                .iter()
+                .map(|source| source.total_frames())
+                .max()
+                .unwrap_or(0);
+            self.total_frames = self
+                .total_frames
+                .max(end.saturating_add(fx::tail(effects, unison)));
             self.tracks.push(VocalTrack {
-                sources, control,
+                sources,
+                control,
                 render: Mutex::new(TrackPlayback {
-                    chain: VocalChain::new(effects, unison), position: None,
-                    previous: [0.0; 2], current: [0.0; 2],
+                    chain: VocalChain::new(effects, unison),
+                    position: None,
+                    seek_serial: None,
+                    previous: [0.0; 2],
+                    current: [0.0; 2],
                 }),
             });
         }
@@ -106,7 +121,9 @@ impl PlaybackSource {
     }
 
     pub(crate) fn with_piano(mut self, piano: Option<Arc<PianoScore>>) -> Self {
-        if let Some(score) = &piano { self.total_frames = self.total_frames.max(score.end_frame()); }
+        if let Some(score) = &piano {
+            self.total_frames = self.total_frames.max(score.end_frame());
+        }
         self.piano = piano;
         self
     }

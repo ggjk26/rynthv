@@ -6,10 +6,7 @@ use super::{
 };
 use crate::synthesis::{
     plan::OwnerId,
-    runtime::{
-        events::Events,
-        mixer::{self, LiveMixer},
-    },
+    runtime::{events::Events, mixer::LiveMixer},
 };
 use std::sync::Arc;
 
@@ -27,7 +24,9 @@ impl<'network, 'tree> WorkState<'network, 'tree> {
             let built = (|| {
                 let mut live = LiveMixer::new(&self.plan, &self.solo_tracks)?;
                 for &owner in self.plan.requests.keys() {
-                    if self.cache.failure(owner).is_some() { live.fail(owner)?; }
+                    if self.cache.failure(owner).is_some() {
+                        live.fail(owner)?;
+                    }
                 }
                 for owner in snapshot.as_deref().unwrap_or_default() {
                     live.complete(owner.owner, Arc::clone(&owner.audio))?;
@@ -95,25 +94,10 @@ impl<'network, 'tree> WorkState<'network, 'tree> {
             } else {
                 Vec::new()
             };
-            let audio = if complete {
-                match mixer::mix(&owners, &self.solo_tracks) {
-                    Ok(audio) => audio,
-                    Err(error) => {
-                        let _ = events.send(Event::Error {
-                            revision: Some(self.revision),
-                            error: format!("音轨混音失败：{error}"),
-                        });
-                        None
-                    }
-                }
-            } else {
-                None
-            };
             let visuals = self.cache.visual_snapshot();
             self.publish_phonemes(events, &visuals);
             let _ = events.send(Event::Publication {
                 revision: self.revision,
-                audio,
                 owners,
                 visuals,
             });

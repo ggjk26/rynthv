@@ -112,7 +112,7 @@ impl Runtime {
     }
 
     pub fn sync_project(&mut self, project: &Project, revision: u64) {
-        if self.pending_quality_export.as_ref().is_some_and(|(_, queued)| *queued != revision) {
+        if self.pending_quality_export.as_ref().is_some_and(|queued| queued.revision != revision) {
             self.pending_quality_export = None;
             self.export_result = Some(Err("工程在高音质导出准备期间发生更改，请重新导出。".into()));
             self.update_render_mode();
@@ -174,8 +174,12 @@ impl Runtime {
                         worker.send(worker::Command::Reset);
                     }
                     voice.live = None;
-                    voice.audio = None;
+                    voice.source_reported = false;
                     voice.owners.clear();
+                    voice.waiting = false;
+                    voice.stats = Default::default();
+                    voice.failures.clear();
+                    voice.progress = None;
                     voice.plan = RenderPlan::default();
                     voice.revision = self.request_serial;
                 }
@@ -249,7 +253,7 @@ impl Runtime {
             voice.revision = self.request_serial;
             voice.solo = self.solo_tracks.clone();
             voice.live = None;
-            voice.audio = None;
+            voice.source_reported = false;
             voice.owners.clear();
             voice.failures.clear();
             voice.stats = Default::default();

@@ -20,9 +20,6 @@ pub(super) struct Ensembles {
 }
 
 impl Ensembles {
-    pub fn is_companion(&self, owner: OwnerId) -> bool {
-        self.members.values().any(|&candidate| candidate == owner)
-    }
     pub fn clear(&mut self) {
         self.members.clear();
     }

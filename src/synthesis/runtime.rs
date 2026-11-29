@@ -67,7 +67,7 @@ pub struct Runtime {
     phonemes: BTreeMap<OwnerId, PhonemeSnapshot>,
     export: Option<Receiver<Result<Vec<PathBuf>, String>>>,
     ensembles: ensemble::Ensembles,
-    pending_quality_export: Option<(ExportRequest, u64)>,
+    pending_quality_export: Option<export::PendingQualityExport>,
     export_override: bool,
     last_revision: Option<u64>,
     request_serial: u64,
@@ -172,8 +172,7 @@ impl Runtime {
         self.phonemes
             .retain(|owner, _| self.routes.get(owner) != Some(key));
         self.last_revision = None;
-        self.export_owners
-            .retain(|owner| self.routes.get(&owner.owner) != Some(key));
+        self.aggregate_voices();
         self.refresh_playback();
     }
     pub fn reset_project(&mut self) {
@@ -248,7 +247,15 @@ impl Runtime {
             })
     }
     pub fn has_audio(&self) -> bool {
-        self.voices.values().any(|v| v.audio.is_some()) || !self.recordings.layers.is_empty() || self.piano.is_some()
+        self.export_owners.iter().any(|owner| self.audible(&owner.controls))
+            || !self.recordings.layers.is_empty()
+            || self.piano.is_some()
+    }
+
+    fn audible(&self, controls: &super::plan::OwnerOutputControls) -> bool {
+        !controls.reference_muted
+            && controls.mixer.get("mute").and_then(serde_json::Value::as_bool) != Some(true)
+            && (self.solo_tracks.is_empty() || self.solo_tracks.contains(&controls.track_id))
     }
     pub fn visuals(&self, owner: OwnerId) -> Option<&VisualTimeline> {
         self.visuals.get(&owner)
@@ -260,12 +267,15 @@ impl Runtime {
         self.export.is_some() || self.pending_quality_export.is_some()
     }
     pub fn audio_duration(&self) -> Option<f64> {
-        let seconds = self
-            .voices
-            .values()
-            .filter_map(|v| v.audio.as_ref())
-            .map(|a| a.duration_seconds())
-            .fold(self.recordings.end as f64 / 48_000.0, f64::max);
+        let vocal_end = self.export_owners.iter()
+            .filter(|owner| self.audible(&owner.controls))
+            .map(|owner| {
+                let boundary = owner.coverage.sample_end.0 as f64 / f64::from(owner.coverage.sample_rate);
+                owner.audio.end_seconds().min(boundary)
+            }).fold(0.0, f64::max);
+        let backing_end = self.recordings.layers.iter().map(|layer| layer.end_frame()).max().unwrap_or(0);
+        let piano_end = self.piano.as_ref().map_or(0, |piano| piano.end_frame());
+        let seconds = vocal_end.max(backing_end.max(piano_end) as f64 / 48_000.0);
         (seconds > 0.0).then_some(seconds)
     }
     pub fn status(&self) -> &'static str {

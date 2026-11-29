@@ -4,7 +4,7 @@ use crate::{
     synthesis::audio::{self, ChannelLayout, WaveFormat},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -29,6 +29,27 @@ pub struct ExportRequest {
     pub outputs: Vec<(PathBuf, Option<u64>, ExportPart)>,
     format: WaveFormat,
     processing: BTreeMap<u64, (VocalEffects, Unison)>,
+}
+
+pub(super) struct PendingQualityExport {
+    request: ExportRequest,
+    pub revision: u64,
+    /// Audible sources proven exportable before switching kernels.
+    required: BTreeSet<super::OwnerId>,
+}
+
+impl ExportRequest {
+    fn targets(&self, track: u64) -> bool {
+        self.outputs
+            .iter()
+            .any(|(_, id, _)| id.is_none_or(|id| track == id))
+    }
+
+    fn has_ensemble(&self, track: u64) -> bool {
+        self.processing
+            .get(&track)
+            .is_some_and(|(_, unison)| unison.members > 1)
+    }
 }
 
 fn add_outputs(
@@ -252,14 +273,16 @@ fn reserved_name(name: &str) -> bool {
 impl Runtime {
     pub fn export_ready(&self, revision: u64) -> bool {
         self.last_revision == Some(revision)
-            && self.export.is_none()
+            && !self.is_exporting()
+            && self.project_error.is_none()
             && self.recording_error.is_none()
             && self.recordings.pending.is_empty()
             // Missing/unresolvable singer assignments must not globally
             // block the finished vocal tracks or instrumental recordings.
             // Only active synthesis/loading still prevents an incomplete export.
             && !self.is_busy()
-            && (!self.export_owners.is_empty() || !self.recordings.layers.is_empty())
+            && (self.export_owners.iter().any(|owner| self.audible(&owner.controls))
+                || !self.recordings.layers.is_empty())
     }
 
     pub fn export_project(&mut self, request: ExportRequest, revision: u64) {
@@ -268,35 +291,52 @@ impl Runtime {
             return;
         }
         let mut request = request;
-        if self.ensembles.export_quality
+        let selected = self.export_owners.iter().filter(|owner| {
+            request.targets(owner.controls.track_id) && self.audible(&owner.controls)
+        });
+        let needs_quality = self.ensembles.export_quality
             && !self.ensembles.quality_active
-            && (request
-                .processing
-                .values()
-                .any(|(_, unison)| unison.members > 1)
-                || (!self.export_owners.is_empty()
-                    && crate::synthesis::cpu::kernel(false) != crate::synthesis::cpu::kernel(true)))
-        {
+            && selected.clone().any(|owner| {
+                request.has_ensemble(owner.controls.track_id)
+                    || crate::synthesis::cpu::kernel(false) != crate::synthesis::cpu::kernel(true)
+            });
+        if needs_quality {
+            let required = selected.map(|owner| owner.owner).collect();
             self.export_result = None;
-            self.pending_quality_export = Some((request, revision));
+            self.pending_quality_export = Some(PendingQualityExport {
+                request,
+                revision,
+                required,
+            });
             self.update_render_mode();
             return;
         }
-        if self.ensembles.quality_active && !self.prepare_quality_mix(&mut request) {
+        if self.ensembles.quality_active
+            && let Err(error) = self.prepare_quality_mix(&mut request, &BTreeSet::new())
+        {
+            self.export_result = Some(Err(error));
             return;
         }
         self.write_export(request);
     }
 
     pub(super) fn poll_quality_export(&mut self) {
-        let Some((_, revision)) = &self.pending_quality_export else {
+        let Some(queued) = &self.pending_quality_export else {
             return;
         };
-        if self.last_revision != Some(*revision) || self.is_busy() {
+        if self.last_revision != Some(queued.revision) || self.is_busy() {
             return;
         }
-        let (mut request, _) = self.pending_quality_export.take().unwrap();
-        if !self.prepare_quality_mix(&mut request) {
+        let PendingQualityExport {
+            mut request,
+            required,
+            ..
+        } = self
+            .pending_quality_export
+            .take()
+            .expect("quality export queued");
+        if let Err(error) = self.prepare_quality_mix(&mut request, &required) {
+            self.export_result = Some(Err(error));
             self.update_render_mode();
             return;
         }
@@ -308,31 +348,53 @@ impl Runtime {
         }
     }
 
-    fn prepare_quality_mix(&mut self, request: &mut ExportRequest) -> bool {
-        if let Some((_, error)) = self.failures.iter().find(|(id, _)| {
-            self.ensembles.is_companion(*id)
-                && self.voices.values().any(|voice| {
-                    voice.plan.output_controls.get(id).is_some_and(|track| {
-                        !track.reference_muted
-                            && track.mixer.get("mute").and_then(serde_json::Value::as_bool)
-                                != Some(true)
-                            && (self.solo_tracks.is_empty()
-                                || self.solo_tracks.contains(&track.track_id))
-                            && request
-                                .outputs
-                                .iter()
-                                .any(|(_, id, _)| id.is_none_or(|id| id == track.track_id))
-                    })
-                })
-        }) {
-            self.export_result = Some(Err(format!("齐唱重录失败：{error}")));
-            return false;
+    fn prepare_quality_mix(
+        &self,
+        request: &mut ExportRequest,
+        required: &BTreeSet<super::OwnerId>,
+    ) -> Result<(), String> {
+        if let Some(error) = &self.project_error {
+            return Err(error.clone());
+        }
+        if let Some(error) = &self.recording_error {
+            return Err(error.clone());
+        }
+        if !self.recordings.pending.is_empty() {
+            return Err("伴奏文件尚未准备就绪，无法完成高音质导出。".into());
+        }
+        let published: BTreeSet<_> = self.export_owners.iter().map(|owner| owner.owner).collect();
+        // Require the earlier audible groups and every member of a selected,
+        // planned ensemble, including its lead. Check before writing any file.
+        let ensembles = self
+            .voices
+            .values()
+            .flat_map(|voice| voice.plan.output_controls.iter())
+            .filter(|(_, controls)| {
+                request.targets(controls.track_id)
+                    && request.has_ensemble(controls.track_id)
+                    && self.audible(controls)
+            })
+            .map(|(&id, _)| id);
+        if let Some(missing) = required
+            .iter()
+            .copied()
+            .chain(ensembles)
+            .find(|id| !published.contains(id))
+        {
+            return Err(self
+                .failures
+                .iter()
+                .find(|(id, _)| *id == missing)
+                .map_or_else(
+                    || format!("高音质重录未完成：音符组 {} 没有可导出的音频。", missing.0),
+                    |(_, error)| format!("高音质重录失败：{error}"),
+                ));
         }
         request.processing.retain(|_, (effects, unison)| {
             *unison = Unison::default();
             effects.active()
         });
-        true
+        Ok(())
     }
 
     fn write_export(&mut self, request: ExportRequest) {

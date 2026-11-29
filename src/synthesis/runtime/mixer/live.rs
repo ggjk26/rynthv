@@ -22,6 +22,7 @@ struct Owner {
     coverage: Range<usize>,
     controls: Controls,
     ready: ReadySpans,
+    completed: Option<Arc<RenderedAudio>>,
 }
 
 struct LiveTrack {
@@ -133,7 +134,6 @@ impl LiveTrack {
             }
             let coverage = native_bound(coverage.sample_start.0, coverage.sample_rate)?
                 ..native_bound(coverage.sample_end.0, coverage.sample_rate)?;
-            total_frames = total_frames.max(coverage.end);
             let output = plan
                 .output_controls
                 .get(id)
@@ -153,12 +153,14 @@ impl LiveTrack {
             {
                 continue;
             }
+            total_frames = total_frames.max(coverage.end);
             owners.insert(
                 *id,
                 Owner {
                     coverage,
                     controls,
                     ready: ReadySpans::default(),
+                    completed: None,
                 },
             );
         }
@@ -214,11 +216,19 @@ impl LiveTrack {
         let Some(owner) = self.owners.get_mut(&id) else {
             return Ok(());
         };
+        if owner
+            .completed
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, &audio))
+        {
+            return Ok(());
+        }
         let range = owner.coverage.clone();
         let mut ready = ReadySpans::default();
         ready.insert_silence(range.clone());
-        ready.insert_audio(audio, &range)?;
+        ready.insert_audio(Arc::clone(&audio), &range)?;
         owner.ready = ready;
+        owner.completed = Some(audio);
         self.publish_blocks(range)
     }
 
@@ -228,6 +238,7 @@ impl LiveTrack {
         };
         let range = owner.coverage.clone();
         owner.ready = ReadySpans::default();
+        owner.completed = None;
         owner.ready.insert_silence(range.clone());
         self.publish_blocks(range)
     }

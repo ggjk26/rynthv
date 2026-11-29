@@ -41,6 +41,9 @@ impl RenderCache {
             }
             Err(error) => {
                 owner.state = State::Failed(error.clone());
+                // Completing the last outstanding job can make other owners
+                // exportable even when this job contributes no new audio.
+                self.advance_publication();
                 Completion::Failed(error)
             }
         }
