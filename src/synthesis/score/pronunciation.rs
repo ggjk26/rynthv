@@ -3,9 +3,11 @@ use crate::{
     model::{Language, PronunciationDictionary},
     synthesis::{
         plan::NoteInput,
-        voice::{PreparedTree, Result, VoiceError},
+        voice::{PreparedTree, Result},
     },
 };
+
+type Syllables = Vec<Vec<String>>;
 
 pub(super) fn resolve_note(
     note: &NoteInput,
@@ -13,51 +15,36 @@ pub(super) fn resolve_note(
     frontend: &LyricFrontend,
     dictionary: Option<&PronunciationDictionary>,
     tree: &PreparedTree,
-) -> Result<Vec<Vec<String>>> {
-    // Synthesizer V uses "br" as a breath lyric. Resolve it against the
-    // actual voice phoneme inventory rather than through the word dictionary.
-    if note.lyrics.trim().eq_ignore_ascii_case("br")
-        && note.phonemes.trim().is_empty()
-    {
-        let supported = tree.resolve_phone(language.id(), "br")
-            .is_ok_and(|phone| !phone.used_silence_fallback);
-        return Ok(vec![vec![if supported { "br" } else { "sil" }.to_owned()]]);
-    }
-    let explicit = (!note.phonemes.trim().is_empty())
-        .then_some(note.phonemes.as_str())
-        .or_else(|| {
-            dictionary
-                .filter(|dict| dict.language == language)
-                .and_then(|dict| dict.entries.get(note.lyrics.trim()).map(String::as_str))
-        });
-    let syllables = if let Some(phones) = explicit {
-        match split_syllables(phones, language, tree) {
-            Ok(syllables) => syllables,
-            Err(_) => {
-                // A malformed explicit pronunciation is discarded as a whole:
-                // never send only its valid prefix to the duration model.
-                // Re-read the lyric; when that too is unavailable, silence
-                // this note instead of breaking synthesis for the whole song.
-                match frontend.resolve(language, &note.lyrics) {
-                    Ok(syllables) => syllables,
-                    Err(_) => vec![vec!["sil".to_owned()]],
-                }
+) -> Result<Syllables> {
+    let lyric = note.lyrics.trim();
+    let explicit = note.phonemes.trim();
+    if explicit.is_empty() && lyric.eq_ignore_ascii_case("br") {
+        let phone = tree.resolve_phone(language.id(), "br")?;
+        return Ok(vec![vec![
+            if phone.used_silence_fallback {
+                "sil"
+            } else {
+                "br"
             }
-        }
-    } else {
-        // Unknown ordinary lyrics (including unsupported silent tokens)
-        // should affect only this note, not abort the whole phrase/song.
-        frontend.resolve(language, &note.lyrics)
-            .unwrap_or_else(|_| vec![vec!["sil".to_owned()]])
-    };
-    // A dictionary may be valid in its source phoneme alphabet but still
-    // yield a phone missing from this particular voicebank. Replace the
-    // entire note with silence before entering the strict neural frontend,
-    // rather than failing the complete owner at score preparation.
-    let mut syllables = syllables;
-    if !supported_syllables(&syllables, language, tree)? {
-        syllables = vec![vec!["sil".to_owned()]];
+            .to_owned(),
+        ]]);
     }
+
+    let dictionary_reading = dictionary
+        .filter(|dict| dict.language == language)
+        .and_then(|dict| dict.entries.get(lyric).map(String::as_str));
+    let mut resolved = None;
+    for reading in std::iter::once(explicit).chain(dictionary_reading) {
+        if let Some(syllables) = split_phones(reading, language, tree)? {
+            resolved = Some(syllables);
+            break;
+        }
+    }
+    let syllables = match resolved {
+        Some(syllables) => syllables,
+        None => read_lyric(lyric, language, frontend, tree)?
+            .unwrap_or_else(|| vec![vec!["sil".to_owned()]]),
+    };
     if note
         .attributes
         .get("evenSyllableDuration")
@@ -70,50 +57,91 @@ pub(super) fn resolve_note(
     }
 }
 
-fn supported_syllables(
-    syllables: &[Vec<String>],
+fn read_lyric(
+    lyric: &str,
     language: Language,
+    frontend: &LyricFrontend,
     tree: &PreparedTree,
-) -> Result<bool> {
-    if syllables.is_empty() {
-        return Ok(false);
-    }
-    for syllable in syllables {
-        if syllable.is_empty() {
-            return Ok(false);
-        }
-        for token in syllable {
-            let phone = tree.resolve_phone(language.id(), token)?;
-            if phone.used_silence_fallback {
-                return Ok(false);
+) -> Result<Option<Syllables>> {
+    let mut result = Vec::new();
+    // A full-width space separates literal-phone runs from regular lyrics in SVP.
+    for part in lyric
+        .split('\u{3000}')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        let lyric = if part.starts_with('.') {
+            // Japanese phonemes are romanized. Kana or kanji after a literal
+            // run start an ordinary lyric even with a plain space separator.
+            let (reading, suffix) = if language == Language::Japanese {
+                part.split_at(part.find(|ch: char| !ch.is_ascii()).unwrap_or(part.len()))
+            } else {
+                (part, "")
+            };
+            let Some(syllables) = split_phones(reading, language, tree)? else {
+                return Ok(None);
+            };
+            result.extend(syllables);
+            suffix
+        } else {
+            part
+        };
+        if !lyric.is_empty() {
+            let Ok(syllables) = frontend.resolve(language, lyric) else {
+                return Ok(None);
+            };
+            for token in syllables.iter().flatten() {
+                if tree
+                    .resolve_phone(language.id(), token)?
+                    .used_silence_fallback
+                {
+                    return Ok(None);
+                }
             }
+            result.extend(syllables);
         }
     }
-    Ok(true)
+    Ok((!result.is_empty()).then_some(result))
 }
 
-fn split_syllables(
-    phones: &str,
+fn split_phones(
+    reading: &str,
     language: Language,
     tree: &PreparedTree,
-) -> Result<Vec<Vec<String>>> {
-    let tokens: Vec<String> = phones.split_whitespace().map(str::to_owned).collect();
-    let mut nuclei = Vec::new();
-    for (index, token) in tokens.iter().enumerate() {
-        let phone = tree.resolve_phone(language.id(), token)?;
-        if phone.used_silence_fallback && token != "sil" {
-            return Err(VoiceError::new(format!("无效音素：{token}")));
-        }
-        if matches!(phone.source_class, Some("vowel" | "diphthong")) {
-            nuclei.push(index);
-        }
+) -> Result<Option<Syllables>> {
+    let reading = reading.trim();
+    let reading = reading.strip_prefix('.').unwrap_or(reading);
+    let tokens: Vec<_> = reading.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Ok(None);
     }
+
     let mut parts = Vec::new();
     let mut start = 0;
-    for &end in nuclei.iter().take(nuclei.len().saturating_sub(1)) {
-        parts.push(tokens[start..=end].to_vec());
-        start = end + 1;
+    let mut nucleus = None;
+    for (index, token) in tokens.iter().enumerate() {
+        let phone = tree.resolve_phone(language.id(), token)?;
+        if phone.used_silence_fallback {
+            return Ok(None);
+        }
+        if matches!(phone.source_class, Some("vowel" | "diphthong")) {
+            if let Some(previous) = nucleus {
+                parts.push(
+                    tokens[start..previous]
+                        .iter()
+                        .map(|&token| token.to_owned())
+                        .collect(),
+                );
+                start = previous;
+            }
+            nucleus = Some(index + 1);
+        }
     }
-    parts.push(tokens[start..].to_vec());
-    Ok(parts)
+    parts.push(
+        tokens[start..]
+            .iter()
+            .map(|&token| token.to_owned())
+            .collect(),
+    );
+    Ok(Some(parts))
 }

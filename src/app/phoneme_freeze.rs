@@ -50,34 +50,44 @@ impl App {
         let Some(snapshot) = self.matching_phonemes(reference, group) else {
             return;
         };
-        let missing = group
+        let updates: BTreeMap<EntityId, String> = group
             .notes
             .iter()
-            .filter(|note| note.phonemes.trim().is_empty());
-        if !missing.clone().any(|note| {
-            snapshot
-                .data
-                .label(note.id)
-                .is_some_and(|text| !text.is_empty())
-        }) {
+            .filter(|note| note.phonemes.trim().is_empty())
+            // Literal lyric spans already fix the pronunciation and may mark
+            // syllable boundaries that a flat phone label cannot retain.
+            .filter(|note| {
+                !note
+                    .lyrics
+                    .split('\u{3000}')
+                    .any(|span| span.trim_start().starts_with('.'))
+            })
+            .filter_map(|note| {
+                let text = snapshot.data.label(note.id)?;
+                // Temporary dictionary/voice misses must be retried on a later edit.
+                text.split_whitespace()
+                    .any(|token| !matches!(token, "sil" | "pau"))
+                    .then(|| (note.id, text.to_owned()))
+            })
+            .collect();
+        if updates.is_empty() {
             return;
         }
         // A linked group shared by multiple instances may have different
         // singer overrides. Do not bake one instance's phonemes into the
         // shared group, as that would silently change the other singers.
-        let shared = self.editor.project.tracks.iter()
+        let shared = self
+            .editor
+            .project
+            .tracks
+            .iter()
             .flat_map(|track| track.references())
             .filter(|item| item.group_id == reference.group_id)
-            .count() > 1;
+            .count()
+            > 1;
         if shared {
             return;
         }
-        let updates: BTreeMap<EntityId, String> = missing
-            .filter_map(|note| {
-                let text = snapshot.data.label(note.id)?;
-                (!text.is_empty()).then(|| (note.id, text.to_owned()))
-            })
-            .collect();
         self.editor.begin("固定首次渲染音素");
         if let Some(group) = self.editor.group_mut() {
             for note in &mut group.notes {

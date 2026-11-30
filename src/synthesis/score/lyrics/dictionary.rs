@@ -73,6 +73,11 @@ impl PhoneTable {
         self.entries.contains_key(key)
     }
 
+    pub(super) fn overlay(&mut self, installed: Self) {
+        self.entries.extend(installed.entries);
+        self.max_key_bytes = self.max_key_bytes.max(installed.max_key_bytes);
+    }
+
     pub(super) fn include_literal(&mut self, phone: &str) {
         let key = phone.to_lowercase();
         self.max_key_bytes = self.max_key_bytes.max(key.len());
@@ -97,22 +102,31 @@ impl PhoneTable {
         let mut rest = token;
         let mut output = Vec::new();
         while !rest.is_empty() {
-            let end = rest
-                .char_indices()
-                .map(|(index, _)| index)
-                .chain(std::iter::once(rest.len()))
-                .take_while(|&end| end <= self.max_key_bytes)
-                .filter(|&end| end > 0 && self.contains(&rest[..end]))
-                .max()
+            let key = longest_prefix(rest, self.max_key_bytes, |key| self.contains(key))
                 .ok_or_else(|| unknown(rest))?;
-            let phones = self.get(&rest[..end])?;
+            let phones = self.get(key)?;
             if !phones.is_empty() {
                 output.push(phones);
             }
-            rest = &rest[end..];
+            rest = &rest[key.len()..];
         }
         Ok(output)
     }
+}
+
+pub(super) fn longest_prefix(
+    text: &str,
+    max_bytes: usize,
+    contains: impl Fn(&str) -> bool,
+) -> Option<&str> {
+    text.char_indices()
+        .skip(1)
+        .map(|(end, _)| end)
+        .chain(std::iter::once(text.len()))
+        .take_while(|&end| end <= max_bytes)
+        .map(|end| &text[..end])
+        .filter(|key| !key.is_empty() && contains(key))
+        .last()
 }
 
 pub(super) struct Dictionary {

@@ -1,40 +1,55 @@
-use super::dictionary::{PhoneTable, Phones, WordReadings, read, unknown};
+use super::dictionary::{PhoneTable, Phones, WordReadings, longest_prefix, read, unknown};
 use crate::synthesis::voice::{Result, VoiceError};
 use std::{collections::HashMap, path::Path};
 
 pub(super) struct Japanese {
     phones: PhoneTable,
-    kana: HashMap<char, String>,
-    words: WordReadings,
+    kana: HashMap<String, String>,
+    max_kana_bytes: usize,
+    words: Result<WordReadings>,
 }
 
 impl Japanese {
     pub(super) fn load(directory: &Path) -> Result<Self> {
-        let phones = romaji(directory)?;
-        let mut kana = HashMap::new();
+        let mut dictionary = Self::builtin();
+        let romaji_path = directory.join("japanese-romaji-dict.txt");
+        if romaji_path.try_exists()? {
+            dictionary
+                .phones
+                .overlay(PhoneTable::load(&romaji_path, false)?);
+        }
+        let phone_path = directory.join("japanese-romaji-phones.txt");
+        if phone_path.try_exists()? {
+            add_literal_consonants(&mut dictionary.phones, &phone_path)?;
+        }
         for name in [
             "japanese-hira2romaji-dict.txt",
             "japanese-kata2romaji-dict.txt",
             "japanese-sute2romaji-dict.txt",
         ] {
-            for line in read(&directory.join(name))?.lines() {
-                let mut fields = line.split_whitespace();
-                if let (Some(key), Some(value)) = (fields.next(), fields.next()) {
-                    let mut chars = key.chars();
-                    if let Some(key) = chars.next()
-                        && chars.next().is_none()
-                    {
-                        kana.insert(key, value.to_owned());
-                    }
+            let path = directory.join(name);
+            if !path.try_exists()? {
+                continue;
+            }
+            for line in read(&path)?.lines() {
+                let mut fields = line.trim_start_matches('\u{feff}').split_whitespace();
+                if let Some(key) = fields.next()
+                    && key.chars().all(is_kana)
+                    && let Some(romaji) = fields.next()
+                {
+                    dictionary.max_kana_bytes = dictionary.max_kana_bytes.max(key.len());
+                    dictionary
+                        .kana
+                        .insert(key.to_owned(), romaji.to_lowercase());
                 }
             }
         }
-        let words = WordReadings::load(&directory.join("edict.txt"))?;
-        Ok(Self {
-            phones,
-            kana,
-            words,
-        })
+        let words = directory.join("edict.txt");
+        if words.try_exists()? {
+            // A problem with the kanji dictionary must not disable kana.
+            dictionary.words = WordReadings::load(&words);
+        }
+        Ok(dictionary)
     }
 
     /// Offline kana and romaji table. Kanji readings require an external EDICT
@@ -119,16 +134,19 @@ impl Japanese {
             ("ぅ", "u", "u"),
             ("ぇ", "e", "e"),
             ("ぉ", "o", "o"),
+            ("ゃ", "ya", "y a"),
+            ("ゅ", "yu", "y u"),
+            ("ょ", "yo", "y o"),
             ("ゔ", "vu", "v u"),
         ] {
             phones.insert_reading(romaji, phonemes);
             if let Some(hiragana) = character.chars().next() {
-                kana.insert(hiragana, romaji.to_owned());
+                kana.insert(character.to_owned(), romaji.to_owned());
                 let code = hiragana as u32;
                 if (0x3041..=0x3096).contains(&code)
                     && let Some(katakana) = char::from_u32(code + 0x60)
                 {
-                    kana.insert(katakana, romaji.to_owned());
+                    kana.insert(katakana.to_string(), romaji.to_owned());
                 }
             }
         }
@@ -166,15 +184,6 @@ impl Japanese {
             ("ja", "j a"),
             ("ju", "j u"),
             ("jo", "j o"),
-            ("sha", "sh a"),
-            ("shu", "sh u"),
-            ("sho", "sh o"),
-            ("cha", "ch a"),
-            ("chu", "ch u"),
-            ("cho", "ch o"),
-            ("ja", "j a"),
-            ("ju", "j u"),
-            ("jo", "j o"),
             ("wa", "w a"),
             ("wi", "w i"),
             ("we", "w e"),
@@ -195,7 +204,12 @@ impl Japanese {
         ] {
             phones.insert_reading(romaji, phonemes);
         }
-        Self { phones, kana, words: WordReadings::default() }
+        Self {
+            phones,
+            kana,
+            max_kana_bytes: 'あ'.len_utf8(),
+            words: Ok(WordReadings::default()),
+        }
     }
 
     pub(super) fn resolve(&self, lyrics: &str) -> Result<Vec<Phones>> {
@@ -206,13 +220,10 @@ impl Japanese {
         {
             if token.is_ascii() {
                 result.extend(self.phones.segment(&token.to_lowercase())?);
-            } else if token
-                .chars()
-                .all(|ch| self.kana.contains_key(&ch) || matches!(ch, 'ー' | 'っ' | 'ッ'))
-            {
+            } else if token.chars().all(is_kana) {
                 result.extend(self.resolve_kana(token)?);
             } else {
-                for reading in self.words.resolve(token)? {
+                for reading in self.words.as_ref().map_err(Clone::clone)?.resolve(token)? {
                     result.extend(self.resolve_kana(&reading)?);
                 }
             }
@@ -223,13 +234,13 @@ impl Japanese {
         Ok(result)
     }
 
-    fn resolve_kana(&self, text: &str) -> Result<Vec<Phones>> {
+    fn resolve_kana(&self, mut text: &str) -> Result<Vec<Phones>> {
         let mut result: Vec<Phones> = Vec::new();
         let mut pending = Vec::new();
-        let mut chars = text.chars().peekable();
-        while let Some(ch) = chars.next() {
+        while let Some(ch) = text.chars().next() {
             if matches!(ch, 'っ' | 'ッ') {
                 pending.push("cl".to_owned());
+                text = &text[ch.len_utf8()..];
                 continue;
             }
             if ch == 'ー' {
@@ -239,34 +250,43 @@ impl Japanese {
                     .filter(|phone| matches!(phone.as_str(), "a" | "i" | "u" | "e" | "o"))
                     .ok_or_else(|| VoiceError::new("日语长音前缺少元音，请填写罗马音或显式音素"))?;
                 result.push(vec![vowel.clone()]);
+                text = &text[ch.len_utf8()..];
                 continue;
             }
-            let mut romanized = self
-                .kana
-                .get(&ch)
-                .cloned()
-                .ok_or_else(|| unknown(&ch.to_string()))?;
-            if let Some(&next) = chars.peek()
+            let key = longest_prefix(text, self.max_kana_bytes, |key| self.kana.contains_key(key))
+                .ok_or_else(|| unknown(text))?;
+            let romaji = &self.kana[key];
+            text = &text[key.len()..];
+            let combined;
+            let romanized = if key.len() == ch.len_utf8()
+                && let Some(next) = text.chars().next()
                 && let Some(small) = small_kana(next)
             {
-                let base = romanized.trim_end_matches(['a', 'i', 'u', 'e', 'o']);
-                romanized = if let Some(vowel) = small.strip_prefix('y') {
+                let base = romaji.trim_end_matches(['a', 'i', 'u', 'e', 'o']);
+                combined = if let Some(vowel) = small.strip_prefix('y') {
                     if matches!(base, "sh" | "ch" | "j") {
                         format!("{base}{vowel}")
                     } else {
                         format!("{base}{small}")
                     }
-                } else if romanized == "u" {
+                } else if romaji == "u" {
                     format!("w{small}")
-                } else if matches!(romanized.as_str(), "ku" | "gu") {
+                } else if matches!(romaji.as_str(), "ku" | "gu") {
                     format!("{base}w{small}")
                 } else {
                     format!("{base}{small}")
                 };
-                chars.next();
+                text = &text[next.len_utf8()..];
+                combined.as_str()
+            } else {
+                romaji.as_str()
+            };
+            let mut syllables = self.phones.segment(romanized)?.into_iter();
+            if let Some(first) = syllables.next() {
+                pending.extend(first);
+                result.push(std::mem::take(&mut pending));
+                result.extend(syllables);
             }
-            pending.extend(self.phones.get(&romanized)?);
-            result.push(std::mem::take(&mut pending));
         }
         if !pending.is_empty() {
             if let Some(last) = result.last_mut() {
@@ -279,9 +299,8 @@ impl Japanese {
     }
 }
 
-fn romaji(directory: &Path) -> Result<PhoneTable> {
-    let mut table = PhoneTable::load(&directory.join("japanese-romaji-dict.txt"), false)?;
-    for line in read(&directory.join("japanese-romaji-phones.txt"))?.lines() {
+fn add_literal_consonants(table: &mut PhoneTable, path: &Path) -> Result<()> {
+    for line in read(path)?.lines() {
         let mut fields = line.trim_start_matches('\u{feff}').split_whitespace();
         if let (Some(phone), Some(class)) = (fields.next(), fields.next())
             && matches!(
@@ -293,7 +312,11 @@ fn romaji(directory: &Path) -> Result<PhoneTable> {
             table.include_literal(phone);
         }
     }
-    Ok(table)
+    Ok(())
+}
+
+fn is_kana(ch: char) -> bool {
+    matches!(ch, '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' | 'ー')
 }
 
 fn small_kana(ch: char) -> Option<&'static str> {
