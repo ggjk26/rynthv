@@ -21,6 +21,17 @@ pub struct NoteInput {
 
 impl From<&Note> for NoteInput {
     fn from(note: &Note) -> Self {
+        let mut attributes = note_extensions(&note.attributes);
+        if let Some(value) = note
+            .extra
+            .get("systemAttributes")
+            .and_then(|value| value.get("evenSyllableDuration"))
+            .and_then(Value::as_bool)
+        {
+            attributes
+                .entry("evenSyllableDuration".into())
+                .or_insert(value.into());
+        }
         Self {
             id: note.id,
             onset: LocalBlick(note.onset),
@@ -29,7 +40,7 @@ impl From<&Note> for NoteInput {
             lyrics: note.lyrics.clone(),
             phonemes: note.phonemes.clone(),
             musical_type: note.musical_type.clone(),
-            attributes: note_extensions(&note.attributes),
+            attributes,
             extensions: note_extensions(&note.extra),
         }
     }

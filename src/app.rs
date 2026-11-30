@@ -197,17 +197,30 @@ impl App {
                 let first = reference.and_then(|r| {
                     self.editor.notes().iter().find_map(|n| {
                         r.note_range(n)
-                            .map(|(start, _)| (start, n.pitch + r.pitch_offset))
+                            .map(|(start, _)| (start, n.pitch.saturating_add(r.pitch_offset)))
                     })
                 });
-                self.view.piano.start = beats(first.map_or_else(
+                let start = beats(first.map_or_else(
                     || reference.map_or(0, |r| r.blick_absolute_begin),
                     |(start, _)| start,
                 ))
                 .floor()
                 .max(0.0);
+                self.view.arrangement.start = start;
+                self.view.piano.start = start;
+                if reference
+                    .and_then(GroupRef::system_pitch_curve)
+                    .is_some_and(|curve| !curve.points.is_empty())
+                {
+                    let pitch = AutomationTarget::Parameter(Parameter::Pitch);
+                    if let Some(lane) = self.view.lanes.iter_mut().find(|lane| lane.foreground == pitch) {
+                        lane.visible = true;
+                    } else if self.view.lanes.len() < 16 {
+                        self.view.lanes.push(ui::state::Lane::new());
+                    }
+                }
                 if let Some((_, pitch)) = first {
-                    self.view.top_pitch = (pitch + 9).clamp(12, 127) as f32;
+                    self.view.top_pitch = pitch.saturating_add(9).clamp(12, 127) as f32;
                 }
             }
             Err(e) => self.error = Some(e),

@@ -140,10 +140,17 @@ impl ExplicitScore {
                     part_index: 0,
                 });
             }
+            let detune = note
+                .extensions
+                .get("detune")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or_default();
             let pitch = note
                 .pitch
                 .checked_add(input.pitch_offset)
                 .filter(|pitch| (0..=127).contains(pitch))
+                .map(|pitch| f64::from(pitch) + detune / 100.0)
+                .filter(|pitch| (0.0..=127.0).contains(pitch))
                 .ok_or_else(|| {
                     VoiceError::new(format!("Note {} pitch is outside MIDI range", note.id))
                 })? as f32;

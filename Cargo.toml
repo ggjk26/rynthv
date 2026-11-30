@@ -19,7 +19,7 @@ eframe = { version = "=0.36.2", default-features = false, features = ["default_f
 egui_extras = { version = "=0.36.2", default-features = false, features = ["svg", "file", "image"] }
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 wgpu = { version = "=30.0.1", default-features = false, features = ["std", "wgsl"] }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
 uuid = { version = "=1.27.0", features = ["v4"] }
 unicode-segmentation = "=1.13.3"

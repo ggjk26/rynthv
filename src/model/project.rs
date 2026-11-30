@@ -2,6 +2,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,6 +97,13 @@ impl Group {
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SystemPitchDelta {
+    Curve(Arc<Automation>),
+    Other(Arc<Value>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupRef {
     #[serde(skip, default = "new_id")]
@@ -109,10 +117,20 @@ pub struct GroupRef {
     pub pitch_offset: i32,
     pub mute: bool,
     pub database: Value,
+    /// Imported pitch deviations, stored on the instance independently of editable automation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_pitch_delta: Option<SystemPitchDelta>,
     #[serde(flatten)]
     pub extra: Extra,
 }
 impl GroupRef {
+    pub fn system_pitch_curve(&self) -> Option<&Automation> {
+        match &self.system_pitch_delta {
+            Some(SystemPitchDelta::Curve(curve)) => Some(curve),
+            _ => None,
+        }
+    }
+
     pub fn renew_identity(&mut self) {
         self.id = new_id();
         self.uuid = uuid::Uuid::new_v4().to_string();
@@ -143,6 +161,7 @@ impl GroupRef {
             pitch_offset: 0,
             mute: false,
             database: json!({"name":"","language":"","phoneset":"","languageOverride":"","phonesetOverride":"","backendType":"","version":"-2"}),
+            system_pitch_delta: None,
             extra: BTreeMap::from([
                 ("isInstrumental".into(), json!(false)),
                 ("dictionary".into(), json!("")),
