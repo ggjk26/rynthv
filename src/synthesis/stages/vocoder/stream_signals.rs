@@ -99,18 +99,13 @@ impl SignalStream {
             .iter()
             .map(|frame| frame.f0_hz)
             .collect::<Vec<_>>();
-        let phases = excited
-            .phase_cycles
-            .iter()
-            .map(|phase| *phase as f32)
-            .collect::<Vec<_>>();
         let excitation = Sequence::from_values(self.hop, excited.samples)?;
         self.source_harmonic.push(excitation.clone())?;
         self.source_modulated.push(excitation.clone())?;
         self.source_postfilter.push(excitation)?;
         self.harmonic.push(self.gain.render(
             &fundamental,
-            &phases,
+            &excited.phase_cycles,
             &parameters.harmonic_parameters,
             end,
         )?)?;

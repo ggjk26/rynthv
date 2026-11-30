@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[serde(default, rename_all = "camelCase")]
 pub struct VocalEffects {
     pub room: f32,
+    pub de_ess_db: f32,
     pub eq_enabled: bool,
     pub eq: [EqBand; 4],
     pub compressor: bool,
@@ -27,6 +28,7 @@ impl Default for VocalEffects {
     fn default() -> Self {
         Self {
             room: 0.0,
+            de_ess_db: 3.0,
             eq_enabled: false,
             eq: [
                 EqBand {
@@ -63,12 +65,24 @@ impl Default for VocalEffects {
 }
 
 impl VocalEffects {
+    pub fn bypassed() -> Self {
+        Self {
+            de_ess_db: 0.0,
+            ..Self::default()
+        }
+    }
+
     pub fn active(self) -> bool {
-        self.eq_enabled || self.compressor || self.room > 0.0 || self.reverb > 0.0
+        self.eq_enabled
+            || self.compressor
+            || self.room > 0.0
+            || self.reverb > 0.0
+            || self.de_ess_db > 0.0
     }
 
     pub fn valid(self) -> bool {
         (0.0..=1.0).contains(&self.room)
+            && (0.0..=9.0).contains(&self.de_ess_db)
             && (0.0..=1.0).contains(&self.reverb)
             && (-60.0..=0.0).contains(&self.threshold)
             && (1.0..=20.0).contains(&self.ratio)

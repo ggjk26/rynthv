@@ -2,6 +2,7 @@ use super::{Network, PreparedRender, network::Stream, pcm::Segment, pipeline};
 use crate::synthesis::{
     audio::RenderedAudio,
     engine::{PcmComponents, RenderStage},
+    rendered::patch::PREVIEW_BLOCK_SAMPLES,
     score::{FRAME_SECONDS, SAMPLE_RATE},
     stages::timbre::TimbreOutput,
     voice::{PreparedVoice, Result, VoiceError},
@@ -91,6 +92,12 @@ impl PreparedRender {
         if max_frames == 0 {
             return Err(VoiceError::new("Progressive frame budget must be positive"));
         }
+        // Start the vocoder while timbre produces the rest of the first block.
+        let max_frames = if cursor.produced_samples < PREVIEW_BLOCK_SAMPLES {
+            max_frames.min(64)
+        } else {
+            max_frames
+        };
         self.acoustic.timings.timbre_ms += std::mem::take(&mut cursor.setup_timbre_ms);
         checkpoint(RenderStage::Vocoder)?;
         if let Some(output) = cursor.vocoder.poll()? {

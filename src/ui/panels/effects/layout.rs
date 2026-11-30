@@ -16,6 +16,30 @@ pub(super) fn show(
     let defaults = VocalEffects::default();
     let mut dragging = section(
         ui,
+        "de-esser",
+        lang.text("齿音柔化", "De-esser", "ディエッサー"),
+        None,
+        |ui| {
+            knobs(
+                ui,
+                accent,
+                lang,
+                &mut [(
+                    lang.text("最大衰减", "Max reduction", "最大減衰"),
+                    Knob::new(
+                        &mut effects.de_ess_db,
+                        (0.0, 9.0),
+                        defaults.de_ess_db,
+                        0.5,
+                        "dB",
+                    ),
+                )],
+            )
+        },
+    );
+
+    dragging |= section(
+        ui,
         "room",
         lang.text("房间", "Room", "空間"),
         None,

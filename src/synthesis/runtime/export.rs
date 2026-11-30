@@ -249,7 +249,7 @@ impl ExportRequest {
             .filter(|track| !track.is_instrumental())
             .filter_map(|track| {
                 let effects = if bypass {
-                    VocalEffects::default()
+                    VocalEffects::bypassed()
                 } else {
                     track.effects
                 };

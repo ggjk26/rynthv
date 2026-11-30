@@ -24,6 +24,16 @@ impl Biquad {
                 1.0 - alpha / gain,
             )
         };
+        Self::normalized(b, cos, a0, a2)
+    }
+
+    pub(super) fn bandpass(hz: f32, q: f32) -> Self {
+        let (sin, cos) = (std::f32::consts::TAU * hz / RATE).sin_cos();
+        let alpha = sin / (2.0 * q);
+        Self::normalized([alpha, 0.0, -alpha], cos, 1.0 + alpha, 1.0 - alpha)
+    }
+
+    fn normalized(b: [f32; 3], cos: f32, a0: f32, a2: f32) -> Self {
         Self {
             b: b.map(|v| v / a0),
             a: [-2.0 * cos / a0, a2 / a0],

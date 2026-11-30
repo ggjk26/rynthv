@@ -1,8 +1,10 @@
+mod de_esser;
 mod filter;
 mod space;
 mod unison;
 
 use crate::model::{Unison, VocalEffects};
+use de_esser::DeEsser;
 use filter::Biquad;
 use space::Space;
 use std::sync::{
@@ -56,6 +58,7 @@ impl MixControl {
 pub(crate) struct VocalChain {
     settings: VocalEffects,
     choir: Choir,
+    de_esser: DeEsser,
     eq: [Biquad; 4],
     space: Space,
     envelope: f32,
@@ -70,6 +73,7 @@ impl VocalChain {
             settings,
             space: Space::new(settings.decay, settings.pre_delay_ms),
             choir: Choir::new(unison),
+            de_esser: DeEsser::new(settings.de_ess_db),
             eq: std::array::from_fn(|i| Biquad::new(settings.eq[i], i == 0)),
             envelope: 0.0,
             compressor: Compressor::new(settings),
@@ -82,6 +86,9 @@ impl VocalChain {
         self.choir.set(unison);
         if effects == self.settings {
             return;
+        }
+        if effects.de_ess_db != self.settings.de_ess_db {
+            self.de_esser.set(effects.de_ess_db);
         }
         for (i, band) in self.eq.iter_mut().enumerate() {
             if effects.eq[i] != self.settings.eq[i] {
@@ -117,6 +124,7 @@ impl VocalChain {
 
     pub(crate) fn seek(&mut self, frame: usize) {
         self.choir.seek(frame);
+        self.de_esser.clear();
         for band in &mut self.eq {
             band.clear();
         }
@@ -127,6 +135,9 @@ impl VocalChain {
     pub(crate) fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
         let settings = self.settings;
         let mut frame = self.choir.process(input);
+        if settings.de_ess_db > 0.0 {
+            frame = self.de_esser.process(frame);
+        }
         if settings.room > 0.0 {
             frame = self.space.room(frame, settings.room);
         }
@@ -195,6 +206,8 @@ pub(crate) fn tail(effects: VocalEffects, voices: Unison) -> usize {
         (effects.decay * 48_000.0 + effects.pre_delay_ms * 48.0).ceil() as usize
     } else if effects.eq_enabled || effects.room > 0.0 {
         9_600
+    } else if effects.de_ess_db > 0.0 {
+        96
     } else {
         0
     };

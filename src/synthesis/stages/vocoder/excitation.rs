@@ -206,9 +206,13 @@ impl Excitation {
         )?;
         let phase_reference = -self.imag[1];
         let fraction = phase.fract() as f32;
+        let normalization = limit.min((self.hop * 2) as f32);
         for harmonic in 1..=count {
-            let amplitude =
-                (((self.real[harmonic] / count as f32) / frame.f0_hz) * self.sample_rate) * 0.1;
+            let edge = nyquist_gain(harmonic as f32 / limit);
+            let amplitude = (((self.real[harmonic] / normalization) / frame.f0_hz)
+                * self.sample_rate)
+                * 0.1
+                * edge;
             let angle = (fraction - self.frame_period * frame.f0_hz)
                 * harmonic as f32
                 * std::f32::consts::TAU
@@ -225,4 +229,10 @@ impl Excitation {
             &mut self.waveform,
         )
     }
+}
+
+/// Smoothly retire partials as their frequency approaches the sampling limit.
+pub(super) fn nyquist_gain(ratio: f32) -> f32 {
+    let ramp = (20.0 * (1.0 - ratio)).clamp(0.0, 1.0);
+    ramp * ramp * (3.0 - 2.0 * ramp)
 }
