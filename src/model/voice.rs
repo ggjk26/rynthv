@@ -85,28 +85,47 @@ impl VocalModeValues {
     fn valid_weight(value: f64) -> bool {
         (Self::MIN..=Self::MAX).contains(&value)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VocalModeWeight {
+    Shared(f64),
+    Separate(VocalModeValues),
+}
+
+impl VocalModeWeight {
+    /// A shared amount applies only to the components the engine provides.
+    /// Explicit component values are retained for validation and editing.
+    pub fn values(self, enabled: [bool; 3]) -> VocalModeValues {
+        match self {
+            Self::Shared(weight) => VocalModeValues::from_array(
+                enabled.map(|enabled| if enabled { weight } else { 0.0 }),
+            ),
+            Self::Separate(values) => values,
+        }
+    }
 
     fn from_value(name: &str, value: &Value) -> Result<Self, String> {
         // Studio 2 projects can store a single shared percentage per style.
         if let Some(weight) = value.as_f64() {
-            return Self::valid_weight(weight)
-                .then(|| Self::uniform(weight))
+            return VocalModeValues::valid_weight(weight)
+                .then_some(Self::Shared(weight))
                 .ok_or_else(|| format!("唱法 {name} 的强度必须为 0 到 150"));
         }
         let fields = value
             .as_object()
             .ok_or_else(|| format!("唱法 {name} 的参数必须是数值或对象"))?;
-        let mut values = Self::DEFAULT;
+        let mut values = VocalModeValues::DEFAULT;
         for component in VocalModeComponent::ALL {
             if let Some(value) = fields.get(component.key()) {
                 let value = value
                     .as_f64()
-                    .filter(|&value| Self::valid_weight(value))
+                    .filter(|&value| VocalModeValues::valid_weight(value))
                     .ok_or_else(|| format!("唱法 {name} 的{}必须为 0 到 150", component.label()))?;
                 values.set_component(component, value);
             }
         }
-        Ok(values)
+        Ok(Self::Separate(values))
     }
 }
 
@@ -115,7 +134,7 @@ pub struct VoiceSettings {
     scalars: BTreeMap<VoiceParameter, f64>,
     pub vocal_mode_inherited: bool,
     pub vocal_mode_preset: String,
-    pub vocal_modes: BTreeMap<String, VocalModeValues>,
+    pub vocal_modes: BTreeMap<String, VocalModeWeight>,
 }
 
 impl Default for VoiceSettings {
@@ -157,7 +176,7 @@ impl VoiceSettings {
             for (name, value) in modes {
                 settings
                     .vocal_modes
-                    .insert(name.clone(), VocalModeValues::from_value(name, value)?);
+                    .insert(name.clone(), VocalModeWeight::from_value(name, value)?);
             }
         }
         Ok(settings)
@@ -172,8 +191,10 @@ impl VoiceSettings {
             + self.scalar(VoiceParameter::KeyShift).unwrap_or_default()
     }
 
-    pub fn style(&self, name: &str) -> VocalModeValues {
-        self.vocal_modes.get(name).copied().unwrap_or_default()
+    pub fn style(&self, name: &str, enabled: [bool; 3]) -> VocalModeValues {
+        self.vocal_modes
+            .get(name)
+            .map_or(VocalModeValues::DEFAULT, |weight| weight.values(enabled))
     }
 
     /// Missing values use the neutral setting for this reference.

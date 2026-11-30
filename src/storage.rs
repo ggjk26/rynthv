@@ -333,7 +333,7 @@ mod legacy_compat_tests {
         assert_eq!(extra["pitchTakes"], takes);
         assert_eq!(extra["timbreTakes"], takes);
         assert_eq!(extra["voice"]["vocalModeParams"]["Ballade"], json!(150.0));
-        assert_eq!(VoiceSettings::from_extra(extra).unwrap().style("Ballade").as_array(),
+        assert_eq!(VoiceSettings::from_extra(extra).unwrap().style("Ballade", [true; 3]).as_array(),
             [150.0; 3]);
     }
 }

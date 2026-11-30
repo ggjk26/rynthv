@@ -33,16 +33,6 @@ impl PreparedVoiceControls {
     ) -> Result<Option<Self>> {
         let settings =
             VoiceSettings::resolve(&input.voice.instance_options).map_err(VoiceError::new)?;
-        if family != VoiceFamily::Sv2
-            && settings
-                .vocal_modes
-                .values()
-                .any(|style| style.pitch != 0.0 || style.pronunciation != 0.0)
-        {
-            return Err(VoiceError::new(
-                "一代及一代兼容歌声仅支持唱法的音色参数；音高与发音参数需使用二代歌声。",
-            ));
-        }
         let scalars = VoiceParameter::BASIC.map(|parameter| {
             if parameter == VoiceParameter::Gender && let Some(ensemble) = input.ensemble {
                 return (settings.scalar(parameter).unwrap_or_default() + ensemble.gender).clamp(-1.0, 1.0);
@@ -52,11 +42,22 @@ impl PreparedVoiceControls {
                 .unwrap_or_else(|| parameter.default_value())
         });
         let tuning_semitones = settings.tuning_semitones() + input.ensemble.map_or(0.0, |part| part.pitch);
+        let components = family.vocal_mode_components();
         let styles: BTreeMap<_, _> = settings
             .vocal_modes
             .into_iter()
+            .map(|(name, weight)| (name, weight.values(components)))
             .filter(|(_, value)| *value != VocalModeValues::DEFAULT)
             .collect();
+        if family != VoiceFamily::Sv2
+            && styles
+                .values()
+                .any(|style| style.pitch != 0.0 || style.pronunciation != 0.0)
+        {
+            return Err(VoiceError::new(
+                "一代及一代兼容歌声仅支持唱法的音色参数；音高与发音参数需使用二代歌声。",
+            ));
+        }
         let has_curves = automations.as_ref().is_some_and(|curves| {
             [
                 Parameter::Loudness,

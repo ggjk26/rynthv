@@ -65,18 +65,28 @@ impl Editor {
             .is_ok()
     }
 
-    pub fn update_vocal_mode(&mut self, name: &str, values: VocalModeValues) -> bool {
+    pub fn update_vocal_mode(
+        &mut self,
+        name: &str,
+        values: VocalModeValues,
+        components: [bool; 3],
+    ) -> bool {
         if !values.valid() || !self.check_voice_edit(&VoiceEditParameter::VocalMode(name.into())) {
             return false;
         }
         let Ok(Some(state)) = self.voice_parameter_state() else {
             return false;
         };
-        if state.values.style(name) == values {
+        if state.values.style(name, components) == values {
             return true;
         }
         let target = &mut self.voice_target_mut().extra;
-        VoiceSettings::write_vocal_modes(target, &BTreeMap::from([(name.into(), values)])).is_ok()
+        VoiceSettings::write_vocal_modes(
+            target,
+            &BTreeMap::from([(name.into(), values)]),
+            components,
+        )
+        .is_ok()
     }
 
     pub fn reset_unsupported_vocal_modes(
@@ -92,8 +102,9 @@ impl Editor {
             .values
             .vocal_modes
             .iter()
-            .filter_map(|(name, values)| {
+            .filter_map(|(name, weight)| {
                 let known = supported_names.contains(name);
+                let values = weight.values(enabled_components);
                 let mut changed = values.as_array();
                 for (value, enabled) in changed.iter_mut().zip(enabled_components) {
                     if !known || !enabled {
@@ -101,14 +112,18 @@ impl Editor {
                     }
                 }
                 let changed = VocalModeValues::from_array(changed);
-                (changed != *values).then(|| (name.clone(), changed))
+                (changed != values).then(|| (name.clone(), changed))
             })
             .collect::<BTreeMap<_, _>>();
         if changes.is_empty() {
             return Ok(());
         }
         self.begin("重置不支持的唱法参数");
-        let result = VoiceSettings::write_vocal_modes(&mut self.voice_target_mut().extra, &changes);
+        let result = VoiceSettings::write_vocal_modes(
+            &mut self.voice_target_mut().extra,
+            &changes,
+            enabled_components,
+        );
         if result.is_ok() {
             self.finish();
         } else {

@@ -1,4 +1,6 @@
-use super::{Extra, VocalModeComponent, VocalModeValues, VoiceParameter, VoiceSettings};
+use super::{
+    Extra, VocalModeComponent, VocalModeValues, VocalModeWeight, VoiceParameter, VoiceSettings,
+};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -24,6 +26,7 @@ impl VoiceSettings {
     pub fn write_vocal_modes(
         extra: &mut Extra,
         values: &BTreeMap<String, VocalModeValues>,
+        enabled: [bool; 3],
     ) -> Result<(), String> {
         if values.values().any(|value| !value.valid()) {
             return Err("唱法参数必须为 0 到 150 之间的有限数值".into());
@@ -40,8 +43,8 @@ impl VoiceSettings {
                 .entry(name)
                 .or_insert_with(|| Value::Object(Map::new()));
             if stored.is_number() {
-                if *value == VocalModeValues::uniform(value.pitch) {
-                    *stored = value.pitch.into();
+                if *value == VocalModeWeight::Shared(value.timbre).values(enabled) {
+                    *stored = value.timbre.into();
                     continue;
                 }
                 *stored = Value::Object(Map::new());

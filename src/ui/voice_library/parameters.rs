@@ -2,35 +2,32 @@ mod interaction;
 
 pub(crate) use interaction::end_frame;
 
-use super::{error_label, selected_entry, weak, widgets};
+use super::{error_label, weak, widgets};
 use crate::{
     app::App,
     editor::{VoiceEditParameter, VoiceParameterState},
     model::{VocalModeValues, VoiceParameter},
-    synthesis::voice::VoiceFamily,
 };
 use eframe::egui::*;
 
 pub(super) fn styles(app: &mut App, ui: &mut Ui) {
     let lang = app.preferences.language;
     interaction::prepare(app, ui.ctx());
-    let Some(styles) = app
+    let Some((styles, components)) = app
         .voice_inventory()
         .and_then(|voice| voice.configuration.as_ref())
-        .map(|configuration| configuration.styles.clone())
+        .map(|configuration| {
+            (
+                configuration.styles.clone(),
+                configuration.family.vocal_mode_components(),
+            )
+        })
     else {
         weak(ui, lang.text("加载歌声后显示支持的唱法", "Load a voice to see available vocal styles", "歌声を読み込むと歌唱スタイルが表示されます"));
         return;
     };
     let mut current = state(app, ui);
-    let family = selected_entry(app).and_then(|entry| entry.family);
-    let components = match family {
-        Some(VoiceFamily::Sv2) => [true; 3],
-        Some(VoiceFamily::Sv1 | VoiceFamily::Sv2Compatible) => [false, true, false],
-        None => [false; 3],
-    };
-    if family.is_some()
-        && let Some(current_state) = &current
+    if let Some(current_state) = &current
         && unsupported_styles(app, ui, current_state, &styles, components)
     {
         current = state(app, ui);
@@ -46,7 +43,9 @@ pub(super) fn styles(app: &mut App, ui: &mut Ui) {
         for name in styles {
             let mut values = current
                 .as_ref()
-                .map_or(VocalModeValues::DEFAULT, |state| state.values.style(&name))
+                .map_or(VocalModeValues::DEFAULT, |state| {
+                    state.values.style(&name, components)
+                })
                 .as_array();
             let id = ui.make_persistent_id(("vocal-mode", &name));
             let response = ui
@@ -60,7 +59,7 @@ pub(super) fn styles(app: &mut App, ui: &mut Ui) {
                 id,
                 response,
                 VoiceEditParameter::VocalMode(name.clone()),
-                |editor| editor.update_vocal_mode(&name, VocalModeValues::from_array(values)),
+                |editor| editor.update_vocal_mode(&name, VocalModeValues::from_array(values), components),
             );
         }
     });
@@ -74,9 +73,10 @@ fn unsupported_styles(
     components: [bool; 3],
 ) -> bool {
     let lang = app.preferences.language;
-    let unsupported = state.values.vocal_modes.iter().any(|(name, values)| {
+    let unsupported = state.values.vocal_modes.iter().any(|(name, weight)| {
         let known = styles.contains(name);
-        values
+        weight
+            .values(components)
             .as_array()
             .into_iter()
             .zip(components)
