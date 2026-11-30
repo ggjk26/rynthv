@@ -188,6 +188,8 @@ pub struct Preferences {
     pub zoom: f32,
     pub show_status_bar: bool,
     pub control_hints: bool,
+    #[serde(default = "default_voice_illustration_opacity")]
+    pub voice_illustration_opacity: u8,
     #[serde(default)]
     pub graphics_backend: super::GraphicsBackend,
     #[serde(default)]
@@ -198,6 +200,10 @@ pub struct Preferences {
 
 fn default_export_quality() -> bool { true }
 
+fn default_voice_illustration_opacity() -> u8 {
+    40
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -205,6 +211,7 @@ impl Default for Preferences {
             zoom: 1.0,
             show_status_bar: true,
             control_hints: false,
+            voice_illustration_opacity: default_voice_illustration_opacity(),
             graphics_backend: super::GraphicsBackend::default(),
             quality_rendering: false,
             export_high_quality: true,
@@ -254,11 +261,12 @@ impl Preferences {
             }
             Err(error) => return Err(format!("无法读取界面设置：{error}")),
         };
-        let value: Self =
+        let mut value: Self =
             serde_json::from_slice(&bytes).map_err(|e| format!("无法读取界面设置：{e}"))?;
         if !value.zoom.is_finite() || !(0.75..=2.0).contains(&value.zoom) {
             return Err("界面缩放必须为 75% 至 200%".into());
         }
+        value.voice_illustration_opacity = value.voice_illustration_opacity.min(100);
         Ok(Some(value))
     }
 

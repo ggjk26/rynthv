@@ -1,4 +1,4 @@
-mod artwork;
+pub(super) mod artwork;
 mod context;
 mod language;
 mod management;
@@ -21,7 +21,7 @@ pub(crate) use parameters::end_frame as end_parameter_frame;
 pub use paths::settings;
 pub use selector::popup;
 
-fn selected_entry(app: &App) -> Option<&VoiceCatalogEntry> {
+pub(super) fn selected_entry(app: &App) -> Option<&VoiceCatalogEntry> {
     app.synthesis.library.entry(&app.voice_selection()?)
 }
 

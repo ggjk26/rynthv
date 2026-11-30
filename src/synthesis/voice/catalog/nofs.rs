@@ -1,13 +1,9 @@
 use std::path::Path;
 
-use super::{VoiceAvailability, VoiceCatalogEntry};
+use super::{VoiceAvailability, VoiceCatalogEntry, find_artwork, find_background};
 use crate::synthesis::voice::{Result, VoiceFamily, nofs};
 
 pub(super) fn entry(path: &Path) -> Result<VoiceCatalogEntry> {
-    let icon_path = path
-        .parent()
-        .map(|directory| directory.join("profile.png"))
-        .filter(|path| path.is_file());
     let mut entry = VoiceCatalogEntry {
         database_id: nofs::database_id(path)?,
         revision: 0,
@@ -27,7 +23,8 @@ pub(super) fn entry(path: &Path) -> Result<VoiceCatalogEntry> {
         languages: Vec::new(),
         styles: Vec::new(),
         model_dependencies: Vec::new(),
-        icon_path,
+        icon_path: path.parent().and_then(|directory| find_artwork(directory, "profile.png")),
+        background_path: path.parent().and_then(find_background),
         availability: VoiceAvailability::Loadable,
     };
     let description =

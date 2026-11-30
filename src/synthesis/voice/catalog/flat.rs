@@ -1,6 +1,6 @@
 //! Safe Flat JSON NOFS and SFPK sidecar discovery.
 //! DDS readiness checks inspect model headers only; full validation occurs on load.
-use super::{VoiceAvailability, VoiceCatalogEntry};
+use super::{VoiceAvailability, VoiceCatalogEntry, find_artwork, find_background};
 use crate::synthesis::voice::{
     Result, VoiceError, VoiceFamily,
     flat::{FlatManifest, FlatVoice, locate_model, matching_model_path, render, valid_model_id},
@@ -44,17 +44,6 @@ pub(super) fn entry(
         .flatten();
     let model_root = model_root.or(inferred_root.as_deref());
     let id = render::database_id(path)?;
-    let icon_path = path.parent().and_then(|parent| {
-        let exact = parent.join("profile.png");
-        if exact.is_file() {
-            Some(exact)
-        } else {
-            fs::read_dir(parent).ok()?.take(512).flatten()
-                .find(|item| item.file_name().eq_ignore_ascii_case("profile.png")
-                    && item.path().is_file())
-                .map(|item| item.path())
-        }
-    });
     let mut entry = VoiceCatalogEntry {
         database_id: id,
         revision: 0,
@@ -74,7 +63,8 @@ pub(super) fn entry(
         languages: Vec::new(),
         styles: Vec::new(),
         model_dependencies: Vec::new(),
-        icon_path,
+        icon_path: path.parent().and_then(|directory| find_artwork(directory, "profile.png")),
+        background_path: path.parent().and_then(find_background),
         availability: VoiceAvailability::Unsupported(
             "SV Flat 声库尚不支持合成".to_owned()
         ),

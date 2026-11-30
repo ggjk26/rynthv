@@ -1,5 +1,6 @@
 use super::{
-    VoiceAvailability, VoiceCatalog, VoiceCatalogEntry, metadata::MetadataIndex, resource,
+    VoiceAvailability, VoiceCatalog, VoiceCatalogEntry, find_artwork, find_background,
+    metadata::MetadataIndex, resource,
 };
 use crate::synthesis::voice::{Result, dnni_location, format::FormatContext};
 use std::{fs, path::Path};
@@ -102,7 +103,8 @@ fn entry(
         languages: Vec::new(),
         styles: Vec::new(),
         model_dependencies: Vec::new(),
-        icon_path: find_profile(directory),
+        icon_path: find_artwork(directory, "profile.png"),
+        background_path: find_background(directory),
         availability: VoiceAvailability::Loadable,
     };
     match resource::configuration(directory, &context) {
@@ -192,22 +194,6 @@ fn apply_display_metadata(
             entry.icon_path.clone_from(&display.icon_path);
         }
     }
-}
-
-fn find_profile(directory: &Path) -> Option<std::path::PathBuf> {
-    let exact = directory.join("profile.png");
-    if exact.is_file() {
-        return Some(exact);
-    }
-    fs::read_dir(directory)
-        .ok()?
-        .take(512)
-        .flatten()
-        .find(|entry| {
-            entry.file_name().eq_ignore_ascii_case("profile.png")
-                && entry.file_type().is_ok_and(|kind| kind.is_file())
-        })
-        .map(|entry| entry.path())
 }
 
 fn is_dnni_voice_directory(directory: &Path) -> Result<bool> {

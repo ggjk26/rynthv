@@ -47,6 +47,7 @@ pub struct VoiceCatalogEntry {
     pub styles: Vec<String>,
     pub model_dependencies: Vec<String>,
     pub icon_path: Option<PathBuf>,
+    pub background_path: Option<PathBuf>,
     pub availability: VoiceAvailability,
 }
 
@@ -244,6 +245,31 @@ impl VoiceCatalog {
     }
 }
 
+
+fn find_artwork(directory: &Path, name: &str) -> Option<PathBuf> {
+    let exact = directory.join(name);
+    let path = if exact.is_file() {
+        exact
+    } else {
+        fs::read_dir(directory)
+            .ok()?
+            .take(512)
+            .flatten()
+            .find(|entry| entry.file_name().eq_ignore_ascii_case(name) && entry.path().is_file())?
+            .path()
+    };
+    std::path::absolute(path).ok()
+}
+
+fn find_background(directory: &Path) -> Option<PathBuf> {
+    find_artwork(directory, "background.png").or_else(|| {
+        // An installed voice can share artwork across its numbered revisions.
+        let parent = directory.parent()?;
+        let _: u32 = directory.file_name()?.to_str()?.parse().ok()?;
+        uuid::Uuid::parse_str(parent.file_name()?.to_str()?).ok()?;
+        find_artwork(parent, "background.png")
+    })
+}
 
 fn entry_nofs(
     path: &Path,

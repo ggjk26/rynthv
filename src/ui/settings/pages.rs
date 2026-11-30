@@ -131,6 +131,21 @@ pub(super) fn editing(app: &mut App, ui: &mut Ui) {
     });
     toggle(ui, lang.text("三连音网格", "Triplet grid", "3連符グリッド"), &mut app.view.triplet);
     section(ui, lang.text("显示", "Display", "表示"));
+    row(
+        ui,
+        lang.text("声库立绘不透明度", "Voice illustration opacity", "歌声イラストの不透明度"),
+        |ui| {
+            ui.spacing_mut().slider_width = (ui.available_width() - 55.0).max(40.0);
+            ui.add(
+                Slider::new(&mut app.preferences.voice_illustration_opacity, 0..=100).suffix("%"),
+            )
+            .on_hover_text(lang.text(
+                "0% 隐藏钢琴卷帘中的立绘",
+                "0% hides the illustration in the piano roll",
+                "0% でピアノロールのイラストを非表示",
+            ));
+        },
+    );
     toggle(ui, lang.text("显示音高线", "Show pitch curve", "ピッチ曲線を表示"), &mut app.show_pitch);
     toggle(ui, lang.text("播放时按音高中位数纵向居中", "Center vertically on median note pitch during playback", "再生中、音高の中央値に縦方向を合わせる"), &mut app.view.auto_pitch_center);
     toggle(ui, lang.text("显示波形", "Show waveform", "波形を表示"), &mut app.show_waveform);
