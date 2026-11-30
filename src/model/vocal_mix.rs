@@ -9,8 +9,11 @@ pub struct VocalEffects {
     pub compressor: bool,
     pub threshold: f32,
     pub ratio: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
     pub reverb: f32,
     pub decay: f32,
+    pub pre_delay_ms: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -50,8 +53,11 @@ impl Default for VocalEffects {
             compressor: false,
             threshold: -18.0,
             ratio: 3.0,
+            attack_ms: 10.0,
+            release_ms: 100.0,
             reverb: 0.0,
             decay: 1.2,
+            pre_delay_ms: 0.0,
         }
     }
 }
@@ -66,7 +72,10 @@ impl VocalEffects {
             && (0.0..=1.0).contains(&self.reverb)
             && (-60.0..=0.0).contains(&self.threshold)
             && (1.0..=20.0).contains(&self.ratio)
+            && (1.0..=100.0).contains(&self.attack_ms)
+            && (20.0..=500.0).contains(&self.release_ms)
             && (0.2..=5.0).contains(&self.decay)
+            && (0.0..=100.0).contains(&self.pre_delay_ms)
             && self.eq.iter().all(|band| {
                 (20.0..=20_000.0).contains(&band.hz)
                     && (-18.0..=18.0).contains(&band.db)

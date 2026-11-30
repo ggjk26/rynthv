@@ -59,20 +59,20 @@ pub(crate) struct VocalChain {
     eq: [Biquad; 4],
     space: Space,
     envelope: f32,
+    compressor: Compressor,
     reduction: f32,
     peak: f32,
 }
 
 impl VocalChain {
     pub(crate) fn new(settings: VocalEffects, unison: Unison) -> Self {
-        let mut space = Space::new();
-        space.set_decay(settings.decay);
         Self {
             settings,
-            space,
+            space: Space::new(settings.decay, settings.pre_delay_ms),
             choir: Choir::new(unison),
             eq: std::array::from_fn(|i| Biquad::new(settings.eq[i], i == 0)),
             envelope: 0.0,
+            compressor: Compressor::new(settings),
             reduction: 0.0,
             peak: 0.0,
         }
@@ -94,13 +94,22 @@ impl VocalChain {
         if (effects.room == 0.0) != (self.settings.room == 0.0) {
             self.space.clear_room();
         }
+        self.space.set_pre_delay(effects.pre_delay_ms);
         if (effects.reverb == 0.0) != (self.settings.reverb == 0.0) {
             self.space.clear_reverb();
         }
         if effects.decay != self.settings.decay {
             self.space.set_decay(effects.decay);
         }
-        if !effects.compressor {
+        if effects.compressor
+            && (!self.settings.compressor
+                || effects.threshold != self.settings.threshold
+                || effects.ratio != self.settings.ratio
+                || effects.attack_ms != self.settings.attack_ms
+                || effects.release_ms != self.settings.release_ms)
+        {
+            self.compressor = Compressor::new(effects);
+        } else if !effects.compressor {
             self.envelope = 0.0;
         }
         self.settings = effects;
@@ -130,22 +139,24 @@ impl VocalChain {
         self.peak = peak.max(self.peak * 0.9998);
         if settings.compressor {
             let smooth = if peak > self.envelope {
-                0.002_081_16
+                self.compressor.attack
             } else {
-                0.000_208_312
+                self.compressor.release
             };
             self.envelope += smooth * (peak - self.envelope);
-            let over = 20.0 * self.envelope.max(1e-8).log10() - settings.threshold;
-            let knee = if over <= -3.0 {
-                0.0
-            } else if over >= 3.0 {
-                over
+            if self.envelope > self.compressor.knee_start && settings.ratio > 1.0 {
+                let over = 20.0 * self.envelope.log10() - settings.threshold;
+                let knee = if over >= 3.0 {
+                    over
+                } else {
+                    (over + 3.0).powi(2) / 12.0
+                };
+                self.reduction = knee * self.compressor.slope;
+                let gain = 10.0_f32.powf(-self.reduction / 20.0);
+                frame = frame.map(|sample| sample * gain);
             } else {
-                (over + 3.0).powi(2) / 12.0
-            };
-            self.reduction = knee * (1.0 - 1.0 / settings.ratio);
-            let gain = 10.0_f32.powf(-self.reduction / 20.0);
-            frame = frame.map(|sample| sample * gain);
+                self.reduction = 0.0;
+            }
         } else {
             self.reduction = 0.0;
         }
@@ -160,9 +171,28 @@ impl VocalChain {
     }
 }
 
+struct Compressor {
+    attack: f32,
+    release: f32,
+    knee_start: f32,
+    slope: f32,
+}
+
+impl Compressor {
+    fn new(settings: VocalEffects) -> Self {
+        let coefficient = |ms: f32| -(-1.0 / (48.0 * ms)).exp_m1();
+        Self {
+            attack: coefficient(settings.attack_ms),
+            release: coefficient(settings.release_ms),
+            knee_start: 10.0_f32.powf((settings.threshold - 3.0) / 20.0),
+            slope: 1.0 - 1.0 / settings.ratio,
+        }
+    }
+}
+
 pub(crate) fn tail(effects: VocalEffects, voices: Unison) -> usize {
     let fx = if effects.reverb > 0.0 {
-        (effects.decay * 48_000.0).ceil() as usize
+        (effects.decay * 48_000.0 + effects.pre_delay_ms * 48.0).ceil() as usize
     } else if effects.eq_enabled || effects.room > 0.0 {
         9_600
     } else {
@@ -171,11 +201,10 @@ pub(crate) fn tail(effects: VocalEffects, voices: Unison) -> usize {
     fx + unison::tail(voices)
 }
 
-pub fn eq_response(effects: VocalEffects, hz: f32) -> f32 {
-    effects
-        .eq
-        .into_iter()
-        .enumerate()
-        .map(|(i, band)| Biquad::new(band, i == 0).magnitude(hz))
-        .sum()
+pub fn eq_response<const N: usize>(effects: VocalEffects, frequencies: [f32; N]) -> [f32; N] {
+    let filters: [Biquad; 4] = std::array::from_fn(|i| Biquad::new(effects.eq[i], i == 0));
+    frequencies.map(|hz| {
+        let phase = Biquad::phase(hz);
+        filters.iter().map(|filter| filter.magnitude(phase)).sum()
+    })
 }

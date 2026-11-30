@@ -126,9 +126,46 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             &[
                 (1, lang.text("单声道", "Mono", "モノラル")),
                 (2, lang.text("立体声", "Stereo", "ステレオ")),
+                (6, lang.text("5.1 环绕", "5.1 Surround", "5.1 サラウンド")),
+                (8, lang.text("7.1 环绕", "7.1 Surround", "7.1 サラウンド")),
             ],
             lang,
         );
+        let channels = config
+            .get("numChannels")
+            .and_then(serde_json::Value::as_u64);
+        if matches!(channels, Some(6 | 8)) {
+            let mut virtualized = config
+                .get("pseudoSurround")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if ui
+                .checkbox(
+                    &mut virtualized,
+                    lang.text(
+                        "伪环绕（双声道）",
+                        "Virtual surround (stereo)",
+                        "バーチャルサラウンド（ステレオ）",
+                    ),
+                )
+                .changed()
+            {
+                config.insert("pseudoSurround".into(), virtualized.into());
+            }
+            ui.small(if virtualized {
+                lang.text(
+                    "输出双声道 WAV，在耳机上模拟环绕声场。",
+                    "Writes a stereo WAV with simulated surround for headphones.",
+                    "ヘッドホン向けの疑似サラウンドをステレオ WAV に書き出します。",
+                )
+            } else {
+                lang.text(
+                    "从立体声混音生成多声道 WAV。",
+                    "Creates a multichannel WAV from the stereo mix.",
+                    "ステレオミックスからマルチチャンネル WAV を作成します。",
+                )
+            });
+        }
         let mut dry = config.get("bypassEffects").and_then(serde_json::Value::as_bool).unwrap_or(false);
         if ui.checkbox(&mut dry, lang.text("跳过人声效果", "Bypass vocal effects", "歌声エフェクトをバイパス")).changed() {
             config.insert("bypassEffects".into(), dry.into());

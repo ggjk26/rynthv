@@ -17,7 +17,7 @@ pub use piano::PianoControl;
 pub(crate) use playback::LoopControl;
 pub use playback::{OutputFormat, PlaybackControl, Player};
 pub use source::{AudioLayer, PlaybackSource};
-pub use wav::{WaveFormat, save_wav, save_wav_as};
+pub use wav::{WaveFormat, WaveLayout, save_wav, save_wav_as};
 
 use std::{fmt, sync::Arc};
 

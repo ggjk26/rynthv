@@ -41,6 +41,13 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Project, String> {
 pub(super) fn encode(mut project: Project) -> Result<Vec<u8>, String> {
     project.dictionaries.clear();
     project.extra.retain(|key, _| !key.starts_with("rynthv"));
+    project.render_config.remove("pseudoSurround");
+    if matches!(
+        project.render_config.get("numChannels").and_then(Value::as_u64),
+        Some(6 | 8)
+    ) {
+        project.render_config.insert("numChannels".into(), 2.into());
+    }
     for track in &mut project.tracks {
         track.effects = Default::default();
         track.unison = Default::default();

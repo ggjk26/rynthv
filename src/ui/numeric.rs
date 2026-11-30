@@ -312,6 +312,10 @@ fn parse_value(text: &str, unit: &str) -> Option<f64> {
             _ => text.parse().ok()?,
         }
     } else {
+        let text = match unit.trim() {
+            "ms" | "s" | ":1" => text.strip_suffix(unit.trim()).unwrap_or(&text),
+            _ => &text,
+        };
         let value = text
             .trim_end_matches("hz")
             .trim_end_matches("db")

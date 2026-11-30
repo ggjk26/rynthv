@@ -1,7 +1,7 @@
 use super::{Runtime, events::WakeOnExit, mixer};
 use crate::{
     model::{Extra, Project, Unison, VocalEffects},
-    synthesis::audio::{self, ChannelLayout, WaveFormat},
+    synthesis::audio::{self, WaveFormat, WaveLayout},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -119,9 +119,15 @@ impl<'a> ExportOptions<'a> {
             Some(depth @ (16 | 24 | 32)) => depth as u16,
             _ => return Err("请选择有效的位深度".into()),
         };
+        let virtualized = config
+            .get("pseudoSurround")
+            .map_or(Some(false), serde_json::Value::as_bool)
+            .ok_or("导出选项 pseudoSurround 必须为布尔值")?;
         let layout = match number("numChannels", 1) {
-            Some(1) => ChannelLayout::Mono,
-            Some(2) => ChannelLayout::Stereo,
+            Some(1) => WaveLayout::Mono,
+            Some(2) => WaveLayout::Stereo,
+            Some(6) => WaveLayout::Surround51 { virtualized },
+            Some(8) => WaveLayout::Surround71 { virtualized },
             _ => return Err("请选择有效的声道数".into()),
         };
         let mode = match config

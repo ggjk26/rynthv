@@ -205,6 +205,7 @@ impl OwnerInput {
             "bitDepth",
             "sampleRate",
             "numChannels",
+            "pseudoSurround",
             "aspirationFormat",
             "bypassPan",
             "bypassGain",

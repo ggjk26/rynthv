@@ -45,10 +45,12 @@ impl Biquad {
         })
     }
 
-    pub(super) fn magnitude(self, hz: f32) -> f32 {
+    pub(super) fn phase(hz: f32) -> [(f32, f32); 2] {
         let phase = std::f32::consts::TAU * hz / RATE;
-        let (s1, c1) = phase.sin_cos();
-        let (s2, c2) = (2.0 * phase).sin_cos();
+        [phase.sin_cos(), (2.0 * phase).sin_cos()]
+    }
+
+    pub(super) fn magnitude(&self, [(s1, c1), (s2, c2)]: [(f32, f32); 2]) -> f32 {
         let [b0, b1, b2] = self.b;
         let [a1, a2] = self.a;
         let numerator = (b0 + b1 * c1 + b2 * c2).hypot(b1 * s1 + b2 * s2);
