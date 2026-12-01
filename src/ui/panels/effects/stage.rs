@@ -143,7 +143,8 @@ fn stage(
     let (rect, _) = ui.allocate_exact_size(vec2(width, 112.0), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     painter.rect_filled(rect, 4, CANVAS);
-    let area = rect.shrink(13.0);
+    // Keep the stage usable in very narrow docked panels.
+    let area = rect.shrink2(vec2((rect.width() * 0.2).min(13.0), 13.0));
     for row in 0..=3 {
         let line = lerp(area.y_range(), row as f32 / 3.0);
         painter.hline(area.x_range(), line, Stroke::new(0.8, EDGE));
@@ -174,7 +175,7 @@ fn stage(
                 lerp(area.y_range(), 1.0 - y),
             )
         };
-        let can_drag = !locked && spacing > 0.0;
+        let can_drag = !locked;
         let response = ui.interact(
             Rect::from_center_size(center(*position), Vec2::splat(21.0)),
             ui.make_persistent_id(("singer", index)),
@@ -188,11 +189,15 @@ fn stage(
             && response.dragged()
             && let Some(pointer) = response.interact_pointer_pos()
         {
-            *position = [
-                ((2.0 * (pointer.x - area.left()) / area.width().max(1.0) - 1.0) / spacing)
-                    .clamp(-1.0, 1.0),
-                (1.0 - (pointer.y - area.top()) / area.height()).clamp(0.0, 1.0),
-            ];
+            // At zero width all singers are centered acoustically. Preserve
+            // their stored horizontal positions but still allow depth edits.
+            if spacing > f32::EPSILON {
+                position[0] = ((2.0 * (pointer.x - area.left()) / area.width().max(1.0) - 1.0)
+                    / spacing)
+                    .clamp(-1.0, 1.0);
+            }
+            position[1] = (1.0 - (pointer.y - area.top()) / area.height().max(1.0))
+                .clamp(0.0, 1.0);
             dragging = true;
         }
         let color = if index == 0 {
