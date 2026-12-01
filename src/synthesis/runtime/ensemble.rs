@@ -23,6 +23,10 @@ impl Ensembles {
     pub fn clear(&mut self) {
         self.members.clear();
     }
+
+    pub(super) fn member_owner(&self, owner: OwnerId, member: usize) -> Option<OwnerId> {
+        self.members.get(&(owner, member)).copied()
+    }
 }
 
 impl Runtime {
