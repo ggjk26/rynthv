@@ -5,8 +5,8 @@ mod records;
 use crate::{
     model::QUARTER,
     synthesis::{
-        plan::{GlobalBlick, OwnerInput},
-        score::PreparedPhrase,
+        plan::OwnerInput,
+        score::{FRAME_SECONDS, PreparedPhrase},
         voice::Result,
     },
 };
@@ -103,12 +103,11 @@ impl IncrementalEdit {
         {
             return Ok(None);
         }
-        let seconds = |blick: i64| {
-            new.tempo
-                .seconds_at(GlobalBlick(blick.saturating_add(new.content_offset.0)))
-        };
-        let first_block = (seconds(core_begin).max(0.0) * 2.0).floor() as usize;
-        let stop_block = (seconds(core_end).max(0.0) * 2.0).ceil() as usize;
+        // Edge records can contain an audible pickup or release outside
+        // the first and last note. Invalidate the PCM that is actually written.
+        let seconds = |frame: usize| phrase.start_seconds + frame as f64 * FRAME_SECONDS;
+        let first_block = (seconds(write_frames.start).max(0.0) * 2.0).floor() as usize;
+        let stop_block = (seconds(write_frames.end).max(0.0) * 2.0).ceil() as usize;
         if work_records.is_empty() || write_frames.is_empty() || first_block >= stop_block {
             return Ok(None);
         }

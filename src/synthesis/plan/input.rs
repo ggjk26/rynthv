@@ -282,7 +282,10 @@ impl OwnerInput {
             return None;
         }
         let start_sample = self.tempo.seconds_at(self.visible_begin) * self.sample_rate as f64;
-        let end_sample = self.tempo.seconds_at(end) * self.sample_rate as f64;
+        // Open-ended owners keep the beginning of their model's natural
+        // release. Explicit clip ends still trim preview and export alike.
+        let release_seconds = if self.visible_end.is_none() { 0.12 } else { 0.0 };
+        let end_sample = (self.tempo.seconds_at(end) + release_seconds) * self.sample_rate as f64;
         if !start_sample.is_finite()
             || !end_sample.is_finite()
             || start_sample < i64::MIN as f64

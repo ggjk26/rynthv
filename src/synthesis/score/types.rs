@@ -209,7 +209,14 @@ impl ExplicitScore {
             });
             notes.push(frontend);
         }
-        super::records::redistribute_onsets(duration_tree, &mut records, &mut notes, family)?;
+        // Only borrow from the generated leading context when the whole
+        // context lies inside the audible clip, so a trim cannot hide the onset.
+        let audible_preroll = (family == VoiceFamily::Sv2
+            && start_seconds >= self.visible_begin_seconds.max(0.0))
+            .then_some(usize::from(has_alignment_prefix));
+        super::records::redistribute_onsets(
+            duration_tree, &mut records, &mut notes, family, audible_preroll,
+        )?;
         Ok(PreparedPhrase {
             automations: None,
             pitch_controls: None,
