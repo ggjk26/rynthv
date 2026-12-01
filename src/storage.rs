@@ -272,6 +272,94 @@ mod legacy_compat_tests {
         validate(&project).unwrap();
     }
 
+    fn decode_svp_fixture(value: &serde_json::Value) -> Result<Project, String> {
+        let mut bytes = vec![0xef, 0xbb, 0xbf];
+        bytes.extend(serde_json::to_vec(value).unwrap());
+        bytes.extend_from_slice(b"\0\r\n");
+        let project = svp::decode(&bytes)?;
+        validate(&project)?;
+        Ok(project)
+    }
+
+    #[test]
+    fn imports_missing_main_reference_fields_for_both_svp_generations() {
+        for version in [113, 153] {
+            let mut project = Project::default();
+            project.version = version;
+            project.tracks[0].main_group.notes.push(Note::new(QUARTER, QUARTER, 60));
+            let mut value = serde_json::to_value(project).unwrap();
+            let track = value["tracks"][0].as_object_mut().unwrap();
+            track.remove("dispOrder");
+            track.remove("dispColor");
+            let reference = track["mainRef"].as_object_mut().unwrap();
+            for key in ["uuid", "groupID", "blickAbsoluteBegin", "blickAbsoluteEnd",
+                        "blickOffset", "pitchOffset", "mute", "database"] {
+                reference.remove(key);
+            }
+            let decoded = decode_svp_fixture(&value).unwrap();
+            let track = &decoded.tracks[0];
+            assert_eq!(track.main_ref.group_id, track.main_group.uuid);
+            assert_eq!(track.main_ref.blick_absolute_begin, 0);
+            assert_eq!(track.main_ref.blick_absolute_end, -1);
+            assert_eq!(track.main_ref.blick_offset, 0);
+            assert_eq!(track.main_ref.pitch_offset, 0);
+            assert!(!track.main_ref.mute);
+            assert_eq!(track.main_ref.database, json!({}));
+            assert_eq!(track.main_ref.note_range(&track.main_group.notes[0]), Some((QUARTER, 2 * QUARTER)));
+            assert_eq!(decoded.end(), 2 * QUARTER);
+        }
+    }
+
+    #[test]
+    fn derives_finite_library_bounds_and_preserves_explicit_crops() {
+        let mut project = Project::default();
+        let mut group = Group::new("shared");
+        group.notes.push(Note::new(-QUARTER, QUARTER, 60));
+        group.notes.push(Note::new(QUARTER, 2 * QUARTER, 62));
+        let mut inferred = GroupRef::new(&group, -1);
+        inferred.blick_offset = 4 * QUARTER;
+        inferred.pitch_offset = 3;
+        let mut cropped = inferred.clone();
+        cropped.renew_identity();
+        cropped.blick_absolute_begin = 5 * QUARTER;
+        cropped.blick_absolute_end = 6 * QUARTER;
+        cropped.mute = true;
+        let empty = Group::new("empty");
+        let mut empty_ref = GroupRef::new(&empty, -1);
+        empty_ref.blick_offset = 8 * QUARTER;
+        project.tracks[0].groups = vec![inferred, cropped, empty_ref];
+        project.library = vec![group, empty];
+        let mut value = serde_json::to_value(project).unwrap();
+        for index in [0, 2] {
+            let reference = value["tracks"][0]["groups"][index].as_object_mut().unwrap();
+            reference.remove("blickAbsoluteBegin");
+            reference.remove("blickAbsoluteEnd");
+        }
+        let decoded = decode_svp_fixture(&value).unwrap();
+        let refs = &decoded.tracks[0].groups;
+        assert_eq!((refs[0].blick_absolute_begin, refs[0].blick_absolute_end), (3 * QUARTER, 7 * QUARTER));
+        assert_eq!(refs[0].pitch_offset, 3);
+        assert_eq!((refs[1].blick_absolute_begin, refs[1].blick_absolute_end), (5 * QUARTER, 6 * QUARTER));
+        assert!(refs[1].mute);
+        assert_eq!((refs[2].blick_absolute_begin, refs[2].blick_absolute_end), (8 * QUARTER, 9 * QUARTER));
+        let exported = svp::decode(&svp::encode(decoded).unwrap()).unwrap();
+        validate(&exported).unwrap();
+        assert_eq!(exported.tracks[0].groups[0].blick_absolute_end, 7 * QUARTER);
+    }
+
+    #[test]
+    fn explicit_invalid_bounds_and_dangling_group_are_not_repaired() {
+        let mut value = serde_json::to_value(Project::default()).unwrap();
+        value["tracks"][0]["mainRef"]["blickAbsoluteBegin"] = json!("invalid");
+        assert!(decode_svp_fixture(&value).is_err());
+        value["tracks"][0]["mainRef"]["blickAbsoluteBegin"] = json!(10);
+        value["tracks"][0]["mainRef"]["blickAbsoluteEnd"] = json!(5);
+        assert!(decode_svp_fixture(&value).is_err());
+        value["tracks"][0]["mainRef"]["blickAbsoluteEnd"] = json!(-1);
+        value["tracks"][0]["mainRef"]["groupID"] = json!("missing-group");
+        assert!(decode_svp_fixture(&value).is_err());
+    }
+
     #[test]
     fn legacy_vibrato_survives_svp_rvp_svp_but_is_not_a_model_input() {
         use crate::synthesis::plan::Planner;
