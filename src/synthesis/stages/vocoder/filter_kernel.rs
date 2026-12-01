@@ -27,6 +27,7 @@ pub struct DynamicFilter {
     spectrum: Vec<[f32; 2]>,
     response: Vec<[f32; 2]>,
     overlap: Vec<f32>,
+    output_taper: Vec<f32>,
     excitation: VecDeque<Vec<f32>>,
     parameters: VecDeque<Vec<f32>>,
     controls: VecDeque<SpectralControl>,
@@ -86,6 +87,15 @@ impl DynamicFilter {
             spectrum: vec![[0.0; 2]; fft_size],
             response: vec![[0.0; 2]; fft_size / 2 + 1],
             overlap: vec![0.0; fft_size],
+            output_taper: (0..fft_size).map(|sample| {
+                if sample < 16 {
+                    (sample + 1) as f32 / 16.0
+                } else if sample >= fft_size - 16 {
+                    (fft_size - sample - 1) as f32 / 16.0
+                } else {
+                    1.0
+                }
+            }).collect(),
             excitation: (0..window_frames / 2)
                 .map(|_| vec![0.0; frame_samples])
                 .collect(),
@@ -235,17 +245,14 @@ impl DynamicFilter {
                 self.spectrum[self.fft_size - bin] = [filtered[0], -filtered[1]];
             }
         }
-        fft(&mut self.spectrum, &self.roots, true);
-        for (sample, (accumulated, value)) in
-            self.overlap.iter_mut().zip(&self.spectrum).enumerate()
+        // An exactly silent filtered spectrum contributes no overlap energy.
+        // Still advance every queue and emit the existing overlap below.
+        if self.spectrum.iter().any(|value| value[0] != 0.0 || value[1] != 0.0) {
+            fft(&mut self.spectrum, &self.roots, true);
+        }
+        for ((accumulated, value), &taper) in
+            self.overlap.iter_mut().zip(&self.spectrum).zip(&self.output_taper)
         {
-            let taper = if sample < 16 {
-                (sample + 1) as f32 / 16.0
-            } else if sample >= self.fft_size - 16 {
-                (self.fft_size - sample - 1) as f32 / 16.0
-            } else {
-                1.0
-            };
             *accumulated += value[0] / self.fft_size as f32 * taper;
             if !accumulated.is_finite() {
                 return Err(VoiceError::new(
@@ -259,7 +266,8 @@ impl DynamicFilter {
             {
                 self.output_partial.push(value);
                 if self.output_partial.len() == self.frame_samples {
-                    output.append(&mut self.output_partial);
+                    output.extend_from_slice(&self.output_partial);
+                    self.output_partial.clear();
                     self.emitted_frames += 1;
                 }
             }
