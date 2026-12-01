@@ -97,8 +97,17 @@ impl Runtime {
                     gender: f64::from(unison.gender * (unison.random(member, 4) * 2.0 - 1.0)),
                 });
                 input.tempo.origin_seconds += f64::from(unison.placement(member).1);
+                // Use persisted note UUIDs, not vector indexes. Inserting or
+                // deleting an unrelated note must not reroll all later singers.
+                let group = project.group(&input.group_id);
+                let note_seeds: BTreeMap<_, _> = group
+                    .into_iter()
+                    .flat_map(|group| group.notes.iter())
+                    .map(|note| (note.id, stable_note_seed(&note.uuid)))
+                    .collect();
                 for (index, note) in input.notes.iter_mut().enumerate() {
-                    let seed = member_seed(unison.seed ^ index as u32, member);
+                    let note_seed = note_seeds.get(&note.id).copied().unwrap_or(index as u32);
+                    let seed = member_seed(unison.seed ^ note_seed, member);
                     TakeSet {
                         active_take_id: 1,
                         takes: vec![
@@ -166,4 +175,25 @@ fn stage(base: &OwnerOutputControls, unison: Unison, member: usize) -> OwnerOutp
         (gain + f64::from(attenuation).log10() * 20.0).into(),
     );
     controls
+}
+
+fn stable_note_seed(uuid: &str) -> u32 {
+    xxhash_rust::xxh32::xxh32(uuid.as_bytes(), 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn member_seed_follows_note_identity_not_index() {
+        let first = stable_note_seed("note-a");
+        let second = stable_note_seed("note-b");
+        assert_ne!(first, second);
+        let original = member_seed(12 ^ second, 2);
+        let reordered = ["new", "note-a", "note-b"].map(stable_note_seed);
+        assert_eq!(original, member_seed(12 ^ reordered[2], 2));
+        assert_ne!(original, member_seed(12 ^ reordered[2], 3));
+        assert_ne!(original, member_seed(13 ^ reordered[2], 2));
+    }
 }
