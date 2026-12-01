@@ -1,6 +1,6 @@
 //! Ten-channel DDS frontend and the SV2 compatibility record clock.
 
-use super::{Contract, timing};
+use super::{Contract, dds_note_kind, timing};
 
 use crate::synthesis::{
     inference::{Sequence, ops::standard_normalizer::StandardNormalizer},
@@ -101,11 +101,10 @@ impl<'a> Frontend<'a> {
                 Contract::Native { .. } => timing::duration_seconds(note)?,
             };
             let pitch = note.pitch + note.pitch_offset + transpose;
-            if !pitch.is_finite() || note.kind > 1 {
-                return Err(VoiceError::new(
-                    "Compatible F0 currently accepts ordinary singing and rest records",
-                ));
+            if !pitch.is_finite() {
+                return Err(VoiceError::new("DDS F0 note pitch is not finite"));
             }
+            let kind = dds_note_kind(note.kind)?;
             if matches!(contract, Contract::Native { .. })
                 && note.tag.as_ref().is_some_and(|tag| !tag.is_empty())
             {
@@ -122,7 +121,7 @@ impl<'a> Frontend<'a> {
                     Contract::Compatible => true,
                     Contract::Native { .. } => note.phones.len() == 1,
                 };
-            row[0] = f32::from(note.kind == 1 || breath);
+            row[0] = f32::from(kind == 1 || breath);
             row[2] = pitch;
             row[3] = (duration + 0.001).min(5.0).ln() as f32;
             let tones_enabled = match contract {

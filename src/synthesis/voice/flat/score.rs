@@ -134,7 +134,7 @@ fn validate_timing(note: &ScoreNote, seconds: &[f64], index: usize) -> Result<()
         || note.duration_seconds <= 0.0
         || note.parts == 0
         || note.part_index >= note.parts
-        || note.kind > 1
+        || note.kind > 2
         || note.performance.mode != NoteMode::Singing
         || note.phones.is_empty()
         || note.phones.len() != seconds.len()
