@@ -396,6 +396,30 @@ impl Runtime {
                     |(_, error)| format!("高音质重录失败：{error}"),
                 ));
         }
+        // Checking only expanded requests misses a singer whose expansion
+        // was skipped altogether. Verify the expected member count against
+        // the original audible owners before disabling the preview choir.
+        for (&owner, controls) in &self.planner.plan().output_controls {
+            if !request.targets(controls.track_id)
+                || !self.audible(controls)
+                || (!published.contains(&owner) && !required.contains(&owner))
+            {
+                continue;
+            }
+            let Some((_, settings)) = request.processing.get(&controls.track_id) else {
+                continue;
+            };
+            for member in 1..usize::from(settings.members) {
+                let id = self.ensembles.member_owner(owner, member);
+                if !id.is_some_and(|id| published.contains(&id)) {
+                    return Err(format!(
+                        "高音质齐唱未完成：音符组 {} 的第 {} 名成员缺少音频。",
+                        owner.0,
+                        member + 1,
+                    ));
+                }
+            }
+        }
         request.processing.retain(|_, (effects, unison)| {
             *unison = Unison::default();
             effects.active()
