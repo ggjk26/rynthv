@@ -1,8 +1,7 @@
 //! Mandarin lookup from the configured pronunciation resources.
 //!
 //! Exact lexical lookup does not disambiguate pronunciation from context.
-//! Different phoneme readings require explicit phonemes; tone-only
-//! alternatives share the score's sung pitch.
+//! Prefer the bundled common pronunciation when available; explicit phones override it.
 
 use std::{collections::HashMap, fs, path::Path};
 
@@ -20,28 +19,40 @@ pub struct MandarinLexicon {
 impl MandarinLexicon {
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
         let directory = directory.as_ref();
-        let pinyin = pinyin::Pinyin::load(&directory.join("mandarin-xsampa-dict.txt"))?;
+        let mut builtin = Self::builtin();
+        match pinyin::Pinyin::load(&directory.join("mandarin-xsampa-dict.txt")) {
+            Ok(installed) => builtin.pinyin.overlay(installed),
+            Err(error) => eprintln!("RynthV: Mandarin phone dictionary fallback: {error}"),
+        }
         let word_path = directory.join("cedict.txt");
+        let source = match fs::read_to_string(&word_path) {
+            Ok(source) => source,
+            Err(error) => {
+                eprintln!("RynthV: Mandarin word dictionary fallback: {error}");
+                return Ok(builtin);
+            }
+        };
         let mut words: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-        let mut longest_word = 0;
-        for (index, line) in fs::read_to_string(&word_path)?.lines().enumerate() {
+        let mut longest_word = builtin.longest_word;
+        for line in source.lines() {
             let line = line.trim().trim_start_matches('\u{feff}');
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let Some((spellings, pronunciation)) = line.split_once('[') else {
-                return Err(malformed_word(&word_path, index));
+                continue;
             };
-            let Some(pronunciation) = pronunciation.strip_suffix(']') else {
-                return Err(malformed_word(&word_path, index));
+            let Some((pronunciation, _)) = pronunciation.split_once(']') else {
+                continue;
             };
             let spellings: Vec<_> = spellings.split_whitespace().collect();
             let pronunciation: Vec<_> = pronunciation
                 .split_whitespace()
                 .map(|syllable| syllable.to_lowercase().replace("u:", "v").replace('ü', "v"))
                 .collect();
-            if spellings.len() != 2 || pronunciation.is_empty() {
-                return Err(malformed_word(&word_path, index));
+            if spellings.len() != 2 || pronunciation.is_empty()
+                || !pronunciation.iter().all(|s| builtin.pinyin.syllable(s).is_ok()) {
+                continue;
             }
             for spelling in spellings {
                 longest_word = longest_word.max(spelling.chars().count());
@@ -51,14 +62,18 @@ impl MandarinLexicon {
                 }
             }
         }
-        if words.is_empty() {
-            return Err(VoiceError::new("Mandarin word dictionary is empty"));
+        for (word, mut alternatives) in words {
+            if let Some(preferred) = builtin.words.get(&word).and_then(|v| v.first()) {
+                let preferred_phones = preferred.iter().map(|s| builtin.pinyin.syllable(s))
+                    .collect::<Result<Vec<_>>>().ok();
+                if let Some(index) = alternatives.iter().position(|entry|
+                    entry.iter().map(|s| builtin.pinyin.syllable(s)).collect::<Result<Vec<_>>>().ok() == preferred_phones)
+                { alternatives.swap(0, index); }
+            }
+            builtin.words.insert(word, alternatives);
         }
-        Ok(Self {
-            pinyin,
-            words,
-            longest_word,
-        })
+        builtin.longest_word = longest_word;
+        Ok(builtin)
     }
 
 
@@ -144,17 +159,8 @@ impl MandarinLexicon {
                 phoneme_readings.push(phones);
             }
         }
-        if phoneme_readings.len() > 1 {
-            let readings = alternatives
-                .iter()
-                .map(|entry| entry.join(" "))
-                .collect::<Vec<_>>();
-            return Err(VoiceError::new(format!(
-                "Ambiguous Mandarin word {word:?}: {}; provide explicit phonemes or pinyin",
-                readings.join(" / ")
-            )));
-        }
-        phoneme_readings.pop().ok_or_else(|| unknown(word))
+        // Prefer a valid lexical reading over silence. Explicit phones win.
+        phoneme_readings.into_iter().next().ok_or_else(|| unknown(word))
     }
 
     fn resolve_phrase(&self, phrase: &str) -> Result<Vec<Vec<String>>> {
@@ -178,14 +184,6 @@ impl MandarinLexicon {
     }
 }
 
-fn malformed_word(path: &Path, zero_based_line: usize) -> VoiceError {
-    VoiceError::new(format!(
-        "{}:{}: expected traditional simplified [pinyin syllables]",
-        path.display(),
-        zero_based_line + 1
-    ))
-}
-
 fn unknown(text: &str) -> VoiceError {
     VoiceError::new(format!(
         "No installed Mandarin pronunciation for {text:?}; provide explicit phonemes or spaced pinyin"
@@ -195,4 +193,21 @@ fn unknown(text: &str) -> VoiceError {
 fn is_han(ch: char) -> bool {
     matches!(ch, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
         | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hanzi_resolve_without_external_files() {
+        let dictionary = MandarinLexicon::builtin();
+        for (word, pinyin) in [("你", "ni"), ("我", "wo"), ("爱", "ai"),
+            ("中国", "zhong guo"), ("音乐", "yin yue"), ("长大", "zhang da")] {
+            assert_eq!(dictionary.resolve(word).unwrap(), dictionary.resolve(pinyin).unwrap(), "{word}");
+        }
+        let missing = std::env::temp_dir().join(format!("rynthv-missing-{}", uuid::Uuid::new_v4()));
+        let fallback = MandarinLexicon::load(missing).unwrap();
+        assert_eq!(fallback.resolve("你好").unwrap(), dictionary.resolve("你好").unwrap());
+    }
 }

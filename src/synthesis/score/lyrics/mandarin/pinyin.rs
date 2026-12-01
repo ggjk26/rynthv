@@ -70,6 +70,11 @@ impl Pinyin {
         Self { entries, max_key_bytes }
     }
 
+    pub(super) fn overlay(&mut self, installed: Self) {
+        self.entries.extend(installed.entries);
+        self.max_key_bytes = self.max_key_bytes.max(installed.max_key_bytes);
+    }
+
     pub fn syllable(&self, text: &str) -> Result<Vec<String>> {
         let mut key = normalize(text).ok_or_else(|| super::unknown(text))?;
         if key.ends_with(['0', '1', '2', '3', '4', '5']) {

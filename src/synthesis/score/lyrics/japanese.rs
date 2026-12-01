@@ -6,7 +6,7 @@ pub(super) struct Japanese {
     phones: PhoneTable,
     kana: HashMap<String, String>,
     max_kana_bytes: usize,
-    words: Result<WordReadings>,
+    words: WordReadings,
 }
 
 impl Japanese {
@@ -47,13 +47,15 @@ impl Japanese {
         let words = directory.join("edict.txt");
         if words.try_exists()? {
             // A problem with the kanji dictionary must not disable kana.
-            dictionary.words = WordReadings::load(&words);
+            match read(&words) {
+                Ok(source) => dictionary.overlay_words(&source),
+                Err(error) => eprintln!("RynthV: Japanese dictionary overlay unavailable: {error}"),
+            }
         }
         Ok(dictionary)
     }
 
-    /// Offline kana and romaji table. Kanji readings require an external EDICT
-    /// or explicit phonemes; no unverified G2P guesses are made.
+    /// Offline kana, romaji and cost-ranked Mozc kanji readings.
     pub(super) fn builtin() -> Self {
         let mut phones = PhoneTable::default();
         let mut kana = HashMap::new();
@@ -204,12 +206,25 @@ impl Japanese {
         ] {
             phones.insert_reading(romaji, phonemes);
         }
-        Self {
-            phones,
-            kana,
-            max_kana_bytes: 'あ'.len_utf8(),
-            words: Ok(WordReadings::default()),
+        let mut words = WordReadings::default();
+        for source in [
+            include_str!("japanese/reading0.tsv"),
+            include_str!("japanese/reading1.tsv"),
+            include_str!("japanese/reading2.tsv"),
+            include_str!("japanese/reading3.tsv"),
+            include_str!("japanese/reading4.tsv"),
+        ] {
+            for line in source.lines() {
+                if let Some((word, reading)) = line.split_once('\t') {
+                    words.insert_preferred(word, reading);
+                }
+            }
         }
+        for (word, reading) in [("私", "わたし"), ("君", "きみ"), ("今日", "きょう"),
+            ("明日", "あした"), ("愛", "あい"), ("生きる", "いきる"), ("心", "こころ")] {
+            words.insert_preferred(word, reading);
+        }
+        Self { phones, kana, max_kana_bytes: 'あ'.len_utf8(), words }
     }
 
     pub(super) fn resolve(&self, lyrics: &str) -> Result<Vec<Phones>> {
@@ -223,15 +238,45 @@ impl Japanese {
             } else if token.chars().all(is_kana) {
                 result.extend(self.resolve_kana(token)?);
             } else {
-                for reading in self.words.as_ref().map_err(Clone::clone)?.resolve(token)? {
-                    result.extend(self.resolve_kana(&reading)?);
-                }
+                result.extend(self.resolve_mixed(token)?);
             }
         }
         if result.is_empty() {
             return Err(unknown(lyrics));
         }
         Ok(result)
+    }
+
+    fn overlay_words(&mut self, source: &str) {
+        let mut seen = std::collections::HashSet::new();
+        for line in source.lines() {
+            let Some((words, tail)) = line.trim_start_matches('\u{feff}').split_once('[') else { continue; };
+            let Some((reading, _)) = tail.split_once(']') else { continue; };
+            let reading = reading.trim();
+            if reading.is_empty() || !reading.chars().all(is_kana) { continue; }
+            for word in words.split_whitespace().flat_map(|word| word.split(';')) {
+                let word = word.split('(').next().unwrap_or("");
+                if !word.is_empty() && seen.insert(word) {
+                    self.words.insert_preferred(word, reading);
+                }
+            }
+        }
+    }
+
+    fn resolve_mixed(&self, mut text: &str) -> Result<Vec<Phones>> {
+        let mut kana = String::new();
+        while !text.is_empty() {
+            if let Some((key, reading)) = self.words.preferred_prefix(text) {
+                kana.push_str(reading);
+                text = &text[key.len()..];
+                continue;
+            }
+            let ch = text.chars().next().unwrap();
+            if !is_kana(ch) { return Err(unknown(text)); }
+            kana.push(ch);
+            text = &text[ch.len_utf8()..];
+        }
+        self.resolve_kana(&kana)
     }
 
     fn resolve_kana(&self, mut text: &str) -> Result<Vec<Phones>> {
@@ -330,5 +375,29 @@ fn small_kana(ch: char) -> Option<&'static str> {
         'ぇ' | 'ェ' => Some("e"),
         'ぉ' | 'ォ' => Some("o"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_kanji_and_mixed_kana() {
+        let dictionary = Japanese::builtin();
+        for (word, reading) in [("愛", "あい"), ("君", "きみ"), ("世界", "せかい"),
+            ("今日", "きょう"), ("明日", "あした"), ("歌う", "うたう")] {
+            assert_eq!(dictionary.resolve(word).unwrap(), dictionary.resolve(reading).unwrap(), "{word}");
+        }
+        assert!(dictionary.resolve("君と世界").is_ok());
+        assert!(dictionary.resolve("愛して").is_ok());
+    }
+
+    #[test]
+    fn edict_overlay_preserves_bundled_words() {
+        let mut dictionary = Japanese::builtin();
+        dictionary.overlay_words("明日 [あす] /tomorrow/\n明日 [あした] /tomorrow/\ninvalid line");
+        assert_eq!(dictionary.resolve("明日").unwrap(), dictionary.resolve("あす").unwrap());
+        assert_eq!(dictionary.resolve("世界").unwrap(), dictionary.resolve("せかい").unwrap());
     }
 }
