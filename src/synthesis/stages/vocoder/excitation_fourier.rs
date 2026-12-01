@@ -15,6 +15,7 @@ pub struct ChirpSynthesizer {
     input: Vec<Complex>,
     kernel: Vec<Complex>,
     roots: Vec<Complex>,
+    cached_angle: Option<u32>,
 }
 
 impl ChirpSynthesizer {
@@ -39,6 +40,7 @@ impl ChirpSynthesizer {
             input: buffer(fft_count)?,
             kernel: buffer(fft_count)?,
             roots,
+            cached_angle: None,
         })
     }
 
@@ -66,26 +68,33 @@ impl ChirpSynthesizer {
         {
             return Err(VoiceError::new("Excitation Fourier input must be finite"));
         }
-        self.input.fill([0.0; 2]);
-        self.kernel.fill([0.0; 2]);
         let fft_count = self.input.len();
-        for (index, chirp) in self.chirp.iter_mut().enumerate() {
-            // Evaluate -angle*n*n/2 in f64,
-            // round the argument to f32, then call the f64 sin/cos routine.
-            let phase = (index as f64 * index as f64 * (angle as f64 * -0.5)) as f32;
-            if !phase.is_finite() {
-                return Err(VoiceError::new("Excitation Fourier chirp angle overflows"));
+        // The convolution kernel depends only on the exact F0 angle, not
+        // harmonic amplitudes or phases. Reuse its FFT on repeated pitches.
+        // Do not quantize F0: that would create a staircase in portamento.
+        if self.cached_angle != Some(angle.to_bits()) {
+            self.cached_angle = None;
+            self.kernel.fill([0.0; 2]);
+            for (index, chirp) in self.chirp.iter_mut().enumerate() {
+                let phase = (index as f64 * index as f64 * (angle as f64 * -0.5)) as f32;
+                if !phase.is_finite() {
+                    return Err(VoiceError::new("Excitation Fourier chirp angle overflows"));
+                }
+                let (sin, cos) = f64::from(phase).sin_cos();
+                *chirp = [cos as f32, -(sin as f32)];
+                self.kernel[index] = *chirp;
+                if index != 0 {
+                    self.kernel[fft_count - index] = *chirp;
+                }
             }
-            let (sin, cos) = f64::from(phase).sin_cos();
-            *chirp = [cos as f32, -(sin as f32)];
+            fft(&mut self.kernel, &self.roots, false);
+            self.cached_angle = Some(angle.to_bits());
+        }
+        self.input[count..].fill([0.0; 2]);
+        for (index, chirp) in self.chirp.iter().enumerate() {
             self.input[index] = multiply([real[index], imag[index]], conjugate(*chirp));
-            self.kernel[index] = *chirp;
-            if index != 0 {
-                self.kernel[fft_count - index] = *chirp;
-            }
         }
         fft(&mut self.input, &self.roots, false);
-        fft(&mut self.kernel, &self.roots, false);
         for (input, kernel) in self.input.iter_mut().zip(&self.kernel) {
             *input = multiply(*input, *kernel);
         }
@@ -114,4 +123,24 @@ fn buffer(count: usize) -> Result<Vec<Complex>> {
 
 fn conjugate([real, imag]: Complex) -> Complex {
     [real, -imag]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_kernel_matches_fresh_transform_across_pitch_changes() {
+        let mut cached = ChirpSynthesizer::new(32).unwrap();
+        let mut actual = [0.0; 32];
+        let mut expected = [0.0; 32];
+        for (index, angle) in [-0.04, -0.04, -0.05, -0.05, -0.04].into_iter().enumerate() {
+            let real: Vec<_> = (0..32).map(|i| (i as f32 + index as f32).sin()).collect();
+            let imag: Vec<_> = (0..32).map(|i| (i as f32 * 0.3).cos()).collect();
+            cached.synthesize(angle, &real, &imag, &mut actual).unwrap();
+            ChirpSynthesizer::new(32).unwrap()
+                .synthesize(angle, &real, &imag, &mut expected).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
 }
