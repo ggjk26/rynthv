@@ -98,8 +98,9 @@ impl Pulse {
         let omega = (frequency.max(0.1) * std::f32::consts::TAU) / self.frequency_scale;
         let z = Complex::new(self.alpha, -omega);
         let square = z.mul(z);
+        // Integral of exp(z*t) * sin(wp*t) on the open interval.
         let open_scale =
-            Complex::new(self.e0, 0.0).div(Complex::new(square.re - self.wp * self.wp, square.im));
+            Complex::new(self.e0, 0.0).div(Complex::new(square.re + self.wp * self.wp, square.im));
         let open_shape = Complex::new(
             z.re * self.sin_te_wp - self.wp_cos_te_wp,
             z.im * self.sin_te_wp,

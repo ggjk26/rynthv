@@ -51,24 +51,20 @@ pub(super) fn redistribute_onsets(
         prefixes.push(first_core.unwrap_or(0));
     }
 
-    let mut previous: Option<usize> = None;
-    for (index, &prefix) in prefixes.iter().enumerate() {
-        // Tied records do not become the preceding record; linked-note
-        // merging is separate from onset redistribution.
-        if notes[index].kind == 2 {
-            continue;
-        }
-        if let Some(previous) = previous
+    // Each tie owns its own duration record. Place the next attack at the
+    // end of the immediately preceding record, including the final tie of
+    // a melisma. A tie itself only sustains and must not donate an onset.
+    for (index, &prefix) in prefixes.iter().enumerate().skip(1) {
+        let previous = index - 1;
+        if notes[index].kind != 2
             && prefix > 0
-            && (notes[previous].kind != 1
-                || (audible_preroll == Some(previous) && index == previous + 1))
+            && (notes[previous].kind != 1 || audible_preroll == Some(previous))
         {
             let (earlier, current) = records.split_at_mut(index);
             earlier[previous]
                 .phones
                 .extend(current[0].phones.drain(..prefix));
         }
-        previous = Some(index);
     }
 
     for (record, note) in records.iter().zip(notes) {

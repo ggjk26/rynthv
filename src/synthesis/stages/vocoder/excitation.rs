@@ -39,6 +39,7 @@ pub struct Excitation {
     overlap: Vec<f32>,
     fourier: ChirpSynthesizer,
     phase: f64,
+    previous_hop_cycles: Option<f64>,
     priming: bool,
     finished: bool,
 }
@@ -86,6 +87,7 @@ impl Excitation {
             overlap: vec![0.0; length],
             fourier: ChirpSynthesizer::new(length)?,
             phase: 0.0,
+            previous_hop_cycles: None,
             priming: true,
             finished: false,
         })
@@ -95,6 +97,7 @@ impl Excitation {
     pub fn reset(&mut self) {
         self.overlap.fill(0.0);
         self.phase = 0.0;
+        self.previous_hop_cycles = None;
         self.priming = true;
         self.finished = false;
     }
@@ -141,11 +144,16 @@ impl Excitation {
         // small overlap/phase state local until every frame has succeeded.
         let mut overlap = self.overlap.clone();
         let mut phase = self.phase;
+        let mut previous_hop_cycles = self.previous_hop_cycles;
         let mut priming = self.priming;
         for frame in frames {
             checkpoint()?;
-            // Multiply in f32 before promoting to the running f64 phase.
-            phase += f64::from(self.frame_period * frame.f0_hz);
+            // Phase is referenced to the center of each two-hop window.
+            // Integrate both F0 endpoints so the two oscillators meet in
+            // phase halfway through their overlap, where their weights match.
+            let hop_cycles = f64::from(self.frame_period * frame.f0_hz);
+            phase += 0.5 * (previous_hop_cycles.unwrap_or(hop_cycles) + hop_cycles);
+            previous_hop_cycles = Some(hop_cycles);
             if !phase.is_finite() {
                 return Err(VoiceError::new("Vocoder excitation phase overflow"));
             }
@@ -175,6 +183,7 @@ impl Excitation {
         }
         self.overlap = overlap;
         self.phase = phase;
+        self.previous_hop_cycles = previous_hop_cycles;
         self.priming = priming;
         self.finished = final_batch;
         Ok(ExcitationBatch {
