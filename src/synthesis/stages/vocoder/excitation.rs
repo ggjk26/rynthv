@@ -151,9 +151,11 @@ impl Excitation {
             // Phase is referenced to the center of each two-hop window.
             // Integrate both F0 endpoints so the two oscillators meet in
             // phase halfway through their overlap, where their weights match.
-            let hop_cycles = f64::from(self.frame_period * frame.f0_hz);
-            phase += 0.5 * (previous_hop_cycles.unwrap_or(hop_cycles) + hop_cycles);
-            previous_hop_cycles = Some(hop_cycles);
+            let hop_cycles = f64::from(self.frame_period) * f64::from(frame.f0_hz);
+            // Unvoiced acoustic frames can carry a placeholder F0. Do not
+            // interpolate that value into the first audible voiced window.
+            // Keep the phase clock running for the learned modulation path.
+            phase = advance_phase(&mut previous_hop_cycles, phase, hop_cycles, frame.voicing);
             if !phase.is_finite() {
                 return Err(VoiceError::new("Vocoder excitation phase overflow"));
             }
@@ -246,4 +248,36 @@ impl Excitation {
 pub(super) fn nyquist_gain(ratio: f32) -> f32 {
     let ramp = (20.0 * (1.0 - ratio)).clamp(0.0, 1.0);
     ramp * ramp * (3.0 - 2.0 * ramp)
+}
+
+fn advance_phase(previous: &mut Option<f64>, phase: f64, cycles: f64, voicing: f32) -> f64 {
+    let advance = if voicing > 0.0 {
+        0.5 * (previous.unwrap_or(cycles) + cycles)
+    } else {
+        previous.unwrap_or(cycles)
+    };
+    *previous = (voicing > 0.0).then_some(cycles);
+    phase + advance
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+
+    #[test]
+    fn voiced_glide_integrates_both_frequency_endpoints() {
+        let mut previous = None;
+        let first = advance_phase(&mut previous, 0.0, 1.0, 1.0);
+        let second = advance_phase(&mut previous, first, 2.0, 1.0);
+        assert_eq!(second, 2.5);
+    }
+
+    #[test]
+    fn voicing_restart_does_not_interpolate_placeholder_pitch() {
+        let mut previous = Some(2.0);
+        let silent = advance_phase(&mut previous, 10.0, 0.1, 0.0);
+        assert_eq!(silent, 12.0);
+        assert_eq!(previous, None);
+        assert_eq!(advance_phase(&mut previous, silent, 3.0, 1.0), 15.0);
+    }
 }
