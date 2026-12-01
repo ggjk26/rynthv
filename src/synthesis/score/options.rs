@@ -308,9 +308,9 @@ fn validate_vocal_modes(value: &Value, scope: &str) -> Result<()> {
 }
 
 // Documented Studio 1 note and voice attributes. These are not equivalent
-// to the native neural expression controls. Keep the imported values in
-// the project and use the model's normal prediction until a compatible
-// implementation exists. Do not whitelist arbitrary dF0/tF0 prefixes.
+// to the native neural expression controls. The compatibility DSP consumes
+// pitch, vibrato and timing. Remaining fields are preserved for round-tripping.
+// Do not whitelist arbitrary dF0/tF0 prefixes.
 fn legacy_voice_control(key: &str) -> bool {
     matches!(key, "tF0Left" | "tF0Right" | "dF0Left" | "dF0Right"
         | "tF0VbrStart" | "tF0VbrLeft" | "tF0VbrRight" | "dF0Vbr" | "fF0Vbr")
@@ -344,7 +344,7 @@ fn report_legacy_note_controls(input: &OwnerInput) {
     let mut keys = std::collections::BTreeSet::new();
     for note in &input.notes {
         for key in note.attributes.keys() {
-            if matches!(key.as_str(), "tNoteOffset" | "exprGroup" | "alt") {
+            if matches!(key.as_str(), "exprGroup" | "alt") {
                 keys.insert(key.as_str());
             }
         }

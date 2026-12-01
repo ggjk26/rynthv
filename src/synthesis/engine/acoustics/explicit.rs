@@ -99,6 +99,27 @@ pub(super) fn apply(
             previous = next;
         }
     }
+    // Shift the first phoneme boundary of each source note after scaling.
+    // This adjusts adjacent phonemes without changing the score or total
+    // phrase clock, including onsets redistributed to the preceding record.
+    if let Some(controls) = &phrase.performance_controls {
+        let phones: Vec<_> = phrase.records.iter().flat_map(|record| &record.phones).collect();
+        if phones.len() != result.durations.len() {
+            return Err(VoiceError::new("Legacy timing differs from phone topology"));
+        }
+        for index in 1..phones.len() {
+            let previous = phones[index - 1];
+            let current = phones[index];
+            if previous.attributes.left_offset.is_some() || current.attributes.left_offset.is_some()
+                || previous.duration_seconds.is_some() || current.duration_seconds.is_some() {
+                continue;
+            }
+            if let Some(offset) = current.source.and_then(|source| controls.legacy_offset(source)) {
+                let (left, right) = result.durations.split_at_mut(index);
+                shift_boundary(&mut left[index-1], &mut right[0], offset, family);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -125,10 +146,69 @@ fn apply_relative(durations: &mut [PhoneDuration], scales: &[f64], family: Voice
         let target = if index == last { remaining } else { (w / weight * total).min(remaining) };
         boundary += target;
         let next = if index == last { clock } else {
-            ((boundary / total * clock as f64).round() as usize).clamp(previous, clock)
+            // Preserve a frame for each phone whenever the original clock permits.
+            let minimum = previous + usize::from(clock > last);
+            let maximum = clock.saturating_sub(if clock > last { last-index } else { 0 });
+            ((boundary / total * clock as f64).round() as usize).clamp(minimum, maximum)
         };
         duration.frames = next - previous;
         duration.duration_seconds = if family == VoiceFamily::Sv1 { target } else { duration.frames as f64 * FRAME_SECONDS };
         previous = next;
+    }
+}
+
+fn shift_boundary(left: &mut PhoneDuration, right: &mut PhoneDuration, offset: f64, family: VoiceFamily) {
+    // Positive offset delays the next phoneme. Keep at least one existing
+    // acoustic frame per phone, and never create a negative continuous duration.
+    if left.frames == 0 || right.frames == 0 { return; }
+    let lower = -((left.frames-1) as f64) * FRAME_SECONDS;
+    let upper = ((right.frames-1) as f64) * FRAME_SECONDS;
+    let mut shift = offset.clamp(lower, upper);
+    if family == VoiceFamily::Sv1 {
+        shift = shift.clamp(-left.duration_seconds.max(0.0), right.duration_seconds.max(0.0));
+    }
+    let frames = (shift / FRAME_SECONDS).round() as i64;
+    left.frames = (left.frames as i64 + frames) as usize;
+    right.frames = (right.frames as i64 - frames) as usize;
+    if family == VoiceFamily::Sv1 {
+        left.duration_seconds += shift;
+        right.duration_seconds -= shift;
+    } else {
+        left.duration_seconds = left.frames as f64 * FRAME_SECONDS;
+        right.duration_seconds = right.frames as f64 * FRAME_SECONDS;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair() -> [PhoneDuration; 2] {
+        [PhoneDuration { record_index: 0, phone_index: 0, duration_seconds: 0.05, frames: 10 },
+         PhoneDuration { record_index: 0, phone_index: 1, duration_seconds: 0.05, frames: 10 }]
+    }
+
+    #[test]
+    fn relative_scaling_preserves_clock_and_phone_presence() {
+        for family in [VoiceFamily::Sv1, VoiceFamily::Sv2Compatible, VoiceFamily::Sv2] {
+            let mut durations = pair();
+            apply_relative(&mut durations, &[3.0, 1.0], family);
+            assert_eq!((durations[0].frames, durations[1].frames), (15, 5));
+            assert!((durations.iter().map(|d| d.duration_seconds).sum::<f64>() - 0.1).abs() < 1e-9);
+            apply_relative(&mut durations, &[0.0, 1.0], family);
+            assert_eq!((durations[0].frames, durations[1].frames), (1, 19));
+        }
+    }
+
+    #[test]
+    fn note_offset_moves_boundary_without_changing_total_time() {
+        for family in [VoiceFamily::Sv1, VoiceFamily::Sv2Compatible, VoiceFamily::Sv2] {
+            let [mut left, mut right] = pair();
+            shift_boundary(&mut left, &mut right, 0.025, family);
+            assert_eq!((left.frames, right.frames), (15, 5));
+            assert!((left.duration_seconds + right.duration_seconds - 0.1).abs() < 1e-9);
+            shift_boundary(&mut left, &mut right, -0.1, family);
+            assert_eq!((left.frames, right.frames), (1, 19));
+        }
     }
 }

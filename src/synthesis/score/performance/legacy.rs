@@ -22,6 +22,7 @@ struct Span {
 pub(super) struct LegacyControls {
     notes: Vec<Span>,
     durations: BTreeMap<u64, Vec<Option<f64>>>,
+    offsets: BTreeMap<u64, f64>,
 }
 
 fn number(attributes: &Extra, key: &str) -> Option<f64> {
@@ -46,6 +47,9 @@ impl LegacyControls {
                 if values.iter().any(|value| value.is_some_and(|v| v != 1.0)) {
                     output.durations.insert(note.id, values);
                 }
+            }
+            if let Some(offset) = number(&note.attributes, "tNoteOffset").filter(|v| *v != 0.0) {
+                output.offsets.insert(note.id, offset.clamp(-0.1, 0.1));
             }
             let auto = note.extensions.get("instantMode").or_else(|| note.attributes.get("instantMode")).and_then(Value::as_bool);
             let manual = NoteMode::parse(&note.musical_type).ok() == Some(NoteMode::Singing)
@@ -85,16 +89,22 @@ impl LegacyControls {
     }
 
     pub(super) fn is_active(&self) -> bool {
-        !self.notes.is_empty() || !self.durations.is_empty()
+        !self.notes.is_empty() || !self.durations.is_empty() || !self.offsets.is_empty()
     }
 
     pub(super) fn memory_bytes(&self) -> usize {
         self.notes.capacity() * std::mem::size_of::<Span>() + self.durations.values()
             .map(|v| v.capacity() * std::mem::size_of::<Option<f64>>()).sum::<usize>()
+            + self.offsets.len() * std::mem::size_of::<(u64, f64)>()
     }
 
     pub(super) fn duration(&self, source: SourcePhone) -> Option<f64> {
         self.durations.get(&source.note_id)?.get(source.phone_index).copied().flatten()
+    }
+
+    pub(super) fn offset(&self, source: SourcePhone) -> Option<f64> {
+        if source.phone_index != 0 { return None; }
+        self.offsets.get(&source.note_id).copied()
     }
 
     pub(super) fn pitch(&self, seconds: f64, tuning: f64, modulation: f64) -> Option<f32> {
@@ -164,12 +174,15 @@ mod tests {
         second.attributes.insert("dF0Vbr".into(), json!(1.0));
         second.attributes.insert("fF0Vbr".into(), json!(5.0));
         second.attributes.insert("dur".into(), json!([2.0, 0.5]));
+        second.attributes.insert("tNoteOffset".into(), json!(-0.025));
         let id = second.id;
         project.tracks[0].main_group.notes = vec![first, second];
         let mut planner = Planner::default();
         let plan = planner.update(&project, 1, |_| None);
         let controls = LegacyControls::new(&plan.requests.values().next().unwrap().input).unwrap();
         assert_eq!(controls.duration(SourcePhone {note_id:id,phone_index:0}), Some(2.0));
+        assert_eq!(controls.offset(SourcePhone {note_id:id,phone_index:0}), Some(-0.025));
+        assert_eq!(controls.offset(SourcePhone {note_id:id,phone_index:1}), None);
         assert_eq!(controls.pitch(0.5, 0.0, 0.0), Some(62.0));
         assert_eq!(controls.pitch(0.75, 0.0, 0.0), Some(64.0));
         assert!((controls.pitch(0.75, 0.0, 1.0).unwrap()-65.0).abs() < 1e-4);

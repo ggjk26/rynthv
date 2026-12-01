@@ -136,6 +136,10 @@ impl PreparedPerformanceControls {
         self.legacy.duration(source)
     }
 
+    pub(crate) fn legacy_offset(&self, source: crate::model::SourcePhone) -> Option<f64> {
+        self.legacy.offset(source)
+    }
+
     pub fn sample(&self, origin: f64, step: f64, count: usize) -> Result<Vec<f32>> {
         if !origin.is_finite()
             || !step.is_finite()

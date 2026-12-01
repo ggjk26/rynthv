@@ -41,7 +41,13 @@ impl From<&Note> for NoteInput {
             phonemes: note.phonemes.clone(),
             musical_type: note.musical_type.clone(),
             attributes,
-            extensions: note_extensions(&note.extra),
+            extensions: {
+                let mut extra = note_extensions(&note.extra);
+                // Historical projects sometimes store this at the wrong scope.
+                // The actual manual vibrato control belongs in attributes.
+                extra.remove("dF0Vbr");
+                extra
+            },
         }
     }
 }
