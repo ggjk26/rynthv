@@ -392,7 +392,7 @@ mod legacy_compat_tests {
         let input = &plan.requests.values().next().unwrap().input;
         assert!(!input.automation.contains_key("dF0Vbr"));
         assert!(!input.automation.contains_key("dF0VbrEnv"));
-        assert!(!input.notes[0].attributes.contains_key("dF0Vbr"));
+        assert_eq!(input.notes[0].attributes["dF0Vbr"], json!(0.3));
         assert!(!input.notes[0].extensions.contains_key("dF0VbrEnv"));
         assert_eq!(input.notes[0].attributes["dF0VbrMod"], json!(1.2));
     }

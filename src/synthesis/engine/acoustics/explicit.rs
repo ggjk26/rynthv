@@ -15,6 +15,7 @@ pub(super) fn apply(
         .iter()
         .flat_map(|record| &record.phones)
         .any(|phone| phone.duration_seconds.is_some())
+        && !phrase.performance_controls.as_ref().is_some_and(|controls| controls.has_legacy_controls())
     {
         return Ok(());
     }
@@ -25,11 +26,17 @@ pub(super) fn apply(
             VoiceError::new("Explicit duration does not match the model's phone topology")
         })?;
         offset = end;
-        if !record
-            .phones
-            .iter()
-            .any(|phone| phone.duration_seconds.is_some())
-        {
+        if !record.phones.iter().any(|phone| phone.duration_seconds.is_some()) {
+            // Explicit newer timing takes precedence over legacy relative scaling.
+            if record.phones.iter().any(|phone| phone.attributes.left_offset.is_some()) { continue; }
+            if let Some(controls) = &phrase.performance_controls {
+                let scales: Vec<_> = record.phones.iter().map(|phone|
+                    phone.source.and_then(|source| controls.legacy_duration(source))
+                        .unwrap_or(1.0)).collect();
+                if scales.iter().any(|scale| *scale != 1.0) {
+                    apply_relative(durations, &scales, family);
+                }
+            }
             continue;
         }
         let explicit: Vec<_> = record
@@ -100,5 +107,28 @@ fn seconds(duration: &PhoneDuration, family: VoiceFamily) -> f64 {
         duration.duration_seconds
     } else {
         duration.frames as f64 * FRAME_SECONDS
+    }
+}
+
+fn apply_relative(durations: &mut [PhoneDuration], scales: &[f64], family: VoiceFamily) {
+    let clock = durations.iter().map(|d| d.frames).sum::<usize>();
+    let total: f64 = durations.iter().map(|d| seconds(d, family)).sum();
+    let weighted: Vec<_> = durations.iter().zip(scales)
+        .map(|(d, scale)| seconds(d, family) * scale).collect();
+    let weight: f64 = weighted.iter().sum();
+    if total <= 0.0 || weight <= 0.0 || !weight.is_finite() { return; }
+    let mut boundary = 0.0;
+    let mut previous = 0;
+    let last = durations.len().saturating_sub(1);
+    for (index, (duration, w)) in durations.iter_mut().zip(weighted).enumerate() {
+        let remaining = (total-boundary).max(0.0);
+        let target = if index == last { remaining } else { (w / weight * total).min(remaining) };
+        boundary += target;
+        let next = if index == last { clock } else {
+            ((boundary / total * clock as f64).round() as usize).clamp(previous, clock)
+        };
+        duration.frames = next - previous;
+        duration.duration_seconds = if family == VoiceFamily::Sv1 { target } else { duration.frames as f64 * FRAME_SECONDS };
+        previous = next;
     }
 }

@@ -1,6 +1,8 @@
 //! Note performance controls sampled on the owner's musical grid, then mapped
 //! to seconds independently of phoneme splitting and model boundary records.
 
+mod legacy;
+
 use crate::{
     model::{NotePerformance, Parameter, QUARTER},
     synthesis::{
@@ -20,6 +22,7 @@ struct ControlPoint {
 #[derive(Clone, Debug)]
 pub struct PreparedPerformanceControls {
     vibrato: Vec<ControlPoint>,
+    legacy: legacy::LegacyControls,
 }
 
 impl PreparedPerformanceControls {
@@ -114,11 +117,23 @@ impl PreparedPerformanceControls {
                 value: ((modulation + 1.0) * envelope * track_envelope) as f32,
             });
         }
-        Ok(Some(Self { vibrato }))
+        Ok(Some(Self { vibrato, legacy: legacy::LegacyControls::new(input)? }))
     }
 
     pub fn memory_bytes(&self) -> usize {
-        self.vibrato.capacity() * std::mem::size_of::<ControlPoint>()
+        self.vibrato.capacity() * std::mem::size_of::<ControlPoint>() + self.legacy.memory_bytes()
+    }
+
+    pub(crate) fn has_legacy_controls(&self) -> bool {
+        self.legacy.is_active()
+    }
+
+    pub(crate) fn legacy_pitch(&self, seconds: f64, tuning: f64, modulation: f32) -> Option<f32> {
+        self.legacy.pitch(seconds, tuning, f64::from(modulation))
+    }
+
+    pub(crate) fn legacy_duration(&self, source: crate::model::SourcePhone) -> Option<f64> {
+        self.legacy.duration(source)
     }
 
     pub fn sample(&self, origin: f64, step: f64, count: usize) -> Result<Vec<f32>> {

@@ -320,7 +320,8 @@ fn legacy_vibrato(key: &str) -> bool {
 
 fn note_extensions(extra: &Extra) -> Extra {
     let mut options = synthesis_extensions(extra);
-    options.retain(|key, _| !legacy_vibrato(key));
+    // dF0Vbr is now consumed as a note-level manual vibrato depth.
+    options.retain(|key, _| key != "dF0VbrEnv");
     options
 }
 

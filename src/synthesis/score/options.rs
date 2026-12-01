@@ -141,6 +141,7 @@ pub(super) fn validate_note(note: &NoteInput, family: VoiceFamily) -> Result<()>
                 .is_some_and(|id| id.is_empty() || Language::parse(id).is_some()),
             // The alphabet is checked after resolving the note's language.
             "phonesetOverride" => value.is_string(),
+            "instantMode" => value.is_boolean(),
             // The typed performance parser above validates these values.
             "expValueX" | "expValueY" | "dF0VbrMod" | "rTone" | "rIntonation" => true,
             "phonemes" => {
@@ -343,23 +344,14 @@ fn report_legacy_note_controls(input: &OwnerInput) {
     let mut keys = std::collections::BTreeSet::new();
     for note in &input.notes {
         for key in note.attributes.keys() {
-            if legacy_note_control(key) {
+            if matches!(key.as_str(), "tNoteOffset" | "exprGroup" | "alt") {
                 keys.insert(key.as_str());
             }
         }
     }
-    for options in [&input.voice.instance_options, &input.voice.track_default_options] {
-        if let Some(voice) = options.get("voice").and_then(Value::as_object) {
-            for key in voice.keys() {
-                if legacy_voice_control(key) {
-                    keys.insert(key.as_str());
-                }
-            }
-        }
-    }
-    if !keys.is_empty() {
+     if !keys.is_empty() {
         eprintln!(
-            "RynthV: group {} uses legacy SV1 controls {:?}; native model defaults used, original parameters preserved",
+            "RynthV: group {} uses legacy SV1 controls {:?}; unsupported legacy fields preserved; native defaults used",
             input.group_id, keys
         );
     }
