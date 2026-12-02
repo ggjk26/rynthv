@@ -18,7 +18,7 @@ pub use acoustics::{
 pub use components::PcmComponents;
 pub use incremental::synthesize_owner;
 pub use prepared::{OwnerSynthesis, PreparedAcoustics, PreparedModelFeatures};
-pub use render::{RenderResult, synthesize};
+pub use render::{RenderResult, synthesize, synthesize_with_acoustic_observer};
 
 use serde::Serialize;
 
