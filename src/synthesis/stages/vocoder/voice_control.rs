@@ -162,26 +162,9 @@ impl SpectralControlFilter {
                 spectrum[count][1] *= voice.primary_gain;
             }
             Component::Secondary => {
-                let ratio = (f64::from(voice.secondary_gain) + 1e-8)
-                    / (f64::from(voice.primary_gain) + 1e-8);
-                let ratio = ratio as f32;
-                let amount = ratio.log2().abs().min(1.0);
                 for (i, value) in spectrum.iter_mut().take(count).enumerate() {
-                    let frequency = self.frequencies[i];
-                    let ramp = if ratio >= 1.0 {
-                        ((frequency - 500.0) / 1500.0).clamp(0.0, 1.0)
-                    } else {
-                        ((frequency - 3000.0) / 4000.0).clamp(0.0, 1.0)
-                    };
-                    let weight =
-                        ((f64::from(ramp) * 0.3 + 0.7 - 1.0) * f64::from(amount) + 1.0) as f32;
-                    let gain = if voice.secondary_gain < 1.0 {
-                        f64::from((1.0 - weight) * (1.0 - voice.secondary_gain))
-                            + f64::from(voice.secondary_gain)
-                            + 1e-8
-                    } else {
-                        (f64::from(weight) * (f64::from(voice.secondary_gain) + 1e-8).ln()).exp()
-                    } as f32;
+                    let gain = secondary_spectral_gain(
+                        voice.primary_gain, voice.secondary_gain, self.frequencies[i]);
                     let magnitude = self.warped[i].exp() * gain;
                     replace_magnitude(value, magnitude);
                 }
@@ -201,6 +184,28 @@ impl SpectralControlFilter {
             ));
         }
         Ok(())
+    }
+}
+
+// Work in relative gain so a track's Loudness cannot alter the noise
+// coloration when Breathiness and Voicing are held constant. Preserve
+// exact muting and the fully active high-frequency endpoint.
+fn secondary_spectral_gain(primary: f32, secondary: f32, frequency: f32) -> f32 {
+    if primary == 0.0 || secondary == 0.0 || primary == secondary {
+        return secondary;
+    }
+    let ratio = f64::from(secondary) / f64::from(primary);
+    let amount = ratio.log2().abs().min(1.0);
+    let ramp = if ratio >= 1.0 {
+        ((frequency - 500.0) / 1500.0).clamp(0.0, 1.0)
+    } else {
+        ((frequency - 3000.0) / 4000.0).clamp(0.0, 1.0)
+    };
+    let weight = 1.0 - (1.0 - f64::from(ramp)) * 0.3 * amount;
+    if ratio < 1.0 {
+        (f64::from(primary) * (1.0 - weight) + f64::from(secondary) * weight) as f32
+    } else {
+        (f64::from(primary) * ratio.powf(weight)) as f32
     }
 }
 
@@ -264,6 +269,21 @@ fn replace_magnitude(value: &mut Complex, magnitude: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_color_is_invariant_to_common_loudness_gain() {
+        for (primary, secondary) in [(1.0, 0.4), (1.0, 2.0), (0.7, 1.0)] {
+            for frequency in [0.0, 500.0, 1800.0, 4000.0, 12000.0, 24000.0] {
+                let a = secondary_spectral_gain(primary, secondary, frequency);
+                let b = secondary_spectral_gain(primary * 0.25, secondary * 0.25, frequency);
+                assert!((a * 0.25 - b).abs() < 1e-6);
+            }
+        }
+        assert_eq!(secondary_spectral_gain(1.0, 0.0, 0.0), 0.0);
+        assert_eq!(secondary_spectral_gain(0.0, 0.5, 0.0), 0.5);
+        assert_eq!(secondary_spectral_gain(0.5, 0.5, 0.0), 0.5);
+        assert_eq!(secondary_spectral_gain(1.0, 0.5, 24000.0), 0.5);
+    }
 
     #[test]
     fn formant_activation_has_no_one_percent_jump() {
