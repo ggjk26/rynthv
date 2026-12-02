@@ -1,0 +1,114 @@
+//! Discover only existing absolute interpreter paths. A manually selected
+//! interpreter is authoritative; never silently switch its environment.
+use std::{env, fs, path::{Path, PathBuf}};
+
+#[cfg(windows)]
+const EXECUTABLE: &str = "python.exe";
+#[cfg(not(windows))]
+const EXECUTABLE: &str = "python";
+
+pub(super) fn normalize(path: &Path) -> PathBuf {
+    let path = if path.is_dir() {
+        let direct = path.join(EXECUTABLE);
+        if direct.is_file() { direct } else {
+            #[cfg(windows)]
+            { path.join("Scripts").join(EXECUTABLE) }
+            #[cfg(not(windows))]
+            { path.join("bin").join(EXECUTABLE) }
+        }
+    } else { path.to_owned() };
+    // IDLE commonly reports pythonw.exe on Windows; the console sibling
+    // supports the worker's redirected binary stdin/stdout.
+    #[cfg(windows)]
+    if path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("pythonw.exe")) {
+        let console = path.with_file_name("python.exe");
+        if console.is_file() { return console; }
+    }
+    path
+}
+
+fn add(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if paths.len() >= 16 || !candidate.is_absolute() || !candidate.is_file() {
+        return;
+    }
+    // Windows Store execution aliases can launch the Store instead of Python.
+    #[cfg(windows)]
+    if candidate.components().any(|part| part.as_os_str().to_string_lossy().eq_ignore_ascii_case("WindowsApps")) {
+        return;
+    }
+    if !paths.iter().any(|p| p == &candidate) {
+        paths.push(candidate);
+    }
+}
+
+#[cfg(windows)]
+fn installations(paths: &mut Vec<PathBuf>, root: PathBuf) {
+    if !root.is_absolute() { return; }
+    let Ok(entries) = fs::read_dir(root) else { return; };
+    let mut dirs: Vec<_> = entries.filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("Python"))
+        .map(|entry| entry.path()).collect();
+    dirs.sort();
+    dirs.reverse();
+    for dir in dirs {
+        add(paths, dir.join(EXECUTABLE));
+    }
+}
+
+pub(super) fn candidates(selected: &Path) -> Vec<PathBuf> {
+    if !selected.as_os_str().is_empty() {
+        return vec![normalize(selected)];
+    }
+    let mut paths = Vec::new();
+    for key in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Some(root) = env::var_os(key) {
+            add(&mut paths, normalize(Path::new(&root)));
+        }
+    }
+    if let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path) {
+            if !dir.is_absolute() { continue; }
+            add(&mut paths, dir.join(EXECUTABLE));
+            #[cfg(not(windows))]
+            add(&mut paths, dir.join("python3"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(root) = env::var_os("LOCALAPPDATA") {
+            installations(&mut paths, PathBuf::from(root).join("Programs").join("Python"));
+        }
+        if let Some(root) = env::var_os("ProgramFiles") {
+            installations(&mut paths, PathBuf::from(root));
+        }
+        if let Some(root) = env::var_os("USERPROFILE") {
+            let root = PathBuf::from(root);
+            for name in ["miniconda3", "anaconda3", "miniforge3", "mambaforge"] {
+                add(&mut paths, root.join(name).join(EXECUTABLE));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for dir in ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin"] {
+            add(&mut paths, Path::new(dir).join("python3"));
+        }
+    }
+    paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn manual_selection_never_falls_back_to_other_interpreters() {
+        let missing = PathBuf::from("not-an-installed-python");
+        assert_eq!(candidates(&missing), vec![missing]);
+    }
+    #[test]
+    fn automatic_candidates_are_absolute_existing_files_and_bounded() {
+        let paths = candidates(Path::new(""));
+        assert!(paths.len() <= 16);
+        assert!(paths.iter().all(|p| p.is_absolute() && p.is_file()));
+    }
+}
