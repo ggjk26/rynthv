@@ -152,3 +152,22 @@ fn baseline_dot_from(weights: &[f32], input: &[f32], mut sum: f32) -> f32 {
     }
     sum
 }
+
+#[cfg(test)]
+mod native_integration_tests {
+    use super::*;
+
+    #[test]
+    fn native_i16_batch_does_not_fall_back_to_float_simd() {
+        let packed: Vec<u8> = (0..16).flat_map(|_| 16384_i16.to_le_bytes()).collect();
+        let matrix = DenseMatrix::from_quantized(8, 2, 16, 0, &[1.0;8], &packed).unwrap();
+        let affine = Affine::new(matrix, None).unwrap();
+        let input = [0.5;16];
+        let mut native = [0.0;64];
+        crate::synthesis::execution::with_native_fixedpoint(|| affine.execute_batch(&input, &mut native, 8)).unwrap();
+        assert_eq!(native, [0.0;64]);
+        let mut float = [0.0;64];
+        crate::synthesis::execution::with_kernel(Kernel::Precise, || affine.execute_batch(&input, &mut float, 8)).unwrap();
+        assert_eq!(float, [0.5;64]);
+    }
+}
