@@ -79,7 +79,7 @@ impl Excitation {
             .collect();
         Ok(Self {
             hop,
-            reference: crate::synthesis::execution::kernel() == crate::synthesis::inference::quantized::Kernel::NativeFixed,
+            reference: crate::synthesis::execution::reference_dsp(),
             frame_period,
             sample_rate,
             window,
