@@ -19,6 +19,7 @@ use crate::synthesis::{
 #[derive(Debug)]
 pub struct DynamicFilter {
     frame_samples: usize,
+    reference: bool,
     window_frames: usize,
     fft_size: usize,
     parameter_channels: Option<usize>,
@@ -81,6 +82,7 @@ impl DynamicFilter {
             .collect();
         Ok(Self {
             frame_samples,
+            reference: crate::synthesis::execution::kernel() == crate::synthesis::inference::quantized::Kernel::NativeFixed,
             window_frames,
             fft_size,
             parameter_channels: None,
@@ -206,9 +208,10 @@ impl DynamicFilter {
         checkpoint()?;
         // Pack the real excitation and real cepstrum into one complex FFT.
         self.spectrum.fill([0.0; 2]);
-        if let Some(parameters) = self.parameters.pop_front() {
+        let has_parameters = if let Some(parameters) = self.parameters.pop_front() {
             self.last_parameters = parameters;
-        }
+            true
+        } else { false };
         // A final overlap window can still contain the previous excitation
         // frame even after the parameter queue is exhausted. Hold the last
         // learned filter instead of mixing an unfiltered identity response
@@ -223,17 +226,37 @@ impl DynamicFilter {
             .zip(self.window.chunks_exact(self.frame_samples))
             .any(|(frame, window)| frame.iter().zip(window)
                 .any(|(&sample, &weight)| sample != 0.0 && weight != 0.0));
-        if active {
+        if active && (!self.reference || has_parameters) {
             let parameters = &self.last_parameters;
             if !parameters.is_empty() {
                 let half = parameters.len() / 2;
                 for (sample, &coefficient) in parameters[..=half].iter().enumerate() {
-                    self.spectrum[sample][1] = coefficient * 10.0 / (sample + 1) as f32;
+                    if self.reference {
+                        self.spectrum[sample][0] = coefficient * (10.0 / (sample + 1) as f32);
+                    } else {
+                        self.spectrum[sample][1] = coefficient * 10.0 / (sample + 1) as f32;
+                    }
                 }
                 for (sample, &coefficient) in parameters[half + 1..].iter().enumerate() {
-                    self.spectrum[self.fft_size - half + 1 + sample][1] =
-                        coefficient * 10.0 / (half - sample) as f32;
+                    let index = self.fft_size - half + 1 + sample;
+                    if self.reference {
+                        self.spectrum[index][0] = coefficient * (10.0 / (half - sample) as f32);
+                    } else {
+                        self.spectrum[index][1] = coefficient * 10.0 / (half - sample) as f32;
+                    }
                 }
+            }
+            // A separate real cepstrum transform avoids cross-talk from
+            // the packed FFT when the excitation is small relative to the
+            // filter coefficients, as in the independent reference.
+            if self.reference {
+                fft(&mut self.spectrum, &self.roots, false);
+                for (response, &[real, imag]) in self.response.iter_mut().zip(&self.spectrum) {
+                    let (sin, cos) = imag.sin_cos();
+                    let amplitude = real.exp();
+                    *response = [amplitude * cos, amplitude * sin];
+                }
+                self.spectrum.fill([0.0; 2]);
             }
             let padding = (self.fft_size - self.window.len()) / 2;
             for (frame, excitation) in self.excitation.iter().take(self.window_frames).enumerate() {
@@ -248,6 +271,7 @@ impl DynamicFilter {
             // Split by conjugate symmetry while the negative frequencies still
             // contain the original packed spectrum.
             for bin in 0..=nyquist {
+                if self.reference { break; }
                 let [real, imag] = self.spectrum[bin];
                 let [mirror_real, mirror_imag] = self.spectrum[(self.fft_size - bin) & wrap];
                 self.spectrum[bin] = [
@@ -351,5 +375,33 @@ mod tests {
             &[], true,
         ).unwrap().values);
         assert_eq!(actual, whole.values);
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+    use crate::synthesis::stages::vocoder::VoiceControl;
+
+    #[test]
+    fn reference_uses_only_the_input_analysis_windows() {
+        let hop = 240;
+        let mut filter = crate::synthesis::execution::with_native_fixedpoint(|| DynamicFilter::new(hop, hop * 2, 1024, 48_000, Component::Primary)).unwrap();
+        let params = Sequence::zeros(3, 2).unwrap();
+        let source = Sequence::from_values(hop, vec![0.1; 3*hop]).unwrap();
+        let controls = vec![SpectralControl { voice: VoiceControl::default(), f0_hz: 220.0, shape: 1.0 }; 3];
+        let output = filter.process(&params, &source, &controls, true).unwrap();
+        assert_eq!(output.frames, 3);
+        for (i, &value) in output.values.iter().enumerate() {
+            let weight = if i < 2*hop { 1.0 } else { filter.window[hop+i-2*hop] };
+            assert!((value - 0.1*weight).abs() < 2e-5, "{i}: {value}");
+        }
+        let mut split = crate::synthesis::execution::with_native_fixedpoint(|| DynamicFilter::new(hop, hop * 2, 1024, 48_000, Component::Primary)).unwrap();
+        let mut actual = Vec::new();
+        for i in 0..3 {
+            actual.extend(split.process(&params.slice_frames(i..i+1).unwrap(), &source.slice_frames(i..i+1).unwrap(), &controls[i..i+1], false).unwrap().values);
+        }
+        actual.extend(split.process(&Sequence::zeros(0,2).unwrap(), &Sequence::zeros(0,hop).unwrap(), &[], true).unwrap().values);
+        assert_eq!(actual, output.values);
     }
 }
