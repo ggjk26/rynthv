@@ -101,8 +101,8 @@ impl NoteFrontend {
             if !pitch.is_finite() {
                 return Err(VoiceError::new("Note conditioning pitch is not finite"));
             }
-            row[0] = if note.phones.len() == 1
-                && (note.kind == 1 || matches!(note.phones[0].as_str(), "br" | "sil" | "pau"))
+            row[0] = if note.kind == 1
+                || (note.phones.len() == 1 && matches!(note.phones[0].as_str(), "br" | "sil" | "pau"))
             {
                 1.0
             } else {
