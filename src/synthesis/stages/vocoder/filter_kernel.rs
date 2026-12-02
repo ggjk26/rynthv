@@ -82,7 +82,7 @@ impl DynamicFilter {
             .collect();
         Ok(Self {
             frame_samples,
-            reference: crate::synthesis::execution::kernel() == crate::synthesis::inference::quantized::Kernel::NativeFixed,
+            reference: crate::synthesis::execution::reference_dsp(),
             window_frames,
             fft_size,
             parameter_channels: None,
