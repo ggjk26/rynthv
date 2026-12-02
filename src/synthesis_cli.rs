@@ -114,7 +114,13 @@ fn run() -> Result<(), String> {
         )?)
     } else if let Some(vocoder_args) = &args.vocoder {
         let voice = preparation.as_ref().expect("RenderVocoder prepares a voice");
-        let render = || render_vocoder(vocoder_args, voice);
+        let render = || {
+            if let Some(reference) = vocoder_args.reference_dsp {
+                rynthv::synthesis::execution::with_reference_dsp(reference, || render_vocoder(vocoder_args, voice))
+            } else {
+                render_vocoder(vocoder_args, voice)
+            }
+        };
         Some(if vocoder_args.native_fixedpoint {
             rynthv::synthesis::execution::with_native_fixedpoint(render)?
         } else {
@@ -246,6 +252,7 @@ fn render_vocoder(
         "samples": expected,
         "chunk_frames": args.chunk_frames,
         "quantization": if args.native_fixedpoint { "native_fixedpoint_experimental" } else { "float" },
+        "dsp": if args.reference_dsp.unwrap_or(args.native_fixedpoint) { "reference" } else { "smooth" },
         "primary_rms": (p / expected as f64).sqrt(),
         "secondary_rms": (s / expected as f64).sqrt(),
         "secondary_power_fraction": if p+s > 0.0 { s/(p+s) } else { 0.0 },
