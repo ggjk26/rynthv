@@ -76,20 +76,26 @@ impl Affine {
         kernel: Kernel,
         scratch: &'a mut FixedInput,
     ) -> Option<&'a FixedInput> {
-        if !self
-            .matrix
-            .quantization()
-            .is_some_and(|value| value.bits == 8)
-        {
-            return None;
+        let quant = self.matrix.quantization()?;
+        if kernel == Kernel::NativeFixed {
+            return FixedInput::prepare_native(scratch, input, quant.input_exponent);
         }
+        if quant.bits != 8 { return None; }
         FixedInput::prepare(scratch, input, kernel)
     }
 
     fn dot(&self, row: usize, input: &[f32], fixed: Option<&FixedInput>, initial: f32) -> f32 {
         if let Some((weights, scale)) = self.matrix.compact(row) {
+            if let Some(result) = fixed.and_then(|f| f.native_dot(weights.iter().map(|&w| i32::from(w)), 8, scale * 128.0, initial)) {
+                return result;
+            }
             quantized::dot(weights, scale, input, fixed, initial)
         } else {
+            if let Some((weights, scale)) = self.matrix.native_i16_row(row) {
+                if let Some(result) = fixed.and_then(|f| f.native_dot(weights.iter().map(|&w| i32::from(w)), 16, scale, initial)) {
+                    return result;
+                }
+            }
             baseline_dot_from(
                 self.matrix.float_row(row).expect("prepared float weights"),
                 input,
