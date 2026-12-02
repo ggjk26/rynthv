@@ -179,7 +179,10 @@ impl<'a> Frontend<'a> {
             .denormalize(&normalized.values, &mut output.values)
             .map_err(error)?;
         for row in output.values.chunks_exact_mut(self.output_width) {
-            row[0] = if row[0] > 0.5 { 1.0 } else { 0.0 };
+            // Retain the decoder's confidence for periodic excitation.
+            // The vocoder still receives the legacy binary condition on
+            // its learned-network path, separately from the LF source.
+            row[0] = row[0].clamp(0.0, 1.0);
             row[1] = row[1].clamp(0.01, 3.0);
             for value in &mut row[self.aperiodicity_start..self.aperiodicity_start + 5] {
                 *value = value.clamp(0.0, 1.0);
