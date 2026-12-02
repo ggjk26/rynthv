@@ -31,6 +31,8 @@ pub struct DynamicFilter {
     excitation: VecDeque<Vec<f32>>,
     parameters: VecDeque<Vec<f32>>,
     controls: VecDeque<SpectralControl>,
+    last_parameters: Vec<f32>,
+    last_control: Option<SpectralControl>,
     control_filter: SpectralControlFilter,
     output_partial: Vec<f32>,
     output_position: i64,
@@ -101,6 +103,8 @@ impl DynamicFilter {
                 .collect(),
             parameters: VecDeque::new(),
             controls: VecDeque::new(),
+            last_parameters: Vec::new(),
+            last_control: None,
             control_filter: SpectralControlFilter::new(component, sample_rate, fft_size),
             output_partial: Vec::with_capacity(frame_samples),
             output_position: -(fft_size as i64 / 2),
@@ -203,6 +207,14 @@ impl DynamicFilter {
         // Pack the real excitation and real cepstrum into one complex FFT.
         self.spectrum.fill([0.0; 2]);
         if let Some(parameters) = self.parameters.pop_front() {
+            self.last_parameters = parameters;
+        }
+        // A final overlap window can still contain the previous excitation
+        // frame even after the parameter queue is exhausted. Hold the last
+        // learned filter instead of mixing an unfiltered identity response
+        // into that audible tail.
+        let parameters = &self.last_parameters;
+        if !parameters.is_empty() {
             let half = parameters.len() / 2;
             for (sample, &coefficient) in parameters[..=half].iter().enumerate() {
                 self.spectrum[sample][1] = coefficient * 10.0 / (sample + 1) as f32;
@@ -236,6 +248,9 @@ impl DynamicFilter {
             self.response[bin] = [amplitude * cos, amplitude * sin];
         }
         if let Some(control) = self.controls.pop_front() {
+            self.last_control = Some(control);
+        }
+        if let Some(control) = self.last_control {
             self.control_filter.apply(&mut self.response, control)?;
         }
         for bin in 0..=nyquist {
@@ -277,5 +292,39 @@ impl DynamicFilter {
         self.overlap[self.fft_size - self.frame_samples..].fill(0.0);
         self.excitation.pop_front();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthesis::stages::vocoder::VoiceControl;
+
+    #[test]
+    fn final_overlap_retains_last_learned_filter_and_controls() {
+        let hop = 240;
+        let frames = 4;
+        let mut filter = DynamicFilter::new(hop, hop * 2, 1024, 48_000, Component::Primary).unwrap();
+        let params = Sequence::from_values(2, [2.0_f32.ln() / 10.0, 0.0].repeat(frames)).unwrap();
+        let excitation = Sequence::from_values(hop, vec![0.1; frames * hop]).unwrap();
+        let controls = vec![SpectralControl {
+            voice: VoiceControl { primary_gain: 0.75, ..VoiceControl::default() },
+            f0_hz: 220.0,
+            shape: 1.0,
+        }; frames];
+        let whole = filter.process(&params, &excitation, &controls, true).unwrap();
+        assert_eq!(whole.frames, frames);
+        for &value in &whole.values {
+            assert!((value - 0.15).abs() < 2e-5, "{value}");
+        }
+        let mut split = DynamicFilter::new(hop, hop * 2, 1024, 48_000, Component::Primary).unwrap();
+        let mut actual = split.process(
+            &params, &excitation, &controls, false,
+        ).unwrap().values;
+        actual.extend(split.process(
+            &Sequence::zeros(0, 2).unwrap(), &Sequence::zeros(0, hop).unwrap(),
+            &[], true,
+        ).unwrap().values);
+        assert_eq!(actual, whole.values);
     }
 }
