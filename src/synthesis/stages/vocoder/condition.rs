@@ -31,6 +31,7 @@ pub struct VocoderCondition {
     pub frame_samples: usize,
     /// Model-declared overwrite of the physical and neural voicing input.
     pub force_voiced: bool,
+    pub(super) legacy_minmax: bool,
     /// Child 1 is a separate sample-domain normalizer. It does not normalize
     /// the 72 acoustic features; its consumption belongs to the root program.
     pub sample_normalizer_node: usize,
@@ -108,6 +109,7 @@ impl VocoderCondition {
             frame_samples: (sample_rate as f32 * frame_seconds).round() as usize,
             sample_normalizer_node: node.children[1],
             force_voiced: words.get(12).copied() == Some(1),
+            legacy_minmax: false,
         })
     }
 
@@ -144,10 +146,13 @@ impl VocoderCondition {
                 } else {
                     value
                 };
-                normalized.values[frame_index * CHANNELS + channel] = self
-                    .normalizer
-                    .normalize_scalar(channel, value, true)
-                    .map_err(|error| VoiceError::new(error.to_string()))?;
+                let normalized_value = if self.legacy_minmax {
+                    self.normalizer.normalize_minmax_scalar(channel, value)
+                } else {
+                    self.normalizer.normalize_scalar(channel, value, true)
+                };
+                normalized.values[frame_index * CHANNELS + channel] =
+                    normalized_value.map_err(|error| VoiceError::new(error.to_string()))?;
             }
         }
         Ok(normalized)
@@ -167,6 +172,7 @@ mod tests {
             frame_samples: 240,
             sample_normalizer_node: 0,
             force_voiced: false,
+            legacy_minmax: false,
         };
         let mut input = Sequence::zeros(1, CHANNELS).unwrap();
         input.values[0] = 0.2;
