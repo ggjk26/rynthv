@@ -110,6 +110,12 @@ impl VocoderCondition {
     /// Input layout: acoustic[0], F0_Hz, acoustic[1], 64 spectral values,
     /// and the final five acoustic auxiliary values. Only index 1 takes log.
     pub fn normalize(&self, physical: &Sequence) -> Result<Sequence> {
+        self.normalize_with_voicing(physical, false)
+    }
+
+    pub(super) fn normalize_with_voicing(
+        &self, physical: &Sequence, binary_voicing: bool,
+    ) -> Result<Sequence> {
         physical.validate()?;
         if physical.channels != CHANNELS {
             return Err(VoiceError::new(
@@ -126,6 +132,9 @@ impl VocoderCondition {
             for (channel, &value) in frame.iter().enumerate() {
                 let value = if channel == PITCH_CHANNEL {
                     value.ln()
+                } else if channel == 0 && binary_voicing {
+                    // Preserve the recovered DDS vocoder input contract.
+                    if value > 0.5 { 1.0 } else { 0.0 }
                 } else {
                     value
                 };
