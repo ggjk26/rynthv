@@ -60,8 +60,7 @@ impl SignalStream {
         // implementation between the 13- and 14-child vocoders. Apply
         // it in the SV2 reference diagnostic too; leave ordinary native
         // SV2 rendering unchanged pending matching-model capture validation.
-        let postfilter = if stage.positional.is_none() || crate::synthesis::execution::kernel()
-            == crate::synthesis::inference::quantized::Kernel::NativeFixed {
+        let postfilter = if stage.positional.is_none() || crate::synthesis::execution::reference_dsp() {
             postfilter.with_native_boundaries()
         } else {
             postfilter
