@@ -91,11 +91,19 @@ impl SpectralControlFilter {
         // automation cannot produce an abrupt spectral step.
         let warp_amount = smooth_activation((voice.formant_ratio - 1.0).abs(), 0.02);
         let warp = warp_amount > 0.0;
-        if !warp && matches!(self.component, Component::Primary) && voice.tension == 0.0 {
+        let scalar_gain = match self.component {
+            Component::Primary if !warp && voice.tension == 0.0 => Some(voice.primary_gain),
+            // Loudness applied equally to both branches is a scalar, not a
+            // change in the relative aspiration spectrum.
+            Component::Secondary if !warp && voice.secondary_gain == voice.primary_gain =>
+                Some(voice.secondary_gain),
+            _ => None,
+        };
+        if let Some(gain) = scalar_gain {
             // Pure gain needs no logarithms or phase reconstruction.
             for value in spectrum.iter_mut() {
-                value[0] *= voice.primary_gain;
-                value[1] *= voice.primary_gain;
+                value[0] *= gain;
+                value[1] *= gain;
                 if !value[0].is_finite() || !value[1].is_finite() {
                     return Err(VoiceError::new("Vocoder voice gain produced a non-finite response"));
                 }
@@ -130,7 +138,11 @@ impl SpectralControlFilter {
         match self.component {
             Component::Primary => {
                 let adjusted = adjusted_shape(control.shape, voice.tension);
-                if (adjusted - control.shape).abs() > 0.01 {
+                // Blend the normalized glottal correction continuously at
+                // the small-shape-change cutoff used by the pulse solver.
+                let tension_mix = smooth_activation(
+                    ((adjusted - control.shape).abs() - 0.01).max(0.0), 0.02);
+                if tension_mix > 0.0 {
                     let ratio = voice_control_tension::log_ratio(
                         control.f0_hz,
                         control.shape,
@@ -139,7 +151,7 @@ impl SpectralControlFilter {
                         &self.frequencies,
                     )?;
                     for (magnitude, change) in self.warped.iter_mut().zip(ratio) {
-                        *magnitude += change;
+                        *magnitude += tension_mix * change;
                     }
                 }
                 for (i, value) in spectrum.iter_mut().take(count).enumerate() {
@@ -173,6 +185,10 @@ impl SpectralControlFilter {
                     let magnitude = self.warped[i].exp() * gain;
                     replace_magnitude(value, magnitude);
                 }
+                // At Nyquist the ramp is fully active on the native 48 kHz
+                // grid. The old path accidentally left this bin at unity.
+                spectrum[count][0] *= voice.secondary_gain;
+                spectrum[count][1] *= voice.secondary_gain;
             }
         }
         if spectrum[..=count]
@@ -263,6 +279,28 @@ mod tests {
         let values = [0.0, 1.0, 2.0];
         assert!((uniform(&values, 1.995) - 1.995).abs() < 1e-6);
         assert_eq!(uniform(&values, 2.0), 2.0);
+    }
+
+    #[test]
+    fn equal_loudness_gain_scales_secondary_without_spectral_coloration() {
+        let mut filter = SpectralControlFilter::new(Component::Secondary, 48_000, 8);
+        let mut spectrum = [[0.3, -0.7]; 5];
+        filter.apply(&mut spectrum, SpectralControl {
+            voice: VoiceControl { primary_gain: 0.5, secondary_gain: 0.5, ..VoiceControl::default() },
+            f0_hz: 440.0, shape: 1.0,
+        }).unwrap();
+        assert_eq!(spectrum, [[0.15, -0.35]; 5]);
+    }
+
+    #[test]
+    fn secondary_nyquist_bin_obeys_gain() {
+        let mut filter = SpectralControlFilter::new(Component::Secondary, 48_000, 8);
+        let mut spectrum = [[1.0, 0.0]; 5];
+        filter.apply(&mut spectrum, SpectralControl {
+            voice: VoiceControl { secondary_gain: 0.5, ..VoiceControl::default() },
+            f0_hz: 440.0, shape: 1.0,
+        }).unwrap();
+        assert_eq!(spectrum[4], [0.5, 0.0]);
     }
 
     #[test]
