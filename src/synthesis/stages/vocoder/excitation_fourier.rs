@@ -37,7 +37,7 @@ impl ChirpSynthesizer {
             *root = [cos as f32, sin as f32];
         }
         Ok(Self {
-            reference: crate::synthesis::execution::kernel() == crate::synthesis::inference::quantized::Kernel::NativeFixed,
+            reference: crate::synthesis::execution::reference_dsp(),
             chirp: buffer(sample_count)?,
             input: buffer(fft_count)?,
             kernel: buffer(fft_count)?,
