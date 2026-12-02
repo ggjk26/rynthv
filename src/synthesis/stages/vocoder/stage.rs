@@ -19,6 +19,7 @@ use super::{
 #[derive(Clone)]
 pub struct VocoderStage<'a> {
     pub(super) calibration: Calibration,
+    pub(super) binary_voicing_condition: bool,
     pub(crate) tree: &'a PreparedTree,
     pub(crate) config: Configuration,
     pub(crate) modules: Modules,
@@ -40,6 +41,7 @@ pub struct VocoderParameters {
 impl<'a> VocoderStage<'a> {
     pub(crate) fn calibrated(mut self, family: crate::synthesis::voice::VoiceFamily) -> Self {
         self.calibration = Calibration::for_family(family);
+        self.binary_voicing_condition = family != crate::synthesis::voice::VoiceFamily::Sv2;
         self
     }
 
@@ -86,6 +88,7 @@ impl<'a> VocoderStage<'a> {
         }
         Ok(Self {
             calibration: Default::default(),
+            binary_voicing_condition: positional.is_none(),
             tree,
             config,
             modules,
