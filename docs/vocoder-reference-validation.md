@@ -92,8 +92,15 @@ The reference's positional projection and GRU use floating point; they are
 excluded from the new fixed-point path. Transposed convolution remains float.
 
 The new path is a CPU numerical experiment, not a native CUDA backend.
-It does not reproduce all reference DSP: LF phase, harmonic normalization,
-Nyquist taper, final overlap and noise generation are separate comparisons.
+The explicit reference scope now also selects binary LF voicing, float32 hop
+increments with a cumulative float64 phase (including unvoiced F0), integer
+harmonic normalization, float32 chirp angles and modulation phase, and a
+finite set of separately transformed cepstral analysis windows. Ordinary
+rendering retains continuous voicing, trapezoidal phase, Nyquist taper, and
+last-response tail extension. The LF spectrum evaluation and FFT backend
+still differ from the Python implementation; matching-model parity has not
+been established. The reference path intentionally removes the preview
+smoothing so each strategy can be assessed independently.
 GRU arithmetic and reference-level numerical parity remain unverified.
 
 ```powershell
@@ -105,3 +112,14 @@ The local supported reference model directory must already contain the matching
 model's manifest and property files. This workflow does not acquire, decrypt
 or redistribute voice models. The original uploaded source and capture files
 are not included in the RynthV repository.
+
+## Dual acoustic-noise regression
+
+The supplied TrainSV2 2.1 `sv2_noise.seeded_rows` was run on a 24-frame
+synthetic timeline with three note seeds, four phone contexts (including
+UTF-8), two salts, width 3, and stride 4. The resulting 36 Gaussian values
+are embedded as a small synthetic Rust regression fixture. The test also
+checks that replaying a cropped context yields the identical retained rows.
+This validates the seed/draw schedule independently of any voice weights.
+Zero-duration seed events and optional seed spreading remain RynthV-specific
+semantics; the fixture deliberately avoids those cases.
