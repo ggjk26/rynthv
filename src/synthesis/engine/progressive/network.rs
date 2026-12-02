@@ -121,8 +121,8 @@ impl<'tree> Network<'tree> {
                     &TimbreRequest {
                         phone_impulses: Some(&impulses),
                         frame_controls: controls.frames.as_deref(),
-                        primary_style_weights: controls.pronunciation.as_ref(),
-                        secondary_style_weights: controls.timbre.as_ref(),
+                        primary_style_weights: controls.timbre.as_ref(),
+                        secondary_style_weights: controls.pronunciation.as_ref(),
                         ..request
                     },
                     &RecordsConfig::default(),
