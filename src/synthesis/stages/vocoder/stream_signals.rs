@@ -56,9 +56,12 @@ impl SignalStream {
             hop,
             stage.config.gate_postfilter_noise,
         )?;
-        // TrainSV 1.3.1 verifies the 13-child NHV program against Flat
-        // captures. Keep the unverified SV2 positional program unchanged.
-        let postfilter = if stage.positional.is_none() {
+        // TrainSV2 2.1 shares the 65-tap analysis/synthesis boundary
+        // implementation between the 13- and 14-child vocoders. Apply
+        // it in the SV2 reference diagnostic too; leave ordinary native
+        // SV2 rendering unchanged pending matching-model capture validation.
+        let postfilter = if stage.positional.is_none() || crate::synthesis::execution::kernel()
+            == crate::synthesis::inference::quantized::Kernel::NativeFixed {
             postfilter.with_native_boundaries()
         } else {
             postfilter
