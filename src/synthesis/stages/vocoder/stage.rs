@@ -1,7 +1,6 @@
 //! Voice-specific vocoder programs over shared prepared model weights.
 
-#[path = "calibration.rs"]
-mod calibration;
+use crate::synthesis::tuning::Calibration;
 use crate::synthesis::{
     inference::Sequence,
     voice::{PreparedModule, PreparedTree, Result, VoiceError},
@@ -19,7 +18,7 @@ use super::{
 
 #[derive(Clone)]
 pub struct VocoderStage<'a> {
-    pub(super) calibration: calibration::Calibration,
+    pub(super) calibration: Calibration,
     pub(crate) tree: &'a PreparedTree,
     pub(crate) config: Configuration,
     pub(crate) modules: Modules,
@@ -40,7 +39,7 @@ pub struct VocoderParameters {
 
 impl<'a> VocoderStage<'a> {
     pub(crate) fn calibrated(mut self, family: crate::synthesis::voice::VoiceFamily) -> Self {
-        self.calibration = calibration::Calibration::for_family(family);
+        self.calibration = Calibration::for_family(family);
         self
     }
 

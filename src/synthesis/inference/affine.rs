@@ -1,7 +1,7 @@
 //! Dense affine reference: y = W x, followed by an optional bias addition.
 
 mod batch;
-mod device;
+pub mod device;
 mod lanes;
 
 use std::sync::Arc;

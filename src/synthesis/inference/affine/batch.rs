@@ -36,17 +36,33 @@ impl Affine {
         }
         if kernel == Kernel::Precise
             && frames.saturating_mul(macs) >= 16 * 1024 * 1024
-            && macs.max(input.len()).max(output.len()) <= 16 * 1024 * 1024
-            && super::device::run(self, input, output)
+            && macs <= 16 * 1024 * 1024
+            && crate::synthesis::tuning::active().backend != crate::synthesis::tuning::Backend::Cpu
         {
-            return if cancellation
-                .as_ref()
-                .is_some_and(Cancellation::is_cancelled)
+            // Bound temporary device tensors even for a full-song projection.
+            let width = self.input_channels().max(self.output_channels());
+            let chunk = (4 * 1024 * 1024 / width).max(1).min(frames);
+            let mut complete = true;
+            for (x, y) in input
+                .chunks(chunk * self.input_channels())
+                .zip(output.chunks_mut(chunk * self.output_channels()))
             {
-                Err(MatrixError::Cancelled)
-            } else {
-                Ok(())
-            };
+                let success = super::device::run(self, x, y);
+                if cancellation
+                    .as_ref()
+                    .is_some_and(Cancellation::is_cancelled)
+                {
+                    return Err(MatrixError::Cancelled);
+                }
+                if !success {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                return Ok(());
+            }
+            // Recompute the whole layer on CPU after any failed chunk.
         }
         let pool = parallel::pool().map_err(MatrixError::Parallel)?;
         let grain = frames

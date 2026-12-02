@@ -1,9 +1,10 @@
 //! Optional, process-isolated FP32 device worker. CPU remains the default.
 use super::Affine;
+use crate::synthesis::tuning::{self, Backend};
 use std::{
     io::{self, Read, Write},
     process::{Child, Command, Stdio},
-    sync::{Mutex, OnceLock, mpsc},
+    sync::{Mutex, mpsc},
     time::Duration,
 };
 
@@ -18,6 +19,32 @@ struct Worker {
     requests: mpsc::Sender<Request>,
 }
 
+fn message(output: &mut impl Read) -> io::Result<String> {
+    let mut len = [0; 2];
+    output.read_exact(&mut len)?;
+    let mut bytes = vec![0; u16::from_le_bytes(len) as usize];
+    output.read_exact(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn tag(output: &mut impl Read) -> io::Result<u8> {
+    let mut byte = [0];
+    output.read_exact(&mut byte)?;
+    match byte[0] {
+        2 => Err(io::Error::other(message(output)?)),
+        value => Ok(value),
+    }
+}
+
+// Worker and host share the same little-endian FP32 representation.
+fn write_tensor(pipe: &mut impl Write, values: &[f32]) -> io::Result<()> {
+    // f32 has no padding. This read-only byte view lives only for the write.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values))
+    };
+    pipe.write_all(bytes)
+}
+
 fn transfer(input: &mut impl Write, output: &mut impl Read, job: &Request) -> io::Result<Vec<f32>> {
     let op = &job.op;
     let rows = op.output_channels();
@@ -26,42 +53,54 @@ fn transfer(input: &mut impl Write, output: &mut impl Read, job: &Request) -> io
     for value in [op.id, rows as u64, cols as u64, frames as u64] {
         input.write_all(&value.to_le_bytes())?;
     }
-    let mut hit = [0];
-    output.read_exact(&mut hit)?;
-    if hit[0] == 0 {
-        let mut weights = Vec::with_capacity(rows * cols * 4);
-        for row in 0..rows {
-            weights.extend(op.matrix.row(row).flat_map(f32::to_le_bytes));
+    match tag(output)? {
+        0 => {
+            if let Some(weights) = op.matrix.float_weights() {
+                write_tensor(input, weights)?;
+            } else {
+                let weights: Vec<_> = (0..rows).flat_map(|row| op.matrix.row(row)).collect();
+                write_tensor(input, &weights)?;
+            }
         }
-        input.write_all(&weights)?;
-    } else if hit[0] != 1 {
-        return Err(io::Error::other("invalid GPU response"));
+        1 => (),
+        _ => return Err(io::Error::other("invalid GPU cache response")),
     }
-    let bytes: Vec<_> = job.input.iter().flat_map(|v| v.to_le_bytes()).collect();
-    input.write_all(&bytes)?;
-    let mut bytes = vec![0; frames * rows * 4];
-    output.read_exact(&mut bytes)?;
-    let mut values = Vec::with_capacity(frames * rows);
-    for (i, raw) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let mut value = f32::from_le_bytes(*raw);
+    write_tensor(input, &job.input)?;
+    if tag(output)? != 0 {
+        return Err(io::Error::other("invalid GPU tensor response"));
+    }
+    let mut values = vec![0.0_f32; frames * rows];
+    // All bit patterns are valid f32. No other references alias this buffer.
+    let bytes =
+        unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), values.len() * 4) };
+    output.read_exact(bytes)?;
+    for frame in values.chunks_exact_mut(rows) {
         if let Some(bias) = op.bias() {
-            value += bias[i % rows];
+            for (v, b) in frame.iter_mut().zip(bias) {
+                *v += b;
+            }
         }
-        if !value.is_finite() {
+        if frame.iter().any(|v| !v.is_finite()) {
             return Err(io::Error::other("non-finite GPU result"));
         }
-        values.push(value);
     }
     Ok(values)
 }
 
 impl Worker {
-    fn start(backend: &str) -> io::Result<Self> {
-        let python = std::env::var_os("RYNTHV_PYTHON").ok_or_else(|| {
-            io::Error::other("set RYNTHV_PYTHON to an absolute Python executable path")
-        })?;
-        if !std::path::Path::new(&python).is_absolute() {
-            return Err(io::Error::other("RYNTHV_PYTHON must be absolute"));
+    fn start() -> io::Result<Self> {
+        let config = tuning::active();
+        let python = &config.python;
+        let backend = match config.backend {
+            Backend::Cuda => "cuda",
+            Backend::DirectMl => "directml",
+            Backend::Cpu => return Err(io::Error::other("CPU selected")),
+        };
+        if !python.is_absolute() || !python.is_file() {
+            return Err(io::Error::other("Select a Python executable"));
+        }
+        if cfg!(target_endian = "big") {
+            return Err(io::Error::other("unsupported byte order"));
         }
         let mut command = Command::new(python);
         #[cfg(windows)]
@@ -78,12 +117,24 @@ impl Worker {
         let mut output = child.stdout.take().unwrap();
         let (requests, jobs) = mpsc::channel::<Request>();
         let worker = Self { child, requests };
+        let (ready, handshake) = mpsc::channel();
         std::thread::Builder::new().spawn(move || {
+            let name = tag(&mut output).and_then(|code| {
+                if code != 0 {
+                    return Err(io::Error::other("invalid device handshake"));
+                }
+                message(&mut output)
+            });
+            let _ = ready.send(name);
             for job in jobs {
                 let result = transfer(&mut input, &mut output, &job);
                 let _ = job.result.send(result);
             }
         })?;
+        let name = handshake
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(io::Error::other)??;
+        *STATUS.lock().unwrap() = Status::Ready { name, batches: 0 };
         Ok(worker)
     }
 }
@@ -95,26 +146,66 @@ impl Drop for Worker {
     }
 }
 
+#[derive(Clone)]
+pub enum Status {
+    Idle,
+    Starting,
+    Ready { name: String, batches: u64 },
+    Failed(String),
+}
+
+static STATUS: Mutex<Status> = Mutex::new(Status::Idle);
+static DEVICE: Mutex<Option<Worker>> = Mutex::new(None);
+
+pub fn status() -> Status {
+    STATUS.lock().unwrap().clone()
+}
+
+fn failed(error: io::Error) {
+    eprintln!("RynthV GPU disabled, using CPU: {error}");
+    *STATUS.lock().unwrap() = Status::Failed(error.to_string());
+}
+
+fn initialize(slot: &mut Option<Worker>) {
+    if slot.is_some() {
+        return;
+    }
+    *STATUS.lock().unwrap() = Status::Starting;
+    match Worker::start() {
+        Ok(worker) => *slot = Some(worker),
+        Err(error) => failed(error),
+    }
+}
+
+/// Explicit retry only. Never hold the UI thread across worker startup.
+pub fn probe() {
+    let mut status = STATUS.lock().unwrap();
+    if !matches!(*status, Status::Idle | Status::Failed(_)) {
+        return;
+    }
+    *status = Status::Starting;
+    drop(status);
+    if let Err(error) = std::thread::Builder::new().spawn(|| {
+        let mut slot = DEVICE.lock().unwrap();
+        if matches!(self::status(), Status::Starting) {
+            initialize(&mut slot);
+        }
+    }) {
+        failed(error);
+    }
+}
+
 pub(super) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
-    static DEVICE: OnceLock<Option<Mutex<Option<Worker>>>> = OnceLock::new();
-    let Some(device) = DEVICE.get_or_init(|| {
-        let backend = std::env::var("RYNTHV_INFERENCE").ok()?;
-        if !matches!(backend.as_str(), "cuda" | "directml") {
-            return None;
-        }
-        match Worker::start(&backend) {
-            Ok(worker) => Some(Mutex::new(Some(worker))),
-            Err(error) => {
-                eprintln!("RynthV GPU unavailable: {error}");
-                None
-            }
-        }
-    }) else {
+    if tuning::active().backend == Backend::Cpu {
         return false;
-    };
-    let Ok(mut slot) = device.lock() else {
-        return false;
-    };
+    }
+    let mut slot = DEVICE.lock().unwrap();
+    if slot.is_none() {
+        if matches!(status(), Status::Failed(_)) {
+            return false;
+        }
+        initialize(&mut slot);
+    }
     let Some(worker) = slot.as_ref() else {
         return false;
     };
@@ -124,16 +215,24 @@ pub(super) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
         input: input.to_vec(),
         result,
     });
-    match response.recv_timeout(Duration::from_secs(30)) {
-        Ok(Ok(values)) => {
+    match response
+        .recv_timeout(Duration::from_secs(30))
+        .map_err(io::Error::other)
+        .and_then(|r| r)
+    {
+        Ok(values) => {
             output.copy_from_slice(&values);
-            static READY: std::sync::Once = std::sync::Once::new();
-            READY.call_once(|| eprintln!("RynthV GPU affine inference active"));
+            if let Status::Ready { batches, .. } = &mut *STATUS.lock().unwrap() {
+                if *batches == 0 {
+                    eprintln!("RynthV GPU affine inference active");
+                }
+                *batches += 1;
+            }
             true
         }
-        error => {
-            eprintln!("RynthV GPU disabled, retrying on CPU: {error:?}");
+        Err(error) => {
             *slot = None;
+            failed(error);
             false
         }
     }

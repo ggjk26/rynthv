@@ -168,6 +168,13 @@ impl DenseMatrix {
         Some((&values[start..start + self.columns], scales[output]))
     }
 
+    pub(super) fn float_weights(&self) -> Option<&[f32]> {
+        match &self.weights {
+            Weights::Float(values) => Some(values),
+            Weights::I8 { .. } => None,
+        }
+    }
+
     pub(super) fn float_row(&self, output: usize) -> Option<&[f32]> {
         let Weights::Float(values) = &self.weights else {
             return None;

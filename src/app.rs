@@ -108,6 +108,7 @@ impl App {
         }
         error = preferences_error.or(error);
         preferences.apply(&cc.egui_ctx);
+        synthesis::tuning::configure(&preferences.tuning);
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
         let last_preferences =
