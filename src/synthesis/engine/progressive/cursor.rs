@@ -43,7 +43,8 @@ impl PreparedRender {
         seconds: f64,
     ) -> Result<Option<Cursor<'network, 'tree>>> {
         let precise = crate::synthesis::execution::kernel()
-            == crate::synthesis::inference::quantized::Kernel::Precise;
+            == crate::synthesis::inference::quantized::Kernel::Precise
+            || matches!(network, Network::Sv2Legacy(_));
         // A fresh precise cursor starts at the real phrase origin, not at
         // an arbitrary playhead block with zeroed GRU and oscillator state.
         let demand = if precise { self.acoustic.prepared.phrase.start_seconds } else { seconds };
