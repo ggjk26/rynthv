@@ -197,3 +197,30 @@ impl Stream<'_, '_> {
         }
     }
 }
+
+#[cfg(test)]
+mod legacy_stream_tests {
+    use super::*;
+    use crate::synthesis::inference::Sequence;
+
+    #[test]
+    fn complete_acoustic_a_output_is_partitioned_without_restarting_model() {
+        let full = Sequence::from_values(72, (0..7*72).map(|i| i as f32 / 1000.0).collect()).unwrap();
+        let expected = full.values.clone();
+        let mut stream = Stream::Sv2Legacy {
+            output: Arc::new(TimbreOutput { first_frame: 0, acoustics: full, controls: None }),
+            next: 0,
+        };
+        let mut rows = Vec::new();
+        for (first, frames) in [(0,3),(3,3),(6,1)] {
+            let output = stream.next(3).unwrap();
+            assert_eq!(output.first_frame, first);
+            assert_eq!(output.acoustics.frames, frames);
+            assert!(output.controls.is_none());
+            rows.extend(output.acoustics.values);
+        }
+        assert_eq!(rows,expected);
+        assert!(stream.is_finished());
+        assert!(stream.next(1).is_err());
+    }
+}
