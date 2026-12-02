@@ -34,6 +34,7 @@ def main():
     p.add_argument("--family", choices=["sv1", "sv2"], default="sv1")
     p.add_argument("--reference-quantization", choices=["default", "float", "native"], default="default")
     p.add_argument("--rynthv-stages", type=Path, help="RynthV render-vocoder --dump-stages JSON")
+    p.add_argument("--dump-stages", action="store_true", help="Write local reference tensors for controlled DSP/arithmetic comparison")
     p.add_argument("--frames", type=Path, required=True, help="RynthV --dump-acoustic JSON")
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--rynthv-wav", type=Path, help="RynthV render-vocoder result, not cropped score WAV")
@@ -88,9 +89,7 @@ def main():
               "combined": stats(periodic + aperiodic),
               "stages": {name: stats(stages[name].detach().cpu().numpy())
                          for name in ("normalized", "shape", "excitation", "modulation", "residual")}}
-    if args.rynthv_stages:
-        from compare_flat_capture import metric
-        actual = json.loads(args.rynthv_stages.read_text(encoding="utf-8"))
+    if args.rynthv_stages or args.dump_stages:
         def numpy(t):
             return t.detach().cpu().numpy()
         shape = numpy(stages["shape"]).astype(np.float64)
@@ -102,8 +101,14 @@ def main():
         }
         for i, spectrum in enumerate(stages["spectra"]):
             expected[f"spectra{i}"] = numpy(spectrum)
-        report["same_input_stage_comparison"] = {k: metric(v, actual[k]) for k,v in expected.items()}
+        if args.rynthv_stages:
+            from compare_flat_capture import metric
+            actual = json.loads(args.rynthv_stages.read_text(encoding="utf-8"))
+            report["same_input_stage_comparison"] = {k: metric(v, actual[k]) for k,v in expected.items()}
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    if args.dump_stages:
+        np.savez_compressed(args.output_dir / "reference_stages.npz",
+                            **{k: np.asarray(v, dtype=np.float32) for k, v in expected.items()})
     for name, data in (("reference", periodic + aperiodic),
                        ("reference_periodic", periodic), ("reference_aperiodic", aperiodic)):
         wavfile.write(args.output_dir / (name + ".wav"), 48000, data)
