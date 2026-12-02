@@ -3,8 +3,8 @@
 The TrainSV repository's current main branch (`pyproject.toml` version 1.0.0)
 contains a differentiable NHV implementation in `opensv_train/vocoder.py`.
 It is an independent reference, not an official Synthesizer V Studio
-implementation. The separate TrainSV 1.3 (SV1) and 2.1 (SV2) sources have not
-yet been reviewed. Keep the supported model and family contracts separate.
+implementation. TrainSV 1.3.1's supplied partial source and regression descriptions have now
+been reviewed; the SV2 2.1 materials contain tests but not the SV2 implementations. Keep the supported model and family contracts separate.
 
 ## Confirmed comparisons
 
@@ -15,7 +15,7 @@ yet been reviewed. Keep the supported model and family contracts separate.
 | Range normalization | Clamp denominator to 1e-5 and result to target bounds | Add 1e-5 to denominator; clip ratio to [-1, 1] | Compare actual normalized activations before changing recovered behavior |
 | LF source | Binary voicing, cumulative phase, integer count normalization | Continuous source confidence, trapezoidal voiced phase, continuous count and Nyquist taper | Intentional/experimental differences; listening and same-input evidence required |
 | Final spectral overlap | Exactly one analysis window per acoustic frame | Last spectral response held for residual overlap | Boundary difference; check end-of-phrase samples |
-| Residual synthesis bank | Initial subband frames held and accumulated | Centered overlap-add | Check impulse and intermediate output on exact model |
+| Residual analysis/synthesis bank | Analysis begins at -33; initial synthesis impulses held at zero | Legacy 13-child program uses the reference boundary; positional SV2 unchanged | Direct convolution tests added; matching-model capture still required |
 | Native SV2 positional condition | Not present in this main-branch 13-child reference | Supports positional GRU child where present | Requires the separate SV2 reference |
 | Root noise gain / sample-domain normalizer | Not applied by this reference | Parsed, not applied | No verified semantics; do not apply arbitrary gain |
 
@@ -47,3 +47,33 @@ Metrics are diagnostic, not a perceptual or bit-exact equivalence claim.
 Always compare the same model weights, frame clock, calibration, and inputs.
 Do not commit voice files, intermediate acoustic frames, or private recordings
 to the repository.
+
+## TrainSV 1.3.1 capture comparison
+
+The provided `tests1.3.1/test_flat_vocoder.py` describes a native Flat
+capture for the SOLARIA/TSTS vocoder identifier
+`b0dbc93ad9636601a8a24425788a884e`. Keep the supplied NPZ files local.
+The capture has 160 physical frames, normalized features, shape logits,
+three 512-channel spectral heads, modulation parameters, and two PCM
+components plus their sum. The native test uses maximum absolute PCM error
+below 1e-5 and relative L2 below 2e-5 for CPU. These strict criteria are not
+yet achieved or verified by RynthV.
+
+```powershell
+python scripts/compare_flat_capture.py PATH_TO_LOCAL_CAPTURE.npz --inspect-only
+python scripts/compare_flat_capture.py PATH_TO_LOCAL_CAPTURE.npz --binary PATH_TO_RYNTHV_SYNTH.exe --voice MATCHING_VOICE --flat-models MODELS_DIR
+```
+
+Use `--strict` to fail on the reference CPU PCM thresholds. The script also
+compares the whole render with 17-frame chunks without shifting or
+normalizing their PCM. The native capture shape logits are converted to Rd
+for comparison with RynthV's source values. The intermediate parameter
+dump uses a separate full inference pass and does not measure chunked
+intermediate state. It is limited to 2048 frames.
+
+The supplied SV2 2.1 tests import `trainsv2.sv2_acoustic`,
+`trainsv2.sv2_encoder`, `trainsv2.sv2_pitch`, `trainsv2.vocoder`,
+`trainsv2.layers` and `trainsv2.sv2_train`. Those implementation files
+are the next useful reference; tests alone do not establish the native
+SV2 GRU computation. Do not extrapolate legacy source boundaries or
+fixed-point/activation behavior to the native positional program.
