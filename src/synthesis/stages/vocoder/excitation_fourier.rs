@@ -11,6 +11,7 @@ use crate::synthesis::voice::{Result, VoiceError};
 /// frequency.
 #[derive(Debug)]
 pub struct ChirpSynthesizer {
+    reference: bool,
     chirp: Vec<Complex>,
     input: Vec<Complex>,
     kernel: Vec<Complex>,
@@ -36,6 +37,7 @@ impl ChirpSynthesizer {
             *root = [cos as f32, sin as f32];
         }
         Ok(Self {
+            reference: crate::synthesis::execution::kernel() == crate::synthesis::inference::quantized::Kernel::NativeFixed,
             chirp: buffer(sample_count)?,
             input: buffer(fft_count)?,
             kernel: buffer(fft_count)?,
@@ -83,8 +85,14 @@ impl ChirpSynthesizer {
                 if !phase.is_finite() {
                     return Err(VoiceError::new("Excitation Fourier chirp angle overflows"));
                 }
-                let (sin, cos) = phase.sin_cos();
-                *chirp = [cos as f32, -(sin as f32)];
+                let (sin, cos) = if self.reference {
+                    let (sin, cos) = (phase as f32).sin_cos();
+                    (sin, cos)
+                } else {
+                    let (sin, cos) = phase.sin_cos();
+                    (sin as f32, cos as f32)
+                };
+                *chirp = [cos, -sin];
                 self.kernel[index] = *chirp;
                 if index != 0 {
                     self.kernel[fft_count - index] = *chirp;
