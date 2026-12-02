@@ -11,6 +11,8 @@ pub(super) struct PackedWeights {
     output_channels: usize,
     block_length: usize,
     values: PackedValues,
+    // Preserve tap order and original quantized codes for diagnostic execution.
+    native_taps: Option<Arc<[crate::synthesis::inference::affine::Affine]>>,
 }
 
 #[derive(Clone)]
@@ -75,12 +77,21 @@ impl PackedWeights {
             }
             PackedValues::Float(values.into())
         };
+        let native_taps = if taps.iter().any(|tap| tap.quantization().is_some()) {
+            Some(taps.iter().cloned().map(|tap| crate::synthesis::inference::affine::Affine::new(tap, None))
+                .collect::<Result<Vec<_>, _>>()?.into())
+        } else { None };
         Ok(Self {
+            native_taps,
             input_channels,
             output_channels,
             block_length,
             values,
         })
+    }
+
+    pub(super) fn native_taps(&self) -> Option<&[crate::synthesis::inference::affine::Affine]> {
+        self.native_taps.as_deref()
     }
 
     pub(super) fn input_channels(&self) -> usize {
