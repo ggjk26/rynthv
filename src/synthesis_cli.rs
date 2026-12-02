@@ -169,6 +169,26 @@ fn render_vocoder(
     let physical = Sequence::from_values(CHANNELS, values).map_err(|e| e.to_string())?;
     let mut stage = VocoderStage::prepare(voice.model("vocoder").map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?.calibrated(voice.family);
+    // Diagnostics run a separate full parameter pass; ordinary renders pay
+    // no additional inference or tensor storage cost.
+    let mut stage_dump = if args.dump_stages.is_some() {
+        if physical.frames > 2048 {
+            return Err("Stage diagnostics are limited to 2048 acoustic frames".into());
+        }
+        let p = stage.parameters(&physical, None, None).map_err(|e| e.to_string())?;
+        Some(json!({
+            "schema": 1,
+            "frames": physical.frames,
+            "normalized": p.normalized.values,
+            "rd": p.excitation.iter().map(|f| f.shape).collect::<Vec<_>>(),
+            "spectra0": p.spectra[0].values,
+            "spectra1": p.spectra[1].values,
+            "spectra2": p.spectra[2].values,
+            "modulation_parameters": p.harmonic_parameters.values,
+        }))
+    } else {
+        None
+    };
     let started = Instant::now();
     let (primary, secondary) = if let Some(chunk) = args.chunk_frames {
         let mut stream = stage.into_stream().map_err(|e| e.to_string())?;
@@ -198,6 +218,16 @@ fn render_vocoder(
     let mono: Vec<_> = primary.iter().zip(&secondary).map(|(&a, &b)| a+b).collect();
     if mono.iter().any(|x| !x.is_finite()) {
         return Err("Vocoder produced a non-finite sample".into());
+    }
+    if let (Some(path), Some(dump)) = (&args.dump_stages, &mut stage_dump) {
+        dump["periodic"] = json!(primary);
+        dump["aperiodic"] = json!(secondary);
+        dump["samples"] = json!(mono);
+        let bytes = serde_json::to_vec(dump).map_err(|e| e.to_string())?;
+        if bytes.len() > 96 * 1024 * 1024 {
+            return Err("Vocoder stage dump exceeds 96 MiB".into());
+        }
+        storage::atomic_write(path, &bytes)?;
     }
     let audio = RenderedAudio::new(SAMPLE_RATE, 0.0, ChannelLayout::Mono, mono)
         .map_err(|e| e.to_string())?;
