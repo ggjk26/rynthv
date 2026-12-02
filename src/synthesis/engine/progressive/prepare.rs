@@ -25,6 +25,11 @@ pub fn prepare(
     mut checkpoint: impl FnMut(RenderStage) -> Result<()>,
 ) -> Result<PreparedRender> {
     let phrase = score::prepare_owner(input, lexicon, voice.model("duration")?, voice.family)?;
+    // Precise rendering must not combine independently initialized neural
+    // states or reuse a PCM suffix whose upstream recurrent history changed.
+    // Exact completed-owner cache hits are still handled above this layer.
+    // Fixed14 remains the fast, approximate incremental preview path.
+    let base = base.filter(|_| input.kernel != crate::synthesis::inference::quantized::Kernel::Precise);
     let curves = base
         .map(|base| curve_edit::reuse(base, input, &phrase))
         .transpose()?
