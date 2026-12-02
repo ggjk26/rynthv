@@ -56,13 +56,12 @@ pub fn run(
         Ok(())
     }, |acoustic| {
         if let Some(path) = &args.dump_acoustic {
-            use rynthv::synthesis::voice::VoiceError;
             let bytes = serde_json::to_vec(&acoustic.values)
-                .map_err(|e| VoiceError::new(e.to_string()))?;
+                .map_err(|e| e.to_string())?;
             if bytes.len() > 16 * 1024 * 1024 {
-                return Err(VoiceError::new("Acoustic dump exceeds 16 MiB; use a shorter score"));
+                return Err("Acoustic dump exceeds 16 MiB; use a shorter score".into());
             }
-            rynthv::storage::atomic_write(path, &bytes).map_err(VoiceError::new)?;
+            rynthv::storage::atomic_write(path, &bytes)?;
         }
         Ok(())
     })
