@@ -36,6 +36,7 @@ contexts.
 Only the matching voice and model generation are imported; raw session data and
 model-condition values are not printed in the report.
 render-score: --dump-duration FILE (write the predicted and applied phone timeline)
+              --dump-acoustic FILE (write physical 72-channel frames for render-vocoder)
               --profile FILE (requires a build with --features synth-profile)
               --duration-identity U64 (explicit research conditioning;
               otherwise uses the saved RynthV context;
@@ -86,6 +87,7 @@ pub struct RenderArgs {
     pub wav: PathBuf,
     pub duration_identity: Option<u64>,
     pub dump_duration: Option<PathBuf>,
+    pub dump_acoustic: Option<PathBuf>,
     #[cfg(feature = "synth-profile")]
     pub profile: Option<PathBuf>,
 }
@@ -151,6 +153,7 @@ impl Args {
                         "--wav",
                         "--duration-identity",
                         "--dump-duration",
+                        "--dump-acoustic",
                         "--chunk-frames",
                         "--profile",
                     ]
@@ -253,6 +256,7 @@ impl Args {
                 ),
                 duration_identity,
                 dump_duration: values.remove("--dump-duration").map(PathBuf::from),
+                dump_acoustic: values.remove("--dump-acoustic").map(PathBuf::from),
                 #[cfg(feature = "synth-profile")]
                 profile,
             })
@@ -284,12 +288,12 @@ impl Args {
         };
         if let Some(render) = &render {
             let mut paths = std::collections::BTreeSet::new();
-            for path in [Some(&render.input), Some(&render.wav), render.dump_duration.as_ref(), output.as_ref()]
+            for path in [Some(&render.input), Some(&render.wav), render.dump_duration.as_ref(), render.dump_acoustic.as_ref(), output.as_ref()]
                 .into_iter().flatten()
             {
                 let path = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))
                     .map_err(|error| error.to_string())?;
-                if !paths.insert(path) { return Err("Input, WAV, duration dump, and report must be different files".into()); }
+                if !paths.insert(path) { return Err("Input, WAV, diagnostic dumps, and report must be different files".into()); }
             }
         }
         if !values.is_empty() {
