@@ -28,7 +28,9 @@ impl Default for VocalEffects {
     fn default() -> Self {
         Self {
             room: 0.0,
-            de_ess_db: 3.0,
+            // New tracks and imported scores should reproduce the model's
+            // dry voice, not silently apply a mastering effect.
+            de_ess_db: 0.0,
             eq_enabled: false,
             eq: [
                 EqBand {
@@ -251,5 +253,20 @@ mod unison_tests {
             let sum: f32 = (0..usize::from(count)).map(|i| settings.placement(i).2).sum();
             assert!((sum - 1.0).abs() < 1e-6);
         }
+    }
+}
+
+#[cfg(test)]
+mod dry_effect_tests {
+    use super::*;
+
+    #[test]
+    fn absent_effect_settings_are_dry_but_explicit_deessing_is_preserved() {
+        assert!(!VocalEffects::default().active());
+        let missing: VocalEffects = serde_json::from_str("{}").unwrap();
+        assert!(!missing.active());
+        let saved: VocalEffects = serde_json::from_str(r#"{"deEssDb":3.0}"#).unwrap();
+        assert_eq!(saved.de_ess_db, 3.0);
+        assert!(saved.active());
     }
 }
