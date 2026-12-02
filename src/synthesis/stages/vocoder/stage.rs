@@ -39,7 +39,8 @@ pub struct VocoderParameters {
 }
 
 impl<'a> VocoderStage<'a> {
-    pub(crate) fn calibrated(mut self, family: crate::synthesis::voice::VoiceFamily) -> Self {
+    /// Apply the process calibration and the voice family's conditioning contract.
+    pub fn calibrated(mut self, family: crate::synthesis::voice::VoiceFamily) -> Self {
         self.calibration = Calibration::for_family(family);
         self.binary_voicing_condition = family != crate::synthesis::voice::VoiceFamily::Sv2;
         self
