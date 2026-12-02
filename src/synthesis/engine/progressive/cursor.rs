@@ -42,15 +42,21 @@ impl PreparedRender {
         voice: &'tree PreparedVoice,
         seconds: f64,
     ) -> Result<Option<Cursor<'network, 'tree>>> {
-        let Some(plan) = self.pcm.start_plan(seconds) else {
+        let precise = crate::synthesis::execution::kernel()
+            == crate::synthesis::inference::quantized::Kernel::Precise;
+        // A fresh precise cursor starts at the real phrase origin, not at
+        // an arbitrary playhead block with zeroed GRU and oscillator state.
+        let demand = if precise { self.acoustic.prepared.phrase.start_seconds } else { seconds };
+        let Some(plan) = self.pcm.start_plan(demand) else {
             return Ok(None);
         };
         let started = Instant::now();
         let prepared = &self.acoustic.prepared;
         let phrase = &prepared.phrase;
-        let requested_frame = ((plan.requested_seconds - phrase.start_seconds) / FRAME_SECONDS)
-            .floor()
-            .max(0.0) as usize;
+        let requested_frame = if precise { 0 } else {
+            ((plan.requested_seconds - phrase.start_seconds) / FRAME_SECONDS)
+                .floor().max(0.0) as usize
+        };
         if self.timbre_frames.get().is_none() {
             let frames = network.prepare_frames(&self.acoustic, voice)?;
             let _ = self.timbre_frames.set(frames);
