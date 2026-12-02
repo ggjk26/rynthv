@@ -59,6 +59,8 @@ pub struct DenseMatrix {
     columns: usize,
     weights: Weights,
     quantization: Option<Quantization>,
+    // Keep original 16-bit codes for the opt-in native arithmetic path.
+    native_i16: Option<(Arc<[i16]>, Arc<[f32]>)>,
 }
 
 #[derive(Clone)]
@@ -83,6 +85,7 @@ impl DenseMatrix {
             columns,
             weights: Weights::Float(values),
             quantization: None,
+            native_i16: None,
         })
     }
 
@@ -114,6 +117,7 @@ impl DenseMatrix {
         {
             return Err(MatrixError::InvalidScale);
         }
+        let mut native_i16 = None;
         let weights = if bits == 8 {
             let mut packed = vec![0_i8; count];
             for output in 0..rows {
@@ -127,20 +131,24 @@ impl DenseMatrix {
             }
         } else {
             let mut decoded = vec![0.0; count];
+            let mut codes = vec![0_i16; count];
             for (output, &scale) in scales.iter().enumerate() {
                 let factor = scale * divisor;
                 for input in 0..columns {
                     let index = (input * rows + output) * bytes;
-                    let signed = i16::from_le_bytes([values[index], values[index + 1]]) as f32;
-                    decoded[output * columns + input] = signed * factor;
+                    let signed = i16::from_le_bytes([values[index], values[index + 1]]);
+                    codes[output * columns + input] = signed;
+                    decoded[output * columns + input] = f32::from(signed) * factor;
                 }
             }
+            native_i16 = Some((codes.into(), scales.to_vec().into()));
             Weights::Float(decoded.into())
         };
         Ok(Self {
             rows,
             columns,
             weights,
+            native_i16,
             quantization: Some(Quantization {
                 bits,
                 input_exponent,
@@ -166,6 +174,12 @@ impl DenseMatrix {
         };
         let start = output * self.columns;
         Some((&values[start..start + self.columns], scales[output]))
+    }
+
+    pub(super) fn native_i16_row(&self, output: usize) -> Option<(&[i16], f32)> {
+        let (codes, scales) = self.native_i16.as_ref()?;
+        let start = output * self.columns;
+        Some((&codes[start..start + self.columns], scales[output]))
     }
 
     pub(super) fn float_weights(&self) -> Option<&[f32]> {
