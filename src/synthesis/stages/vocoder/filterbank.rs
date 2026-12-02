@@ -56,6 +56,7 @@ impl Kernels {
 #[derive(Clone)]
 pub struct AnalysisBank {
     kernels: Kernels,
+    native_boundary: bool,
     pending: Vec<f32>,
     finished: bool,
 }
@@ -66,14 +67,22 @@ impl AnalysisBank {
         let _profile = crate::synthesis::profiling::span("vocoder.filterbank.analysis.prepare");
         Ok(Self {
             kernels: Kernels::prepare(tree, index, ANALYSIS_TYPE_ID)?,
+            native_boundary: false,
             pending: vec![0.0; HALF_TAPS],
             finished: false,
         })
     }
 
+    /// Flat NHV reference uses first source index -33 (65 taps, 8 bands).
+    pub(crate) fn with_native_boundary(mut self) -> Self {
+        self.native_boundary = true;
+        self.reset();
+        self
+    }
+
     pub fn reset(&mut self) {
         self.pending.clear();
-        self.pending.resize(HALF_TAPS, 0.0);
+        self.pending.resize(HALF_TAPS + usize::from(self.native_boundary), 0.0);
         self.finished = false;
     }
 
@@ -84,7 +93,7 @@ impl AnalysisBank {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("vocoder.filterbank.analysis.process");
         validate_input(self.finished, samples)?;
-        let padding = if end { HALF_TAPS } else { 0 };
+        let padding = if end { HALF_TAPS - usize::from(self.native_boundary) } else { 0 };
         let additional = samples
             .len()
             .checked_add(padding)
@@ -125,6 +134,7 @@ impl AnalysisBank {
 #[derive(Clone)]
 pub struct SynthesisBank {
     kernels: Kernels,
+    native_boundary: bool,
     pending: Vec<f32>,
     /// Sample position of the next input impulse relative to `pending[0]`.
     advance: usize,
@@ -139,6 +149,7 @@ impl SynthesisBank {
         let _profile = crate::synthesis::profiling::span("vocoder.filterbank.synthesis.prepare");
         Ok(Self {
             kernels: Kernels::prepare(tree, index, SYNTHESIS_TYPE_ID)?,
+            native_boundary: false,
             pending: vec![0.0; TAPS - BANDS],
             advance: 0,
             skip: HALF_TAPS,
@@ -146,9 +157,16 @@ impl SynthesisBank {
         })
     }
 
+    /// Flat NHV places initial subband impulses at max(n*8-32, 0).
+    pub(crate) fn with_native_boundary(mut self) -> Self {
+        self.native_boundary = true;
+        self.reset();
+        self
+    }
+
     pub fn reset(&mut self) {
         self.pending.clear();
-        self.pending.resize(TAPS - BANDS, 0.0);
+        self.pending.resize(TAPS - BANDS + if self.native_boundary { HALF_TAPS } else { 0 }, 0.0);
         self.advance = 0;
         self.skip = HALF_TAPS;
         self.finished = false;
@@ -176,6 +194,7 @@ impl SynthesisBank {
                 checkpoint()?;
             }
             let start = self.advance + frame * BANDS;
+            let start = if self.native_boundary { start.max(self.skip) } else { start };
             for (tap, weights) in self.kernels.0.as_chunks::<BANDS>().0.iter().enumerate() {
                 let target = &mut self.pending[start + tap];
                 for (&value, &weight) in input.iter().zip(weights) {
@@ -226,4 +245,67 @@ fn zeroes(length: usize) -> Result<Vec<f32>> {
         .map_err(|_| VoiceError::new("Could not allocate vocoder filter output"))?;
     values.resize(length, 0.0);
     Ok(values)
+}
+
+#[cfg(test)]
+mod native_boundary_tests {
+    use super::*;
+
+    fn kernels() -> Kernels {
+        let weights: Vec<_> = (0..TAPS * BANDS)
+            .map(|i| ((i as f32 * 0.17).sin()) * 0.01).collect();
+        Kernels(weights.into())
+    }
+
+    #[test]
+    fn native_analysis_uses_one_sample_earlier_window_and_streams_exactly() {
+        let mut bank = AnalysisBank {
+            kernels: kernels(), native_boundary: false, pending: vec![], finished: false,
+        }.with_native_boundary();
+        let input: Vec<_> = (0..240).map(|i| (i as f32 * 0.1).sin()).collect();
+        let expected: Vec<f32> = (0..30).flat_map(|n| (0..BANDS).map(move |b| (n,b)))
+            .map(|(n,b)| (0..TAPS).map(|k| {
+                let pos = (n * BANDS + k) as isize - 33;
+                if pos < 0 || pos >= input.len() as isize { 0.0 } else {
+                    input[pos as usize] * bank.kernels.0[k*BANDS+b]
+                }
+            }).sum()).collect();
+        let full = bank.process(&input, true).unwrap();
+        assert_eq!(full, expected);
+        bank.reset();
+        let mut split = Vec::new();
+        for chunk in input.chunks(17) {
+            split.extend(bank.process(chunk, false).unwrap());
+        }
+        split.extend(bank.process(&[], true).unwrap());
+        assert_eq!(split, full);
+    }
+
+    #[test]
+    fn native_synthesis_holds_initial_impulses_at_zero_across_batches() {
+        let mut bank = SynthesisBank {
+            kernels: kernels(), native_boundary: false, pending: vec![],
+            advance: 0, skip: 0, finished: false,
+        }.with_native_boundary();
+        let input: Vec<_> = (0..240).map(|i| (i as f32 * 0.13).sin()).collect();
+        let mut expected = vec![0.0_f32; input.len()];
+        for (n, frame) in input.chunks_exact(BANDS).enumerate() {
+            let start = (n * BANDS).saturating_sub(HALF_TAPS);
+            for k in 0..TAPS {
+                if start+k >= expected.len() { break; }
+                for (b, &value) in frame.iter().enumerate() {
+                    expected[start+k] += value * bank.kernels.0[k*BANDS+b];
+                }
+            }
+        }
+        let full = bank.process(&input, true).unwrap();
+        assert_eq!(full, expected);
+        bank.reset();
+        let mut split = Vec::new();
+        for chunk in input.chunks(BANDS) {
+            split.extend(bank.process(chunk, false).unwrap());
+        }
+        split.extend(bank.process(&[], true).unwrap());
+        assert_eq!(split, full);
+    }
 }
