@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Run a local TrainSV NHV reference on RynthV's pre-vocoder feature dump.
+
+This adapter targets the opensv_train.vocoder.Vocoder API in TrainSV main.
+It does not claim equivalence to TrainSV 1.3/2.1 or Synthesizer V Studio.
+Use a vocoder DNNI from your own authorized voice resources, matching the
+RynthV voice exactly. No weights, features or audio are uploaded.
+"""
+import argparse
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+from scipy.io import wavfile
+
+from compare_vocal_timbre import compare, read_audio
+
+
+def stats(x):
+    x = np.asarray(x, dtype=np.float64)
+    if not x.size or not np.isfinite(x).all():
+        raise ValueError("Empty or non-finite reference result")
+    return {"shape": list(x.shape), "rms": float(np.sqrt(np.mean(x*x))),
+            "peak": float(np.max(np.abs(x)))}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--trainsv", type=Path, required=True, help="Local TrainSV source checkout")
+    p.add_argument("--model", type=Path, required=True, help="Matching supported vocoder DNNI")
+    p.add_argument("--frames", type=Path, required=True, help="RynthV --dump-acoustic JSON")
+    p.add_argument("--output-dir", type=Path, required=True)
+    p.add_argument("--rynthv-wav", type=Path, help="RynthV render-vocoder result, not cropped score WAV")
+    p.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
+    args = p.parse_args()
+    if not (args.trainsv / "opensv_train" / "vocoder.py").is_file():
+        p.error("--trainsv must contain the opensv_train package with vocoder.py")
+    if args.frames.stat().st_size > 16 * 1024 * 1024:
+        p.error("Acoustic dump exceeds 16 MiB")
+    values = np.asarray(json.loads(args.frames.read_text(encoding="utf-8")), dtype=np.float32)
+    if values.ndim != 1 or not values.size or values.size % 72 or not np.isfinite(values).all():
+        p.error("Expected a flat nonempty finite 72-channel acoustic array")
+    values = values.reshape(-1, 72)
+    if np.any(values[:, 1] <= 0):
+        p.error("Physical F0 must be positive")
+    sys.path.insert(0, str(args.trainsv.resolve()))
+    import torch
+    from opensv_train.dnni import DnniFile
+    from opensv_train.vocoder import Vocoder
+    torch.set_float32_matmul_precision("highest")
+    if args.device == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+    model = Vocoder(DnniFile.load(args.model)).to(args.device).eval()
+    if model.sample_rate != 48000 or model.hop != 240:
+        raise ValueError("Reference must use the same 48 kHz / 240-sample frame clock")
+    with torch.inference_mode():
+        out = model(torch.from_numpy(values).to(args.device),
+                    source_gradient=False, deterministic_noise=True)
+    # The main-branch dataclass names are checked explicitly, rather than
+    # silently treating an unsupported version as an equivalent reference.
+    stages = out.stages
+    periodic, aperiodic = (x.detach().cpu().numpy().reshape(-1).astype(np.float32)
+                           for x in (out.periodic, out.aperiodic))
+    if periodic.size != len(values) * 240 or aperiodic.size != periodic.size:
+        raise ValueError("TrainSV output does not match the common acoustic frame clock")
+    report = {"scope": "TrainSV NHV reference, not official-engine equivalence",
+              "acoustic_frames": len(values), "sample_rate": 48000,
+              "periodic": stats(periodic), "aperiodic": stats(aperiodic),
+              "combined": stats(periodic + aperiodic),
+              "stages": {name: stats(stages[name].detach().cpu().numpy())
+                         for name in ("normalized", "shape", "excitation", "modulation", "residual")}}
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    for name, data in (("reference", periodic + aperiodic),
+                       ("reference_periodic", periodic), ("reference_aperiodic", aperiodic)):
+        wavfile.write(args.output_dir / (name + ".wav"), 48000, data)
+    if args.rynthv_wav:
+        report["waveform_comparison"] = compare(
+            read_audio(args.output_dir / "reference.wav"), read_audio(args.rynthv_wav))
+    (args.output_dir / "report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
