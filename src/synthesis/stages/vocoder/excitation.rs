@@ -129,9 +129,10 @@ impl Excitation {
                 return Err(VoiceError::new("Invalid vocoder excitation frame"));
             }
         }
+        let flush_tail = final_batch && (!self.priming || !frames.is_empty());
         let output_frames = frames
             .len()
-            .checked_add(usize::from(final_batch))
+            .checked_add(usize::from(flush_tail))
             .and_then(|count| count.checked_sub(usize::from(self.priming && !frames.is_empty())))
             .ok_or_else(|| VoiceError::new("Vocoder excitation frame count overflow"))?;
         let sample_count = output_frames
@@ -181,7 +182,7 @@ impl Excitation {
             phase_cycles.push(phase);
             priming = false;
         }
-        if final_batch {
+        if flush_tail {
             samples.extend_from_slice(&overlap[self.hop..]);
         }
         if samples.iter().any(|sample| !sample.is_finite()) {
@@ -209,7 +210,9 @@ impl Excitation {
         } else {
             0
         };
-        let count = count.min(self.hop * 2);
+        // Bin zero is DC; the transform accepts indices 0..length.
+        // Do not normalize against a harmonic that cannot be synthesized.
+        let count = count.min(self.hop * 2 - 1);
         self.waveform.fill(0.0);
         if count == 0 {
             return Ok(());
@@ -233,7 +236,7 @@ impl Excitation {
         }
         let phase_reference = -self.phases[0];
         let fraction = phase.fract() as f32;
-        let normalization = limit.min((self.hop * 2) as f32);
+        let normalization = limit.min((self.hop * 2 - 1) as f32);
         for harmonic in 1..=count {
             let edge = nyquist_gain(harmonic as f32 / limit);
             let amplitude = (((self.amplitudes[harmonic - 1] / normalization) / frame.f0_hz)
@@ -277,6 +280,39 @@ fn advance_phase(previous: &mut Option<f64>, phase: f64, cycles: f64, voicing: f
 #[cfg(test)]
 mod phase_tests {
     use super::*;
+
+    #[test]
+    fn empty_source_flush_does_not_invent_audio() {
+        let mut source = Excitation::new(240, 0.005, 1.0).unwrap();
+        let batch = source.process(&[], true).unwrap();
+        assert!(batch.samples.is_empty());
+        assert!(batch.phase_cycles.is_empty());
+        source.reset();
+        assert!(source.process(&[], false).unwrap().samples.is_empty());
+    }
+
+    #[test]
+    fn glides_and_voicing_transitions_are_chunk_invariant() {
+        let frames: Vec<_> = (0..37).map(|i| ExcitationFrame {
+            f0_hz: 180.0 + 5.0 * i as f32,
+            shape: 0.7 + 0.02 * i as f32,
+            voicing: if (12..17).contains(&i) { 0.0 } else if i == 17 { 0.4 } else { 1.0 },
+        }).collect();
+        let mut source = Excitation::new(240, 0.005, 1.0).unwrap();
+        let expected = source.process(&frames, true).unwrap();
+        assert_eq!(expected.samples.len(), frames.len() * 240);
+        source.reset();
+        let mut samples = Vec::new();
+        let mut phases = Vec::new();
+        for chunk in frames.chunks(7) {
+            let actual = source.process(chunk, false).unwrap();
+            samples.extend(actual.samples);
+            phases.extend(actual.phase_cycles);
+        }
+        samples.extend(source.process(&[], true).unwrap().samples);
+        assert_eq!(samples, expected.samples);
+        assert_eq!(phases, expected.phase_cycles);
+    }
 
     #[test]
     fn voiced_glide_integrates_both_frequency_endpoints() {
