@@ -3,10 +3,12 @@
 //! embedding operate on different inputs and at different rates.
 use super::{
     features::{assemble_normalized_acoustics, insert_vocoder_pitch, pitch_embedding},
-    TimbreOutput,
+    TimbreOutput, TimbreRequest, TimbreStyles, PreparedTimbreFeatures,
+    records::{AcousticPhone, RecordsConfig, RecordsInput},
 };
 use crate::synthesis::{
     inference::{ModelRuntime, Sequence},
+    stages::f0::{TimedPhone, frontend::{FrontendNote, NoteFrontend, NoteFeatures}, features::{FeatureNetwork, FeatureInputs, FrameFeatureInputs, FeatureRows}},
     voice::{PreparedTree, PreparedModule, Result, VoiceError},
 };
 
@@ -49,6 +51,8 @@ pub struct LegacyTimbreNetwork<'a> {
     pub pitch_width: usize,
     embedding_width: usize,
     embedding_scale: f32,
+    feature_network: FeatureNetwork<'a>,
+    styles: TimbreStyles,
 }
 
 impl<'a> LegacyTimbreNetwork<'a> {
@@ -93,8 +97,117 @@ impl<'a> LegacyTimbreNetwork<'a> {
         if tree.range_normalizer(children[3])?.channels() != 71 {
             return Err(VoiceError::new("Acoustic A needs a 71-channel output normalizer"));
         }
+        let feature_network = FeatureNetwork::prepare(tree, children[7])?;
+        let styles = TimbreStyles::prepare(tree, children[1])?;
+        let config = feature_network.configuration();
+        let identity = tree.tensor(children[4])?.vector()
+            .ok_or_else(|| VoiceError::new("Acoustic A identity is not a vector"))?;
+        if config.style_channels != identity.len() || config.style_channels == 0
+            || config.condition_channels != styles.neutral.len()
+            || config.condition_channels == 0 {
+            return Err(VoiceError::new("Acoustic A identity or timbre conditioning width mismatch"));
+        }
+        NoteFrontend::prepare(tree, children[0])?;
         Ok(Self { tree, children, prior, sampler, first_noise_width, second_noise_width,
-            pitch_width, embedding_width, embedding_scale })
+            pitch_width, embedding_width, embedding_scale, feature_network, styles })
+    }
+
+    /// Detect the architecture by its model root, not the voice label.
+    pub fn matches(tree: &PreparedTree) -> Result<bool> {
+        Ok(tree.node(tree.root_index())?.type_id == LEGACY_TIMBRE_ROOT_TYPE_ID)
+    }
+
+    fn note_rows(&self, notes: &[FrontendNote]) -> Result<(NoteFeatures, Vec<f32>, Vec<f32>)> {
+        let frontend = NoteFrontend::prepare(self.tree,self.children[0])?;
+        let encoded = frontend.encode(notes)?;
+        let mut normalized = vec![0.0;encoded.values.len()];
+        self.tree.range_normalizer(frontend.normalizer_node)?
+            .normalize(&encoded.values,&mut normalized,true)
+            .map_err(|e| VoiceError::new(e.to_string()))?;
+        let identity = self.tree.tensor(self.children[4])?.vector()
+            .ok_or_else(|| VoiceError::new("Acoustic A identity is not a vector"))?;
+        Ok((encoded, normalized, identity.repeat(notes.len())))
+    }
+
+    pub fn prepare_features(&self, notes: &[FrontendNote], phones: &[TimedPhone]) -> Result<PreparedTimbreFeatures> {
+        let (encoded, normalized, identity) = self.note_rows(notes)?;
+        let mut phone_ids = Vec::with_capacity(phones.len());
+        let mut language_ids = Vec::with_capacity(phones.len());
+        let mut owners = Vec::with_capacity(phones.len());
+        let mut total = 0_usize;
+        let mut last = 0;
+        for phone in phones {
+            if phone.note_index >= notes.len() || phone.note_index < last {
+                return Err(VoiceError::new("Acoustic A phone ownership is invalid"));
+            }
+            last = phone.note_index;
+            total = total.checked_add(phone.frames).ok_or_else(|| VoiceError::new("Acoustic A frame count overflow"))?;
+            let resolved = self.tree.resolve_phone(&phone.language,&phone.token)?;
+            phone_ids.push(resolved.unified_phone_index);
+            language_ids.push(resolved.language_index);
+            owners.push(phone.note_index);
+        }
+        if total != encoded.frame_positions.len() {
+            return Err(VoiceError::new("Acoustic A phone and note timelines differ"));
+        }
+        self.feature_network.encode(&FeatureInputs {
+            notes: &normalized, style: Some(&identity), phone_to_note: &owners,
+            phone_ids: &phone_ids, language_ids: &language_ids,
+        })
+    }
+
+    /// The first implementation always evaluates a complete owner. Callers
+    /// may publish slices, but must not restart the two U-Nets at a seek.
+    pub fn render_prepared(&self, request: &TimbreRequest<'_>, features: &PreparedTimbreFeatures) -> Result<TimbreOutput> {
+        if request.notes.len() != request.note_modulation.len()
+            || request.phone_impulses.is_some_and(|v| v.len() != request.phones.len())
+            || features.note_count != request.notes.len() || features.phone_count != request.phones.len() {
+            return Err(VoiceError::new("Acoustic A prepared feature counts differ from request"));
+        }
+        let (note_rows,normalized,identity) = self.note_rows(request.notes)?;
+        let frames = request.midi_pitch.len();
+        if note_rows.frame_positions.len() != frames
+            || request.note_modulation.iter().zip(&note_rows.frame_counts).any(|(n,&count)| n.frames != count) {
+            return Err(VoiceError::new("Acoustic A note and F0 timelines differ"));
+        }
+        let positions: Vec<_> = (0..frames).collect();
+        let timbre = self.styles.sample_frames(request.primary_style_weights,frames,&positions)?;
+        let pronunciation = self.styles.sample_frames(request.secondary_style_weights,frames,&positions)?;
+        let convert = |values: &[usize]| -> Result<Vec<u32>> {
+            values.iter().map(|&v| u32::try_from(v).map_err(|_| VoiceError::new("Acoustic A frame index overflow"))).collect()
+        };
+        let note_durations = convert(&note_rows.frame_counts)?;
+        let note_positions = convert(&note_rows.frame_positions)?;
+        let phone_counts: Vec<_> = request.phones.iter().map(|p| p.frames).collect();
+        let phone_durations = convert(&phone_counts)?;
+        let expanded = self.feature_network.expand_encoding(&FrameFeatureInputs {
+            notes: &normalized, style: Some(&identity), encoding: features,
+            note_durations: &note_durations, note_positions: &note_positions, phone_durations: &phone_durations,
+        },Some(FeatureRows { rows: frames, width: timbre.channels, values: &timbre.values }))?;
+        let frame_features = self.feature_network.project_main(&expanded)?;
+        let acoustic_phones: Vec<_> = request.phones.iter().enumerate().map(|(i,p)| AcousticPhone {
+            token: &p.token, frames: p.frames, impulse: request.phone_impulses.and_then(|values| values[i]),
+        }).collect();
+        let config = RecordsConfig { stride: 1, ppg_width: self.first_noise_width,
+            timbre_width: self.second_noise_width, ..RecordsConfig::default() };
+        let records = config.prepare(RecordsInput {
+            phones: &acoustic_phones, notes: request.note_modulation, midi_pitch: request.midi_pitch,
+            controls: request.frame_controls, requested_frame: 0,
+        })?;
+        let frontend = NoteFrontend::prepare(self.tree,self.children[0])?;
+        let normalizer = self.tree.range_normalizer(frontend.pitch_normalizer_node)?;
+        let pitch = records.frames.iter().map(|f| normalizer.normalize_scalar(1,f.clamped_midi,true)
+            .map_err(|e| VoiceError::new(e.to_string()))).collect::<Result<Vec<_>>>()?;
+        let hz = records.frames.iter().map(|f| f.raw_hz).collect::<Vec<_>>();
+        let impulses = records.frames.iter().map(|f| f.impulse).collect::<Vec<_>>();
+        let controls = Sequence::from_values(2,records.frames.iter().flat_map(|f| f.scalars).collect())?;
+        let first_noise = Sequence::from_values(self.first_noise_width,records.ppg_noise)?;
+        let second_noise = Sequence::from_values(self.second_noise_width,records.timbre_noise)?;
+        self.execute_full(LegacyTimbreConditions {
+            frame_features: &frame_features, normalized_pitch: &pitch, phone_impulse: &impulses,
+            pitch_hz: &hz, controls: &controls, first_noise: &first_noise, second_noise: &second_noise,
+            pronunciation: &pronunciation,
+        })
     }
 
     /// Independent, complete sequence. Use the existing checked runtime to
@@ -160,10 +273,7 @@ impl<'a> LegacyTimbreNetwork<'a> {
         let acoustics = Sequence::from_values(72,insert_vocoder_pitch(&decoded,input.pitch_hz)?)?;
         // Legacy metadata is part of the prior. Do not fabricate a
         // two-channel vocoder metadata output when its width is different.
-        let controls = if metadata.channels == 2 && metadata.frames == frames {
-            Some(metadata)
-        } else { None };
-        Ok(TimbreOutput { first_frame: 0, acoustics, controls })
+        Ok(TimbreOutput { first_frame: 0, acoustics, controls: None })
     }
 }
 
