@@ -68,7 +68,7 @@ impl GainFilter {
             .collect();
         Ok(Self {
             factors: Arc::clone(factors),
-            reference: crate::synthesis::execution::kernel() == crate::synthesis::inference::quantized::Kernel::NativeFixed,
+            reference: crate::synthesis::execution::reference_dsp(),
             hop,
             effective_sample_rate,
             window,
