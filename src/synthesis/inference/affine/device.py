@@ -1,6 +1,10 @@
 # Private little-endian FP32 pipe. The first reply follows a real device test.
-import struct
 import sys
+# -E leaves the selected interpreter's ordinary and user-site packages
+# visible. Exclude the implicit project-directory path from -c before
+# importing worker dependencies; do not override the user's environment.
+sys.path[:] = [path for path in sys.path if path]
+import struct
 from collections import OrderedDict
 
 source, sink = sys.stdin.buffer, sys.stdout.buffer
@@ -14,17 +18,53 @@ def message(tag, value):
 
 
 def run():
-    import torch
+    try:
+        import torch
+    except ModuleNotFoundError as error:
+        if error.name == "torch":
+            import site
+            raise RuntimeError(
+                f"Torch is not installed for this interpreter; "
+                f"user-site enabled={site.ENABLE_USER_SITE}, path={site.getusersitepackages()}"
+            ) from error
+        raise RuntimeError(f"Torch dependency missing: {error}") from error
+    except (ImportError, OSError) as error:
+        raise RuntimeError(f"Torch import/DLL load failed: {error}") from error
+
+    try:
+        import numpy
+    except ImportError as error:
+        raise RuntimeError(f"NumPy import failed: {error}") from error
+
     # Avoid reduced-precision matmul policies on quality-first inference.
     torch.set_float32_matmul_precision("highest")
     if sys.argv[1] == "cuda":
+        if torch.version.cuda is None:
+            raise RuntimeError(
+                f"PyTorch {torch.__version__} is not a CUDA build "
+                "(torch.version.cuda is None); select a CUDA-enabled PyTorch environment"
+            )
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                f"PyTorch {torch.__version__} (CUDA {torch.version.cuda}) imported, "
+                "but CUDA is unavailable; check NVIDIA driver and device access"
+            )
         device = torch.device("cuda")
         torch.backends.cuda.matmul.allow_tf32 = False
         name = torch.cuda.get_device_name(device)
-    else:
-        import torch_directml
+    elif sys.argv[1] == "directml":
+        try:
+            import torch_directml
+        except ImportError as error:
+            raise RuntimeError(f"torch-directml import failed: {error}") from error
         device = torch_directml.device()
         name = str(device)
+    else:
+        raise ValueError(f"Unsupported backend {sys.argv[1]}")
+    name = (
+        f"{name} | PyTorch {torch.__version__} | Python "
+        f"{sys.version.split()[0]} ({sys.executable})"
+    )
 
     def tensor(rows, cols):
         raw = bytearray(rows * cols * 4)
@@ -73,4 +113,4 @@ def run():
 try:
     run()
 except Exception as error:
-    message(2, f"{type(error).__name__}: {error}")
+    message(2, f"Python {sys.version.split()[0]} ({sys.executable}): {type(error).__name__}: {error}")
