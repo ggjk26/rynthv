@@ -191,22 +191,24 @@ impl SpectralControlFilter {
 // coloration when Breathiness and Voicing are held constant. Preserve
 // exact muting and the fully active high-frequency endpoint.
 fn secondary_spectral_gain(primary: f32, secondary: f32, frequency: f32) -> f32 {
-    if primary == 0.0 || secondary == 0.0 || primary == secondary {
+    if secondary == 0.0 || primary == secondary {
         return secondary;
     }
-    let ratio = f64::from(secondary) / f64::from(primary);
+    // Fade out the coloration as the primary source disappears; a
+    // breath-only sound must not inherit an arbitrary gain discontinuity.
+    let primary = f64::from(primary);
+    let secondary = f64::from(secondary);
+    let reference = primary.max(secondary * 0.25);
+    let ratio = secondary / reference;
     let amount = ratio.log2().abs().min(1.0);
     let ramp = if ratio >= 1.0 {
         ((frequency - 500.0) / 1500.0).clamp(0.0, 1.0)
     } else {
         ((frequency - 3000.0) / 4000.0).clamp(0.0, 1.0)
     };
-    let weight = 1.0 - (1.0 - f64::from(ramp)) * 0.3 * amount;
-    if ratio < 1.0 {
-        (f64::from(primary) * (1.0 - weight) + f64::from(secondary) * weight) as f32
-    } else {
-        (f64::from(primary) * ratio.powf(weight)) as f32
-    }
+    let presence = (primary / (secondary * 0.25)).min(1.0);
+    let weight = 1.0 - (1.0 - f64::from(ramp)) * 0.3 * amount * presence;
+    (reference * ratio.powf(weight)) as f32
 }
 
 fn smooth_activation(distance: f32, width: f32) -> f32 {
@@ -283,6 +285,8 @@ mod tests {
         assert_eq!(secondary_spectral_gain(0.0, 0.5, 0.0), 0.5);
         assert_eq!(secondary_spectral_gain(0.5, 0.5, 0.0), 0.5);
         assert_eq!(secondary_spectral_gain(1.0, 0.5, 24000.0), 0.5);
+        assert!(secondary_spectral_gain(1.0, 1e-9, 0.0) < 1e-5);
+        assert!((secondary_spectral_gain(1e-9, 0.5, 0.0) - 0.5).abs() < 1e-6);
     }
 
     #[test]
