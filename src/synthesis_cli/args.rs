@@ -6,7 +6,7 @@ use super::context::ContextImport;
 pub const HELP: &str = r#"RynthV synthesis tools
 
   rynthv-synth render-score --input SCORE.json --wav OUTPUT.wav [OPTIONS]
-  rynthv-synth render-vocoder --input FRAMES.json --wav OUTPUT.wav [--chunk-frames N] [--dump-stages FILE] [OPTIONS]
+  rynthv-synth render-vocoder --input FRAMES.json --wav OUTPUT.wav [--chunk-frames N] [--dump-stages FILE] [--quantization float|native] [OPTIONS]
   rynthv-synth inspect-voice [OPTIONS]
   rynthv-synth prepare-voice [OPTIONS]
   rynthv-synth import-context --context-file CONTEXT.json [OPTIONS]
@@ -82,6 +82,7 @@ pub struct VocoderArgs {
     pub wav: PathBuf,
     pub chunk_frames: Option<usize>,
     pub dump_stages: Option<PathBuf>,
+    pub native_fixedpoint: bool,
 }
 
 pub struct RenderArgs {
@@ -158,6 +159,7 @@ impl Args {
                         "--dump-acoustic",
                         "--chunk-frames",
                         "--dump-stages",
+                        "--quantization",
                         "--profile",
                     ]
                     .contains(key)
@@ -278,6 +280,14 @@ impl Args {
             let wav = PathBuf::from(values.remove("--wav")
                 .ok_or("render-vocoder requires --wav FILE")?);
             let dump_stages = values.remove("--dump-stages").map(PathBuf::from);
+            let native_fixedpoint = match values.remove("--quantization") {
+                None => false,
+                Some(value) => match value.to_str() {
+                    Some("float") => false,
+                    Some("native") => true,
+                    _ => return Err("--quantization must be float or native".into()),
+                },
+            };
             let mut paths = std::collections::BTreeSet::new();
             for path in [Some(&input), Some(&wav), output.as_ref(), dump_stages.as_ref()].into_iter().flatten() {
                 let path = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))
@@ -286,7 +296,7 @@ impl Args {
                     return Err("Input, WAV, and report must be different files".into());
                 }
             }
-            Some(VocoderArgs { input, wav, chunk_frames, dump_stages })
+            Some(VocoderArgs { input, wav, chunk_frames, dump_stages, native_fixedpoint })
         } else {
             None
         };
