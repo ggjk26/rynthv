@@ -4,7 +4,7 @@ use crate::synthesis::{
     stages::{
         sv1_timbre::{PreparedSv1TimbreFrames, Sv1TimbreNetwork, Sv1TimbreStream},
         timbre::{
-            PreparedTimbreFrames, TimbreNetwork, TimbreOutput, TimbreRequest, TimbreStream,
+            LegacyTimbreNetwork, PreparedTimbreFrames, TimbreNetwork, TimbreOutput, TimbreRequest, TimbreStream,
             records::RecordsConfig,
         },
     },
@@ -15,10 +15,12 @@ use std::sync::Arc;
 pub enum Network<'tree> {
     Dds(Box<Sv1TimbreNetwork<'tree>>),
     Sv2(Box<TimbreNetwork<'tree>>),
+    Sv2Legacy(Box<LegacyTimbreNetwork<'tree>>),
 }
 
 pub(super) enum PreparedFrames {
     Dds(Arc<PreparedSv1TimbreFrames>),
+    Sv2Legacy(Arc<TimbreOutput>),
     Sv2 {
         features: Arc<PreparedTimbreFrames>,
         controls: AcousticControls,
@@ -28,6 +30,7 @@ pub(super) enum PreparedFrames {
 pub(super) enum Stream<'network, 'tree> {
     Dds(Box<Sv1TimbreStream<'network, 'tree>>),
     Sv2(Box<TimbreStream<'network, 'tree>>),
+    Sv2Legacy { output: Arc<TimbreOutput>, next: usize },
 }
 
 impl<'tree> Network<'tree> {
@@ -37,6 +40,7 @@ impl<'tree> Network<'tree> {
             VoiceFamily::Sv1 | VoiceFamily::Sv2Compatible => {
                 Ok(Self::Dds(Box::new(models::dds_timbre(voice)?)))
             }
+            VoiceFamily::Sv2 if LegacyTimbreNetwork::matches(tree)? => Ok(Self::Sv2Legacy(Box::new(LegacyTimbreNetwork::prepare(tree)?))),
             VoiceFamily::Sv2 => Ok(Self::Sv2(Box::new(TimbreNetwork::prepare(tree)?))),
         }
     }
@@ -71,6 +75,26 @@ impl<'tree> Network<'tree> {
                     &acoustic.pitch,
                 )?;
                 Ok(PreparedFrames::Dds(Arc::new(frames)))
+            }
+            Self::Sv2Legacy(network) => {
+                let modulation = acoustic.modulation()?;
+                let impulses = acoustic.impulses();
+                let controls = AcousticControls::sample(
+                    acoustic, &voice.style_names,
+                    crate::synthesis::score::FRAME_SECONDS, acoustic.pitch.pitch.len(),
+                )?;
+                let output = network.render_prepared(&TimbreRequest {
+                    notes: &prepared.phrase.notes,
+                    phones: &prepared.phones,
+                    midi_pitch: &acoustic.pitch.pitch,
+                    note_modulation: &modulation,
+                    phone_impulses: Some(&impulses),
+                    frame_controls: controls.frames.as_deref(),
+                    primary_style_weights: controls.timbre.as_ref(),
+                    secondary_style_weights: controls.pronunciation.as_ref(),
+                    requested_frame: 0,
+                }, prepared.sv2_features()?.1)?;
+                Ok(PreparedFrames::Sv2Legacy(Arc::new(output)))
             }
             Self::Sv2(network) => {
                 let controls = AcousticControls::sample(
@@ -113,6 +137,7 @@ impl<'tree> Network<'tree> {
             requested_frame,
         };
         match (self, frames) {
+            (Self::Sv2Legacy(_), PreparedFrames::Sv2Legacy(output)) => Ok(Stream::Sv2Legacy { output: Arc::clone(output), next: 0 }),
             (Self::Dds(network), PreparedFrames::Dds(frames)) => network
                 .start_prepared(request, Arc::clone(frames))
                 .map(|stream| Stream::Dds(Box::new(stream))),
@@ -141,6 +166,7 @@ impl Stream<'_, '_> {
         match self {
             Self::Dds(stream) => stream.first_frame(),
             Self::Sv2(stream) => stream.first_frame(),
+            Self::Sv2Legacy { output, .. } => output.first_frame,
         }
     }
 
@@ -148,6 +174,7 @@ impl Stream<'_, '_> {
         match self {
             Self::Dds(stream) => stream.is_finished(),
             Self::Sv2(stream) => stream.is_finished(),
+            Self::Sv2Legacy { output, next } => *next == output.acoustics.frames,
         }
     }
 
@@ -155,6 +182,18 @@ impl Stream<'_, '_> {
         match self {
             Self::Dds(stream) => stream.next(max_frames),
             Self::Sv2(stream) => stream.next(max_frames),
+            Self::Sv2Legacy { output, next } => {
+                crate::synthesis::execution::checkpoint()?;
+                if max_frames == 0 || *next >= output.acoustics.frames {
+                    return Err(VoiceError::new("Acoustic A stream cannot advance an empty or finished range"));
+                }
+                let start = *next;
+                let end = start.saturating_add(max_frames).min(output.acoustics.frames);
+                let acoustics = output.acoustics.slice_frames(start..end)?;
+                let controls = output.controls.as_ref().map(|c| c.slice_frames(start..end)).transpose()?;
+                *next = end;
+                Ok(TimbreOutput { first_frame: output.first_frame + start, acoustics, controls })
+            }
         }
     }
 }
