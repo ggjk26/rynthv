@@ -29,7 +29,11 @@ pub fn prepare(
     // states or reuse a PCM suffix whose upstream recurrent history changed.
     // Exact completed-owner cache hits are still handled above this layer.
     // Fixed14 remains the fast, approximate incremental preview path.
-    let base = base.filter(|_| input.kernel != crate::synthesis::inference::quantized::Kernel::Precise);
+    let legacy = voice.family == VoiceFamily::Sv2
+        && crate::synthesis::stages::timbre::LegacyTimbreNetwork::matches(voice.model("timbre")?)?;
+    // Acoustic A's U-Net and prior are computed for the complete owner.
+    // Never reuse B-specific local note or curve patches for this topology.
+    let base = base.filter(|_| !legacy && input.kernel != crate::synthesis::inference::quantized::Kernel::Precise);
     let curves = base
         .map(|base| curve_edit::reuse(base, input, &phrase))
         .transpose()?
