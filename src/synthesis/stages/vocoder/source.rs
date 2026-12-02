@@ -55,8 +55,7 @@ pub fn excitation_frames(
                 };
             // Binary model flags retain their full range. Intermediate
             // acoustic predictions taper into one another through overlap-add.
-            let voicing = ((frame[0] + voicing_bias - 0.25) * 2.0).clamp(0.0, 1.0);
-            let voicing = voicing * voicing * (3.0 - 2.0 * voicing);
+            let voicing = source_voicing(frame[0], voicing_bias);
             Ok(ExcitationFrame {
                 f0_hz: frame[1],
                 shape: shape.clamp(0.1, 3.0),
@@ -64,4 +63,44 @@ pub fn excitation_frames(
             })
         })
         .collect()
+}
+
+fn source_voicing(confidence: f32, bias: f32) -> f32 {
+    let v = ((confidence + bias - 0.25) * 2.0).clamp(0.0, 1.0);
+    v * v * (3.0 - 2.0 * v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuous_voicing_and_bias_preserve_binary_endpoints() {
+        for bias in [-0.2, 0.0, 0.2] {
+            assert_eq!(source_voicing(0.0, bias), 0.0);
+            assert_eq!(source_voicing(1.0, bias), 1.0);
+            let mut previous = 0.0;
+            for i in 0..=100 {
+                let value = source_voicing(i as f32 / 100.0, bias);
+                assert!(value >= previous && value <= 1.0);
+                previous = value;
+            }
+        }
+        assert!(source_voicing(0.5, -0.1) < source_voicing(0.5, 0.0));
+        assert!(source_voicing(0.5, 0.0) < source_voicing(0.5, 0.1));
+    }
+
+    #[test]
+    fn lf_source_preserves_partial_voicing() {
+        let mut physical = Sequence::zeros(3, CHANNELS).unwrap();
+        for (i, confidence) in [0.0, 0.5, 1.0].into_iter().enumerate() {
+            physical.values[i * CHANNELS] = confidence;
+            physical.values[i * CHANNELS + 1] = 220.0;
+        }
+        let logits = Sequence::zeros(3, 1).unwrap();
+        let frames = excitation_frames(&physical, &logits, 0.0, 0.0).unwrap();
+        assert_eq!(frames[0].voicing, 0.0);
+        assert_eq!(frames[1].voicing, 0.5);
+        assert_eq!(frames[2].voicing, 1.0);
+    }
 }
