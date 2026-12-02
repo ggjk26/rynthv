@@ -23,9 +23,22 @@ pub fn synthesize(
     voice: &PreparedVoice,
     duration_identity: Option<u64>,
     phrase: &PreparedPhrase,
+    checkpoint: impl FnMut(RenderStage) -> Result<()>,
+) -> Result<RenderResult> {
+    synthesize_with_acoustic_observer(voice, duration_identity, phrase, checkpoint, |_| Ok(()))
+}
+
+/// Observe physical acoustic frames immediately before vocoder execution.
+/// This diagnostic hook does not change or repeat acoustic inference.
+pub fn synthesize_with_acoustic_observer(
+    voice: &PreparedVoice,
+    duration_identity: Option<u64>,
+    phrase: &PreparedPhrase,
     mut checkpoint: impl FnMut(RenderStage) -> Result<()>,
+    observe: impl FnOnce(&crate::synthesis::inference::Sequence) -> Result<()>,
 ) -> Result<RenderResult> {
     let acoustic = synthesize_acoustics(voice, duration_identity, phrase, &mut checkpoint)?;
+    observe(&acoustic.timbre.acoustics)?;
     checkpoint(RenderStage::Vocoder)?;
     let started = Instant::now();
     #[cfg(feature = "synth-profile")]
