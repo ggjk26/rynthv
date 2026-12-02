@@ -6,6 +6,7 @@ use super::context::ContextImport;
 pub const HELP: &str = r#"RynthV synthesis tools
 
   rynthv-synth render-score --input SCORE.json --wav OUTPUT.wav [OPTIONS]
+  rynthv-synth render-vocoder --input FRAMES.json --wav OUTPUT.wav [--chunk-frames N] [OPTIONS]
   rynthv-synth inspect-voice [OPTIONS]
   rynthv-synth prepare-voice [OPTIONS]
   rynthv-synth import-context --context-file CONTEXT.json [OPTIONS]
@@ -42,6 +43,9 @@ render-score: --dump-duration FILE (write the predicted and applied phone timeli
 
 render-score takes explicit note/phone records and writes native float32 WAV.
 See examples/synthesis/mandarin-phrase.json for the score format.
+render-vocoder takes a flat frame-major array of physical 72-channel acoustics.
+It bypasses score, duration, F0 prediction and timbre; optional --chunk-frames
+checks the same model through a bounded streaming schedule.
 run-module takes a flat frame-major f32 JSON array and returns intermediate
 model values, not audio. Indices are zero-based.
 "#;
@@ -55,6 +59,7 @@ pub enum Command {
     RunModule,
     ResolvePhone,
     RenderScore,
+    RenderVocoder,
 }
 
 pub struct Args {
@@ -66,7 +71,14 @@ pub struct Args {
     pub module: Option<ModuleArgs>,
     pub phone: Option<PhoneArgs>,
     pub render: Option<RenderArgs>,
+    pub vocoder: Option<VocoderArgs>,
     pub context: Option<ContextImport>,
+}
+
+pub struct VocoderArgs {
+    pub input: PathBuf,
+    pub wav: PathBuf,
+    pub chunk_frames: Option<usize>,
 }
 
 pub struct RenderArgs {
@@ -107,6 +119,7 @@ impl Args {
             Some("run-module") => Command::RunModule,
             Some("resolve-phone") => Command::ResolvePhone,
             Some("render-score") => Command::RenderScore,
+            Some("render-vocoder") => Command::RenderVocoder,
             _ => {
                 return Err(format!(
                     "Unknown command: {}\n{HELP}",
@@ -138,6 +151,7 @@ impl Args {
                         "--wav",
                         "--duration-identity",
                         "--dump-duration",
+                        "--chunk-frames",
                         "--profile",
                     ]
                     .contains(key)
@@ -245,6 +259,29 @@ impl Args {
         } else {
             None
         };
+        let vocoder = if command == Command::RenderVocoder {
+            let chunk_frames = values.remove("--chunk-frames")
+                .map(|v| index(Some(v), "--chunk-frames"))
+                .transpose()?;
+            if chunk_frames.is_some_and(|n| n == 0 || n > 4096) {
+                return Err("--chunk-frames must be within 1..=4096".into());
+            }
+            let input = PathBuf::from(values.remove("--input")
+                .ok_or("render-vocoder requires --input JSON")?);
+            let wav = PathBuf::from(values.remove("--wav")
+                .ok_or("render-vocoder requires --wav FILE")?);
+            let mut paths = std::collections::BTreeSet::new();
+            for path in [Some(&input), Some(&wav), output.as_ref()].into_iter().flatten() {
+                let path = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))
+                    .map_err(|e| e.to_string())?;
+                if !paths.insert(path) {
+                    return Err("Input, WAV, and report must be different files".into());
+                }
+            }
+            Some(VocoderArgs { input, wav, chunk_frames })
+        } else {
+            None
+        };
         if let Some(render) = &render {
             let mut paths = std::collections::BTreeSet::new();
             for path in [Some(&render.input), Some(&render.wav), render.dump_duration.as_ref(), output.as_ref()]
@@ -270,6 +307,7 @@ impl Args {
             module,
             phone,
             render,
+            vocoder,
             context,
         }))
     }
