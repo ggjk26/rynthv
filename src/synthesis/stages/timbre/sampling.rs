@@ -53,6 +53,7 @@ impl SamplerConfig {
             config.timbre_hidden,
         ]
         .contains(&0)
+            || config.embedding % 2 != 0
             || !config.embedding_scale.is_finite()
             || config.controls != 2
         {
