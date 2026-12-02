@@ -37,8 +37,16 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                     config.python = path;
                 }
             }
+            if ui.button(lang.text("自动查找", "Auto-detect", "自動検出")).clicked() {
+                config.python.clear();
+            }
         });
-        ui.add(Label::new(config.python.display().to_string()).wrap());
+        if config.python.as_os_str().is_empty() {
+            ui.label(lang.text("自动：查找支持所选后端的 Python 环境", "Auto: find a Python environment supporting the selected backend", "自動：選択したバックエンドに対応する Python 環境を検索"));
+        } else {
+            ui.add(Label::new(config.python.display().to_string()).wrap());
+        }
+        ui.weak(lang.text("可在 IDLE 中运行 import sys; print(sys.executable)，然后选择该文件。支持同目录的 pythonw.exe。", "In IDLE, run import sys; print(sys.executable), then select that file. pythonw.exe is accepted.", "IDLE で import sys; print(sys.executable) を実行し、そのファイルを選択してください。pythonw.exe にも対応します。"));
         ui.weak(lang.text("需安装 NumPy 和 CUDA 版 PyTorch 或 torch-directml。音质优先模式下，大型全连接层可使用 GPU。",
             "Requires NumPy and CUDA PyTorch or torch-directml. Quality first enables GPU use for large dense layers.",
             "NumPy と CUDA 版 PyTorch または torch-directml が必要です。音質優先時に大規模な全結合層を GPU で処理します。"));
@@ -50,7 +58,11 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     ));
     if active.backend != Backend::Cpu {
         if active.python != config.python {
-            ui.add(Label::new(active.python.display().to_string()).wrap());
+            if active.python.as_os_str().is_empty() {
+                ui.weak(lang.text("当前会话：自动查找", "Current session: auto-detect", "現在のセッション：自動検出"));
+            } else {
+                ui.add(Label::new(active.python.display().to_string()).wrap());
+            }
         }
         let status = device::status();
         match &status {
@@ -63,6 +75,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             }
             Status::Starting => {
                 ui.spinner();
+                ui.weak(lang.text("正在检查解释器、Torch 及 GPU 矩阵运算…", "Checking Python, Torch and GPU matrix operations…", "Python・Torch・GPU 行列演算を確認中…"));
             }
             Status::Ready { name, batches } => {
                 ui.label(format!(
@@ -153,9 +166,9 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     }
     if &resolved != active {
         ui.label(lang.text(
-            "重启 RynthV 后应用更改。",
-            "Restart RynthV to apply changes.",
-            "変更は RynthV の再起動後に適用されます。",
+            "重启 RynthV 后应用更改。检测按钮仅检查本次启动的设置。",
+            "Restart RynthV to apply changes. Check only tests the current session.",
+            "変更は RynthV の再起動後に適用されます。確認は現在のセッション設定を使用します。",
         ));
     }
 }
