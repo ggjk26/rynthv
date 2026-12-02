@@ -133,6 +133,47 @@ impl ActivationOperator {
     }
 }
 
+/// The reference Flat activation approximates reciprocal on a 2048-entry
+/// mantissa grid. Explicit FMA preserves the polynomial rounding contract.
+fn native_reciprocal(x: f32) -> f32 {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<[f32; 2048]> = OnceLock::new();
+    if !x.is_finite() { return 1.0 / x; }
+    let table = TABLE.get_or_init(|| std::array::from_fn(|i| {
+        let midpoint = 1.0 + (i as f64 + 0.5) / 2048.0;
+        ((8192.0 / midpoint).round_ties_even() / 8192.0) as f32
+    }));
+    let bits = x.to_bits();
+    let index = ((bits & 0x007f_ffff) >> 12) as usize;
+    let exponent = ((bits >> 23) & 255) as i32 - 127;
+    // All ordinary polynomial denominators are >= 1. For extreme
+    // exponents use division instead of constructing invalid IEEE bits.
+    let result = i64::from(table[index].to_bits()) - (i64::from(exponent) << 23);
+    if !(0x0080_0000..=0x7f7f_ffff).contains(&result) { return 1.0 / x; }
+    f32::from_bits(result as u32)
+}
+
+pub(super) fn native_activation(value: f32, sigmoid: bool) -> f32 {
+    if value.is_nan() { return value; }
+    let (c1,c2,c4): (f32,f32,f32) = if sigmoid {
+        (0.49216, 0.14970, 0.00818)
+    } else { (0.98431, 0.59984, 0.13089) };
+    let absolute = value.abs();
+    let polynomial = (value * value).mul_add(c4,c2)
+        .mul_add(absolute,c1).mul_add(absolute,1.0);
+    let reciprocal = native_reciprocal(polynomial);
+    let selected = if value < 0.0 { if sigmoid { polynomial } else { reciprocal } }
+        else { if sigmoid { reciprocal } else { polynomial } };
+    let square = selected * selected;
+    if sigmoid {
+        native_reciprocal(square + 1.0)
+    } else if square.is_infinite() {
+        1.0
+    } else {
+        (square - 1.0) / (square + 1.0)
+    }
+}
+
 fn check_lengths(input: &[f32], output: &[f32]) -> Result<(), InferenceError> {
     if input.len() != output.len() {
         return Err(InferenceError::LengthMismatch {
@@ -158,4 +199,22 @@ fn sigmoid_reference(x: f32) -> f32 {
     // zero. f32::clamp would preserve NaN and is therefore incorrect here.
     let nonnegative = if ratio > 0.0 { ratio } else { 0.0 };
     if nonnegative < 1.0 { nonnegative } else { 1.0 }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+
+    #[test]
+    fn native_activations_match_reference_float32_grid() {
+        // Independent NumPy evaluation of the supplied TrainSV2 2.1
+        // mantissa table and single-rounded FMA polynomial.
+        let inputs = [-8.0_f32,-3.0,-1.0,-0.25,0.0,0.25,1.0,3.0,8.0];
+        let sigmoid = [0x39e33800,0x3d41d800,0x3e899000,0x3ee04800,0x3f000800,0x3f0fd800,0x3f3b4800,0x3f73e800,0x3f7ff000];
+        let tanh = [0xbf7fff9d,0xbf7eb7b3,0xbf42d966,0xbe7ac97d,0,0x3e7ad634,0x3f42d6f6,0x3f7eb79e,0x3f7fff9d];
+        for ((x,s),t) in inputs.into_iter().zip(sigmoid).zip(tanh) {
+            assert_eq!(native_activation(x,true).to_bits(),s);
+            assert_eq!(native_activation(x,false).to_bits(),t);
+        }
+    }
 }
