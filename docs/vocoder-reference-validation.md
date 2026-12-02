@@ -123,3 +123,22 @@ checks that replaying a cropped context yields the identical retained rows.
 This validates the seed/draw schedule independently of any voice weights.
 Zero-duration seed events and optional seed spreading remain RynthV-specific
 semantics; the fixture deliberately avoids those cases.
+
+## Independent DSP and neural arithmetic comparisons
+
+`render-vocoder` now accepts `--dsp smooth|reference` independently of
+`--quantization float|native`. Omitting the DSP flag retains the previous
+default: reference DSP with native quantization, smooth DSP otherwise.
+This is a diagnostic-only choice, not a global editor preference.
+
+Use the same locally generated physical feature dump in both tools:
+```powershell
+python scripts/compare_trainsv_vocoder.py --family sv2 --trainsv TRAINSV2_DIR --model MODEL_DIR --frames frames.json --reference-quantization native --dump-stages --output-dir reference
+python scripts/compare_vocoder_modes.py --binary RYNTHV_SYNTH --voice VOICE_PATH --frames frames.json --reference reference/reference_stages.npz --output comparisons.json
+```
+
+The runner performs all four combinations with CPU inference and zero
+calibration overrides. It reports per-tensor maximum absolute error, RMSE
+and relative L2, raw component levels and render time. It does not align or
+normalize PCM or rank perceptual quality. All comparisons require identical
+weights and acoustic inputs. The original reference source is not bundled.
