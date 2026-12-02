@@ -167,12 +167,19 @@ impl PositionalGru {
             .enumerate()
         {
             checkpoint()?;
-            self.projection
-                .execute(
-                    &frame[SPECTRAL_START..SPECTRAL_START + SPECTRAL_CHANNELS],
-                    &mut projected,
-                )
-                .map_err(|error| VoiceError::new(error.to_string()))?;
+            let project = || self.projection.execute(
+                &frame[SPECTRAL_START..SPECTRAL_START + SPECTRAL_CHANNELS],
+                &mut projected,
+            );
+            // Reference PositionalCondition uses a floating matrix product,
+            // even when its other neural layers use native fixed-point.
+            let result = if crate::synthesis::execution::kernel() == crate::synthesis::inference::quantized::Kernel::NativeFixed {
+                crate::synthesis::execution::with_kernel(crate::synthesis::inference::quantized::Kernel::Precise, project)
+            } else {
+                let mut project = project;
+                project()
+            };
+            result.map_err(|error| VoiceError::new(error.to_string()))?;
             features[..self.retained_channels]
                 .copy_from_slice(&projected[..self.retained_channels]);
             // Compute theta and sin/cos in f64, narrowing each result to f32.
