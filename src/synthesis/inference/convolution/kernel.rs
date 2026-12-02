@@ -37,6 +37,30 @@ impl PackedWeights {
         bias: Option<&[f32]>,
     ) -> Result<(), ConvolutionError> {
         let cancellation = execution::current();
+        if execution::kernel() == crate::synthesis::inference::quantized::Kernel::NativeFixed {
+            if let Some(taps) = self.native_taps() {
+                // Each tap has its own fixed-point scale and saturation.
+                // Accumulate dequantized tap results in serialized order.
+                // Do not enter the packed float path for these diagnostics.
+                let inputs = self.input_channels();
+                let outputs = self.output_channels();
+                for (frame, row) in output.chunks_exact_mut(outputs).enumerate() {
+                    check_cancelled(cancellation.as_ref())?;
+                    row.fill(0.0);
+                    for (tap, matrix) in taps.iter().enumerate() {
+                        if let Some(input) = source_row(pending, frame, tap, inputs, config) {
+                            matrix.execute_accumulate(input, row)?;
+                        }
+                    }
+                    if let Some(bias) = bias {
+                        for (value, &offset) in row.iter_mut().zip(bias) {
+                            *value += offset;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
         let macs_per_frame = self
             .input_channels()
             .saturating_mul(self.output_channels())
