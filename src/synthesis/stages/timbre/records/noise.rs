@@ -72,3 +72,36 @@ pub(super) fn generate(
     }
     Ok(output)
 }
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+    use crate::synthesis::stages::timbre::records::{AcousticNote, AcousticPhone};
+
+    #[test]
+    fn dual_noise_streams_match_trainsv2_seeded_rows_and_absolute_crop() {
+        let notes = [7, 9, 8].into_iter().zip([0,12345,u32::MAX]).map(|(frames,seed)| AcousticNote {
+            frames, timbre_seed: Some(seed), kind: 0, factor: None,
+        }).collect::<Vec<_>>();
+        let phones = [3,6,7,8].into_iter().zip(["sil","a","k","ɯ"]).map(|(frames,token)| AcousticPhone {
+            frames, token, impulse: None,
+        }).collect::<Vec<_>>();
+        let pitch = [60.0;24];
+        let input = RecordsInput { notes: &notes, phones: &phones, midi_pitch: &pitch, controls: None, requested_frame: 0 };
+        let config = RecordsConfig { ppg_width: 3, timbre_width: 3, ..RecordsConfig::default() };
+        // Computed independently with the supplied TrainSV2 2.1 seeded_rows
+        // using full-rate draws, stride 4 and distinct UTF-8 contexts.
+        for (salt, expected) in [
+            ("pingpongpingpong", [-0.147933811,1.04207659,0.0991827324,0.31141755,-0.0473505296,-1.45108223,0.683180094,-0.333239794,-0.38734901,1.79986203,-1.28821969,-0.494993895,0.28127563,0.299431056,-1.34920704,-1.49774206,0.787090659,0.203759894]),
+            ("non terrae plus ultra", [-0.217592254,-1.64377344,1.99692011,-0.562237859,0.798486054,-1.66250694,2.36161757,-0.747361243,1.13838446,-0.363229185,-1.02071917,0.336173803,0.0918279663,-0.964483559,-1.54884183,-0.950565279,-0.0329167396,0.617628813]),
+        ] {
+            let full = generate(&config, &input, 0, 3, 1.0, salt).unwrap();
+            assert_eq!(full.len(), expected.len());
+            for (i, (&value, expected)) in full.iter().zip(expected).enumerate() {
+                assert!((value - expected).abs() < 2e-6, "{salt} {i}: {value} != {expected}");
+            }
+            let cropped = generate(&config, &input, 8, 3, 1.0, salt).unwrap();
+            assert_eq!(cropped, full[6..]);
+        }
+    }
+}
