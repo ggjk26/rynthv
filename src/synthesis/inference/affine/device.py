@@ -15,6 +15,8 @@ def message(tag, value):
 
 def run():
     import torch
+    # Avoid reduced-precision matmul policies on quality-first inference.
+    torch.set_float32_matmul_precision("highest")
     if sys.argv[1] == "cuda":
         device = torch.device("cuda")
         torch.backends.cuda.matmul.allow_tf32 = False
@@ -26,8 +28,12 @@ def run():
 
     def tensor(rows, cols):
         raw = bytearray(rows * cols * 4)
-        if source.readinto(raw) != len(raw):
-            raise EOFError("Incomplete tensor")
+        view = memoryview(raw)
+        while view:
+            count = source.readinto(view)
+            if not count:
+                raise EOFError("Incomplete tensor")
+            view = view[count:]
         return torch.frombuffer(raw, dtype=torch.float32).reshape(rows, cols)
 
     cache = OrderedDict()
@@ -39,7 +45,11 @@ def run():
         message(0, name)
         while header := source.read(32):
             key, rows, cols, frames = struct.unpack("<4Q", header)
+            if min(rows, cols, frames) == 0:
+                raise ValueError("Empty affine tensor")
             hit = key in cache
+            if hit and tuple(cache[key].shape) != (rows, cols):
+                raise RuntimeError("Device cache shape mismatch")
             sink.write(bytes([hit]))
             sink.flush()
             weights = None if hit else tensor(rows, cols)
