@@ -18,7 +18,7 @@ pub fn excitation_frames(
 ) -> Result<Vec<ExcitationFrame>> {
     #[cfg(feature = "synth-profile")]
     let _profile = crate::synthesis::profiling::span("vocoder.source.excitation_frames");
-    let reference = crate::synthesis::execution::kernel() == crate::synthesis::inference::quantized::Kernel::NativeFixed;
+    let reference = crate::synthesis::execution::reference_dsp();
     physical.validate()?;
     shape_logits.validate()?;
     if physical.channels != CHANNELS
