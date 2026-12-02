@@ -52,7 +52,7 @@ impl<'a> VocoderStage<'a> {
         let root = tree.root_index();
         let config = Configuration::parse(&tree.payload(root)?)?;
         let modules = Modules::prepare(tree, root, config)?;
-        let condition = VocoderCondition::prepare(tree, modules.conditions)?;
+        let mut condition = VocoderCondition::prepare(tree, modules.conditions)?;
         if config.bands != 8 || modules.input_projection.is_none() {
             return Err(VoiceError::new("Unsupported vocoder source variant"));
         }
@@ -87,6 +87,9 @@ impl<'a> VocoderStage<'a> {
         {
             return Err(VoiceError::new("Unexpected vocoder condition dimensions"));
         }
+        // Both supplied TrainSV versions select MinMax for the 13-child
+        // NHV graph and RangeNormalizer for the positional SV2 graph.
+        condition.legacy_minmax = positional.is_none();
         Ok(Self {
             calibration: Default::default(),
             binary_voicing_condition: positional.is_none(),
