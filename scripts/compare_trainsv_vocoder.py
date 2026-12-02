@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Run a local TrainSV NHV reference on RynthV's pre-vocoder feature dump.
 
-This adapter targets the opensv_train.vocoder.Vocoder API in TrainSV main.
-It does not claim equivalence to TrainSV 1.3/2.1 or Synthesizer V Studio.
+Supports the TrainSV main NHV API and the supplied TrainSV2 2.1 SV2 API.
+The result is an independent reference, not official-engine equivalence.
 Use a vocoder DNNI from your own authorized voice resources, matching the
 RynthV voice exactly. No weights, features or audio are uploaded.
 """
 import argparse
 import json
+import inspect
 from pathlib import Path
 import sys
 
@@ -28,14 +29,19 @@ def stats(x):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--trainsv", type=Path, required=True, help="Local TrainSV source checkout")
-    p.add_argument("--model", type=Path, required=True, help="Matching supported vocoder DNNI")
+    p.add_argument("--model", type=Path, required=True,
+                   help="Matching SV1 vocoder DNNI or local SV2 model directory containing manifest.json")
+    p.add_argument("--family", choices=["sv1", "sv2"], default="sv1")
+    p.add_argument("--reference-quantization", choices=["default", "float", "native"], default="default")
+    p.add_argument("--rynthv-stages", type=Path, help="RynthV render-vocoder --dump-stages JSON")
     p.add_argument("--frames", type=Path, required=True, help="RynthV --dump-acoustic JSON")
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--rynthv-wav", type=Path, help="RynthV render-vocoder result, not cropped score WAV")
     p.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     args = p.parse_args()
-    if not (args.trainsv / "opensv_train" / "vocoder.py").is_file():
-        p.error("--trainsv must contain the opensv_train package with vocoder.py")
+    package = "trainsv2" if args.family == "sv2" else "opensv_train"
+    if not (args.trainsv / package / "vocoder.py").is_file():
+        p.error(f"--trainsv must contain the {package} package with vocoder.py")
     if args.frames.stat().st_size > 16 * 1024 * 1024:
         p.error("Acoustic dump exceeds 16 MiB")
     values = np.asarray(json.loads(args.frames.read_text(encoding="utf-8")), dtype=np.float32)
@@ -46,12 +52,23 @@ def main():
         p.error("Physical F0 must be positive")
     sys.path.insert(0, str(args.trainsv.resolve()))
     import torch
-    from opensv_train.dnni import DnniFile
-    from opensv_train.vocoder import Vocoder
+    if args.family == "sv2":
+        from trainsv2.sv2 import Sv2Model
+        from trainsv2.vocoder import Vocoder
+        root = Sv2Model.load(args.model).trees["vocoder"]
+    else:
+        from opensv_train.dnni import DnniFile
+        from opensv_train.vocoder import Vocoder
+        root = DnniFile.load(args.model)
     torch.set_float32_matmul_precision("highest")
     if args.device == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = False
-    model = Vocoder(DnniFile.load(args.model)).to(args.device).eval()
+    kwargs = {}
+    if args.reference_quantization != "default":
+        if "native_quantization" not in inspect.signature(Vocoder).parameters:
+            p.error("Selected TrainSV version does not expose native_quantization")
+        kwargs["native_quantization"] = args.reference_quantization == "native"
+    model = Vocoder(root, **kwargs).to(args.device).eval()
     if model.sample_rate != 48000 or model.hop != 240:
         raise ValueError("Reference must use the same 48 kHz / 240-sample frame clock")
     with torch.inference_mode():
@@ -65,11 +82,27 @@ def main():
     if periodic.size != len(values) * 240 or aperiodic.size != periodic.size:
         raise ValueError("TrainSV output does not match the common acoustic frame clock")
     report = {"scope": "TrainSV NHV reference, not official-engine equivalence",
+              "family": args.family, "reference_quantization": args.reference_quantization,
               "acoustic_frames": len(values), "sample_rate": 48000,
               "periodic": stats(periodic), "aperiodic": stats(aperiodic),
               "combined": stats(periodic + aperiodic),
               "stages": {name: stats(stages[name].detach().cpu().numpy())
                          for name in ("normalized", "shape", "excitation", "modulation", "residual")}}
+    if args.rynthv_stages:
+        from compare_flat_capture import metric
+        actual = json.loads(args.rynthv_stages.read_text(encoding="utf-8"))
+        def numpy(t):
+            return t.detach().cpu().numpy()
+        shape = numpy(stages["shape"]).astype(np.float64)
+        rd = (0.1 + 2.9 / (1 + np.exp(-np.clip(shape, -700, 700)))).astype(np.float32)
+        expected = {
+            "normalized": numpy(stages["normalized"]), "rd": rd,
+            "modulation_parameters": numpy(stages["modulation_parameters"]),
+            "periodic": periodic, "aperiodic": aperiodic, "samples": periodic + aperiodic,
+        }
+        for i, spectrum in enumerate(stages["spectra"]):
+            expected[f"spectra{i}"] = numpy(spectrum)
+        report["same_input_stage_comparison"] = {k: metric(v, actual[k]) for k,v in expected.items()}
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for name, data in (("reference", periodic + aperiodic),
                        ("reference_periodic", periodic), ("reference_aperiodic", aperiodic)):
