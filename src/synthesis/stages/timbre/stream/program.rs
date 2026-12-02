@@ -182,7 +182,7 @@ impl<'network, 'tree> Program<'network, 'tree> {
         let expanded = runtime.execute(refinement.upsample, &latent, final_batch)?;
         let expanded = self
             .refinement_hold
-            .extend(expanded, target, final_batch, false)?;
+            .extend(expanded, target, final_batch, true)?;
         let refined = runtime.execute(refinement.channel_affine, &expanded, final_batch)?;
         self.refined_spectral.push(&refined)?;
         self.refined_auxiliary.push(&refined)?;
@@ -204,7 +204,7 @@ impl<'network, 'tree> Program<'network, 'tree> {
         let decoded = runtime.execute(layout.decoder, &latent, final_batch)?;
         let decoded = self
             .decoder_hold
-            .extend(decoded, target, final_batch, false)?;
+            .extend(decoded, target, final_batch, true)?;
         self.decoded
             .push(&runtime.execute(layout.decoded_affine, &decoded, final_batch)?)?;
         let (refined, decoded) = align(&mut self.refined_spectral, &mut self.decoded, final_batch)?;
