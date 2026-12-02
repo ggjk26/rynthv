@@ -142,3 +142,38 @@ calibration overrides. It reports per-tensor maximum absolute error, RMSE
 and relative L2, raw component levels and render time. It does not align or
 normalize PCM or rank perceptual quality. All comparisons require identical
 weights and acoustic inputs. The original reference source is not bundled.
+
+## Acoustic A/B separation and vocal-mode routing
+
+TrainSV2 2.1's `sv2_acoustic.py` has a distinct 16-child acoustic_a
+full-rate graph and 19-child acoustic_b downsampled graph. RynthV now
+dispatches by the prepared acoustic root type. Acoustic A uses the identity
+in its note/phone feature encoder, full-rate timbre conditioning and
+two U-Net sampler operators. Its prior concatenates first latent, metadata,
+two controls, speaker identity and pronunciation. The second sampler
+uses the prior mean projection, not acoustic B's time/noise condition.
+The final 64+7 outputs use the shared 71-channel output normalizer and
+physical F0 insertion. A's metadata is consumed by its prior; no
+unverified metadata fields are passed to the vocoder.
+
+The first acoustic A editor implementation computes the complete owner
+acoustic tensor once, shares it across cursors, and publishes bounded rows.
+It disables the approximate acoustic/PCM incremental reuse and starts the
+vocoder at the actual phrase origin. This increases initial latency and
+retained memory versus B's demand-driven acoustic stream, but avoids
+inventing missing U-Net context. This is implementation-level support;
+no matching A voice has been exercised yet.
+
+For acoustic B, the first sampler receives timbre weights and the
+refinement prior receives pronunciation weights. The old engine passed
+them in the opposite order. Both full and progressive render requests
+now use the correct SV2 order (DDS order unchanged). Records use the
+model's own stride and both noise widths. Upsampler output is clipped
+to the true source end or holds its final row if needed. The shared
+note frontend recognizes an explicit rest kind regardless of phone count.
+Odd sinusoidal embedding widths are rejected.
+
+Regression tests cover A header/embedding, output partitioning, B's tail
+cropping/extension and note rest classification. They are synthetic;
+actual A/B model weights and native acoustic capture are still necessary
+to establish intermediate or PCM equivalence.
