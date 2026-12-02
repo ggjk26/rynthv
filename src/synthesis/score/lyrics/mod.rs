@@ -89,8 +89,16 @@ impl LyricFrontend {
             .get_or_init(|| match (self.directory.as_deref(), language) {
                 (Some(directory), Language::Mandarin) =>
                     MandarinLexicon::load(directory).map(Arc::new).map(Lexicon::Mandarin),
-                (Some(directory), Language::Japanese) =>
-                    japanese::Japanese::load(directory).map(Arc::new).map(Lexicon::Japanese),
+                (Some(directory), Language::Japanese) => {
+                    let dictionary = match japanese::Japanese::load(directory) {
+                        Ok(dictionary) => Arc::new(dictionary),
+                        Err(error) => {
+                            eprintln!("RynthV: Japanese dictionary fallback: {error}");
+                            Arc::clone(BUILTIN_JAPANESE.get_or_init(|| Arc::new(japanese::Japanese::builtin())))
+                        }
+                    };
+                    Ok(Lexicon::Japanese(dictionary))
+                },
                 (Some(directory), language) =>
                     Dictionary::load(directory, language).map(Arc::new).map(Lexicon::Dictionary),
                 (None, Language::Mandarin) => Ok(Lexicon::Mandarin(Arc::clone(

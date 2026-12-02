@@ -64,7 +64,7 @@ impl PreparedRender {
         )?;
         let pcm_origin = phrase.start_seconds + timbre.first_frame() as f64 * FRAME_SECONDS;
         let setup_timbre_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let vocoder = pipeline::Pipeline::new(voice.shared_model("vocoder")?)?;
+        let vocoder = pipeline::Pipeline::new(voice.shared_model("vocoder")?, voice.family)?;
         Ok(Some(Cursor {
             timbre,
             vocoder,

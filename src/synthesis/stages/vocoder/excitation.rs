@@ -32,6 +32,9 @@ pub struct Excitation {
     frame_period: f32,
     sample_rate: f32,
     window: Vec<f32>,
+    envelope: Option<(f32, usize)>,
+    amplitudes: Vec<f32>,
+    phases: Vec<f32>,
     frequencies: Vec<f32>,
     real: Vec<f32>,
     imag: Vec<f32>,
@@ -78,6 +81,9 @@ impl Excitation {
             frame_period,
             sample_rate,
             window,
+            envelope: None,
+            amplitudes: vec![0.0; length],
+            phases: vec![0.0; length],
             frequencies: (1..=length)
                 .map(|harmonic| (harmonic * 100) as f32)
                 .collect(),
@@ -210,19 +216,27 @@ impl Excitation {
         }
         self.real.fill(0.0);
         self.imag.fill(0.0);
-        excitation_spectrum::spectrum(
-            frame.shape,
-            100.0,
-            &self.frequencies[..count],
-            &mut self.real[1..=count],
-            &mut self.imag[1..=count],
-        )?;
-        let phase_reference = -self.imag[1];
+        let cached = self
+            .envelope
+            .filter(|(shape, _)| *shape == frame.shape)
+            .map_or(0, |(_, size)| size);
+        if count > cached {
+            self.envelope = None;
+            excitation_spectrum::spectrum(
+                frame.shape,
+                100.0,
+                &self.frequencies[cached..count],
+                &mut self.amplitudes[cached..count],
+                &mut self.phases[cached..count],
+            )?;
+            self.envelope = Some((frame.shape, count));
+        }
+        let phase_reference = -self.phases[0];
         let fraction = phase.fract() as f32;
         let normalization = limit.min((self.hop * 2) as f32);
         for harmonic in 1..=count {
             let edge = nyquist_gain(harmonic as f32 / limit);
-            let amplitude = (((self.real[harmonic] / normalization) / frame.f0_hz)
+            let amplitude = (((self.amplitudes[harmonic - 1] / normalization) / frame.f0_hz)
                 * self.sample_rate)
                 * 0.1
                 * edge;
@@ -230,7 +244,7 @@ impl Excitation {
                 * harmonic as f32
                 * std::f32::consts::TAU
                 + phase_reference * harmonic as f32
-                + self.imag[harmonic];
+                + self.phases[harmonic - 1];
             let (sine, cosine) = angle.sin_cos();
             self.real[harmonic] = cosine * amplitude;
             self.imag[harmonic] = sine * amplitude;

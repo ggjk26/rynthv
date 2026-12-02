@@ -28,10 +28,31 @@ impl Affine {
         if frames.saturating_mul(macs) < MIN_PARALLEL_MACS {
             return self.execute_block(input, output, cancellation.as_ref(), kernel);
         }
+        if cancellation
+            .as_ref()
+            .is_some_and(Cancellation::is_cancelled)
+        {
+            return Err(MatrixError::Cancelled);
+        }
+        if kernel == Kernel::Precise
+            && frames.saturating_mul(macs) >= 16 * 1024 * 1024
+            && macs.max(input.len()).max(output.len()) <= 16 * 1024 * 1024
+            && super::device::run(self, input, output)
+        {
+            return if cancellation
+                .as_ref()
+                .is_some_and(Cancellation::is_cancelled)
+            {
+                Err(MatrixError::Cancelled)
+            } else {
+                Ok(())
+            };
+        }
         let pool = parallel::pool().map_err(MatrixError::Parallel)?;
         let grain = frames
             .div_ceil(pool.current_num_threads() * 2)
             .max(MIN_TASK_MACS.div_ceil(macs))
+            .next_multiple_of(8)
             .min(frames);
         if pool.current_num_threads() == 1 || grain == frames {
             return self.execute_block(input, output, cancellation.as_ref(), kernel);
@@ -72,6 +93,36 @@ impl Affine {
         cancellation: Option<&Cancellation>,
         kernel: Kernel,
     ) -> Result<(), MatrixError> {
+        #[cfg(target_arch = "x86_64")]
+        let (input, output) = {
+            let frames = input.len() / self.input_channels();
+            let mut done = 0;
+            if frames >= 8
+                && self.output_channels() >= 8
+                && self.matrix.float_row(0).is_some()
+                && std::arch::is_x86_feature_detected!("avx2")
+            {
+                let mut packed = vec![[0.0; 8]; self.input_channels()];
+                while done + 8 <= frames {
+                    if cancellation.is_some_and(Cancellation::is_cancelled) {
+                        return Err(MatrixError::Cancelled);
+                    }
+                    unsafe {
+                        super::lanes::eight(
+                            self,
+                            &input[done * self.input_channels()..],
+                            &mut output[done * self.output_channels()..],
+                            &mut packed,
+                        )
+                    };
+                    done += 8;
+                }
+            }
+            (
+                &input[done * self.input_channels()..],
+                &mut output[done * self.output_channels()..],
+            )
+        };
         let mut scratch = FixedInput::default();
         for (input, output) in input
             .chunks_exact(self.input_channels())

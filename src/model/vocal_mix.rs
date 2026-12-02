@@ -190,7 +190,19 @@ impl Unison {
         } else {
             self.timing_ms * self.random(member, 2) / 1000.0 + depth * 0.024
         };
-        let gain = f32::from(self.members).powf(-0.75) / (1.0 + depth * 0.7);
+        // Preserve the existing gain law where possible, but cap the
+        // coherent sum on either channel. Identical singers can otherwise
+        // add constructively even with an equal-power pan law.
+        let mut sum = [0.0_f32; 2];
+        for &[seat_x, seat_y] in &self.positions[..usize::from(self.members.clamp(1, 10))] {
+            let pan = seat_x * self.spacing;
+            let weight = 1.0 / (1.0 + seat_y * self.depth * 0.7);
+            sum[0] += (1.0 - pan).sqrt() * weight;
+            sum[1] += (1.0 + pan).sqrt() * weight;
+        }
+        let scale = f32::from(self.members.max(1)).powf(0.75)
+            .max(sum[0]).max(sum[1]);
+        let gain = 1.0 / (scale * (1.0 + depth * 0.7));
         (x * self.spacing, delay, gain)
     }
 }
@@ -200,4 +212,44 @@ pub fn member_seed(seed: u32, member: usize) -> u32 {
     value = (value ^ (value >> 16)).wrapping_mul(0x85eb_ca6b);
     value = (value ^ (value >> 13)).wrapping_mul(0xc2b2_ae35);
     value ^ (value >> 16)
+}
+
+#[cfg(test)]
+mod unison_tests {
+    use super::*;
+
+    #[test]
+    fn coherent_ensemble_does_not_amplify_either_channel() {
+        for count in 2..=10 {
+            for spacing in [0.0, 0.5, 1.0] {
+                for depth in [0.0, 0.35, 1.0] {
+                    let mut settings = Unison { spacing, depth, ..Unison::default() };
+                    settings.set_members(count);
+                    // Test both a symmetric arc and extreme asymmetric seats.
+                    for custom in [false, true] {
+                        if custom {
+                            settings.positions = [[1.0, 0.0]; 10];
+                        }
+                        let mut sum = [0.0_f32; 2];
+                        for i in 0..usize::from(count) {
+                            let (pan, _, gain) = settings.placement(i);
+                            sum[0] += gain * (1.0 - pan).sqrt();
+                            sum[1] += gain * (1.0 + pan).sqrt();
+                        }
+                        assert!(sum.iter().all(|s| *s <= 1.00001), "{sum:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_spread_centered_members_sum_to_unity() {
+        for count in 2..=10 {
+            let mut settings = Unison { spacing: 0.0, depth: 0.0, ..Unison::default() };
+            settings.set_members(count);
+            let sum: f32 = (0..usize::from(count)).map(|i| settings.placement(i).2).sum();
+            assert!((sum - 1.0).abs() < 1e-6);
+        }
+    }
 }

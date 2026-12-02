@@ -24,6 +24,18 @@ enum Contract {
     Native { enhancement: f32 },
 }
 
+fn dds_note_kind(kind: u32) -> Result<u32> {
+    match kind {
+        // A continuation already carries its sustained phone. DDS conditions
+        // it as singing while retaining the separate pitch and duration.
+        0 | 2 => Ok(0),
+        1 => Ok(1),
+        _ => Err(VoiceError::new(format!(
+            "Unsupported DDS F0 note kind: {kind}"
+        ))),
+    }
+}
+
 pub struct Sv1F0Stage<'a> {
     tree: &'a PreparedTree,
     frontend: Frontend<'a>,

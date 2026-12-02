@@ -87,14 +87,19 @@ fn read_lyric(
             part
         };
         if !lyric.is_empty() {
-            let Ok(syllables) = frontend.resolve(language, lyric) else {
-                return Ok(None);
+            let syllables = match frontend.resolve(language, lyric) {
+                Ok(syllables) => syllables,
+                Err(error) => {
+                    eprintln!("RynthV: unresolved {} lyric {lyric:?}: {error}", language.id());
+                    return Ok(None);
+                }
             };
             for token in syllables.iter().flatten() {
                 if tree
                     .resolve_phone(language.id(), token)?
                     .used_silence_fallback
                 {
+                    eprintln!("RynthV: {} lyric {lyric:?} maps to unsupported voice phoneme {token:?}", language.id());
                     return Ok(None);
                 }
             }

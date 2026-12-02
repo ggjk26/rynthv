@@ -1,6 +1,8 @@
 //! Dense affine reference: y = W x, followed by an optional bias addition.
 
 mod batch;
+mod device;
+mod lanes;
 
 use std::sync::Arc;
 
@@ -20,6 +22,7 @@ pub const AFFINE_TYPE_ID: [u8; 16] = [
 /// adds; this is not a claim of bit identity with every SIMD or batch backend.
 #[derive(Clone)]
 pub struct Affine {
+    id: u64,
     matrix: DenseMatrix,
     bias: Option<Arc<[f32]>>,
 }
@@ -29,7 +32,9 @@ impl Affine {
         if let Some(bias) = &bias {
             check_length("affine bias", matrix.rows(), bias.len())?;
         }
-        Ok(Self { matrix, bias })
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Self { id, matrix, bias })
     }
 
     pub fn input_channels(&self) -> usize {

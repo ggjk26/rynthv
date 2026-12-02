@@ -27,7 +27,7 @@ pub struct DurationStage<'a> {
 }
 
 /// Model outputs before the frontend redistributes frames within each record.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DurationPrediction {
     pub phones: Vec<PhoneFeatures>,
     pub scalars: Vec<f32>,
@@ -41,7 +41,7 @@ pub struct DurationPrediction {
     pub default_impulse_positions: Vec<f32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DurationResult {
     pub durations: Vec<PhoneDuration>,
     pub default_durations: Vec<PhoneDuration>,

@@ -1,5 +1,7 @@
 //! Voice-specific vocoder programs over shared prepared model weights.
 
+#[path = "calibration.rs"]
+mod calibration;
 use crate::synthesis::{
     inference::Sequence,
     voice::{PreparedModule, PreparedTree, Result, VoiceError},
@@ -17,6 +19,7 @@ use super::{
 
 #[derive(Clone)]
 pub struct VocoderStage<'a> {
+    pub(super) calibration: calibration::Calibration,
     pub(crate) tree: &'a PreparedTree,
     pub(crate) config: Configuration,
     pub(crate) modules: Modules,
@@ -36,6 +39,11 @@ pub struct VocoderParameters {
 }
 
 impl<'a> VocoderStage<'a> {
+    pub(crate) fn calibrated(mut self, family: crate::synthesis::voice::VoiceFamily) -> Self {
+        self.calibration = calibration::Calibration::for_family(family);
+        self
+    }
+
     pub fn prepare(tree: &'a PreparedTree) -> Result<Self> {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("vocoder.prepare");
@@ -78,6 +86,7 @@ impl<'a> VocoderStage<'a> {
             return Err(VoiceError::new("Unexpected vocoder condition dimensions"));
         }
         Ok(Self {
+            calibration: Default::default(),
             tree,
             config,
             modules,

@@ -174,7 +174,8 @@ impl<'a> ParameterStream<'a> {
         self.excitation.extend(source::excitation_frames(
             &physical,
             &logits,
-            &vec![0.0; source_frames],
+            self.stage.calibration.shape,
+            self.stage.calibration.voicing,
         )?);
         let output = self.take_ready(final_batch)?;
         self.finished = final_batch;
@@ -235,7 +236,16 @@ impl<'a> ParameterStream<'a> {
             .drain(..frames)
             .zip(&excitation)
             .map(|(voice, source)| SpectralControl {
-                voice,
+                voice: if self.stage.calibration.noise_db != 0.0 && source.voicing > 0.0 {
+                    VoiceControl {
+                        secondary_gain: voice.secondary_gain
+                            * 10.0_f32
+                                .powf(self.stage.calibration.noise_db * source.voicing / 20.0),
+                        ..voice
+                    }
+                } else {
+                    voice
+                },
                 f0_hz: source.f0_hz,
                 shape: source.shape,
             })

@@ -62,6 +62,26 @@ pub(super) fn apply_pitch_delta(
     pitch: &mut PitchResult,
     first_frame: usize,
 ) -> Result<()> {
+    // Manual legacy F0 replaces neural prediction only inside manual notes.
+    // Explicit absolute curves still win; pitchDelta remains additive.
+    if let Some(performance) = &phrase.performance_controls
+        && performance.has_legacy_controls()
+    {
+        let origin = phrase.start_seconds + first_frame as f64 * pitch.frame_seconds;
+        let count = pitch.pitch.len();
+        let modulation = performance.sample(origin, pitch.frame_seconds, count)?;
+        let absolute = phrase.pitch_controls.as_ref()
+            .map(|controls| controls.sample(origin, pitch.frame_seconds, count)).transpose()?;
+        let tuning = phrase.voice_controls.as_ref().map_or(0.0, |voice| voice.tuning_semitones());
+        for (index, value) in pitch.pitch.iter_mut().enumerate() {
+            if absolute.as_ref().is_some_and(|curve| curve[index].is_finite()) { continue; }
+            if let Some(manual) = performance.legacy_pitch(
+                origin + index as f64 * pitch.frame_seconds, tuning, modulation[index],
+            ) {
+                *value = manual;
+            }
+        }
+    }
     let Some(automations) = &phrase.automations else {
         return Ok(());
     };

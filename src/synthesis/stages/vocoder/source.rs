@@ -13,7 +13,8 @@ use super::{condition::CHANNELS, excitation::ExcitationFrame};
 pub fn excitation_frames(
     physical: &Sequence,
     shape_logits: &Sequence,
-    shape_controls: &[f32],
+    control: f32,
+    voicing_bias: f32,
 ) -> Result<Vec<ExcitationFrame>> {
     #[cfg(feature = "synth-profile")]
     let _profile = crate::synthesis::profiling::span("vocoder.source.excitation_frames");
@@ -22,7 +23,7 @@ pub fn excitation_frames(
     if physical.channels != CHANNELS
         || shape_logits.channels != 1
         || shape_logits.frames != physical.frames
-        || shape_controls.len() != physical.frames
+        || !voicing_bias.is_finite()
     {
         return Err(VoiceError::new(
             "Vocoder LF source inputs have different frame shapes",
@@ -34,8 +35,7 @@ pub fn excitation_frames(
         .0
         .iter()
         .zip(&shape_logits.values)
-        .zip(shape_controls)
-        .map(|((frame, &logit), &control)| {
+        .map(|(frame, &logit)| {
             if !logit.is_finite()
                 || !control.is_finite()
                 || !frame[0].is_finite()
@@ -55,7 +55,7 @@ pub fn excitation_frames(
                 };
             // Binary model flags retain their full range. Intermediate
             // acoustic predictions taper into one another through overlap-add.
-            let voicing = ((frame[0] - 0.25) * 2.0).clamp(0.0, 1.0);
+            let voicing = ((frame[0] + voicing_bias - 0.25) * 2.0).clamp(0.0, 1.0);
             let voicing = voicing * voicing * (3.0 - 2.0 * voicing);
             Ok(ExcitationFrame {
                 f0_hz: frame[1],

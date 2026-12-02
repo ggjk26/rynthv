@@ -104,6 +104,7 @@ pub(super) fn validate_owner(input: &OwnerInput, family: VoiceFamily) -> Result<
     if !input.tempo.extensions.is_empty() || !input.tempo.event_extensions.is_empty() {
         return unsupported("additional tempo mapping options");
     }
+    report_legacy_note_controls(input);
     Ok(())
 }
 
@@ -140,12 +141,14 @@ pub(super) fn validate_note(note: &NoteInput, family: VoiceFamily) -> Result<()>
                 .is_some_and(|id| id.is_empty() || Language::parse(id).is_some()),
             // The alphabet is checked after resolving the note's language.
             "phonesetOverride" => value.is_string(),
+            "instantMode" => value.is_boolean(),
             // The typed performance parser above validates these values.
             "expValueX" | "expValueY" | "dF0VbrMod" | "rTone" | "rIntonation" => true,
             "phonemes" => {
                 validate_phonemes(value, note.id)?;
                 true
             }
+            key if legacy_note_control(key) => valid_legacy_note_control(key, value),
             _ => false,
         };
         if !supported {
@@ -270,6 +273,7 @@ fn validate_voice(value: &Value, scope: &str) -> Result<()> {
             }
             // Accept both Studio's f32 representation and JSON decimal 0.7.
             "choirSeatingSeparation" => value.as_f64().is_some_and(|v| v as f32 == 0.7_f32),
+            key if legacy_voice_control(key) => legacy_number(value),
             _ => false,
         };
         if !supported {
@@ -301,6 +305,56 @@ fn validate_vocal_modes(value: &Value, scope: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Documented Studio 1 note and voice attributes. These are not equivalent
+// to the native neural expression controls. The compatibility DSP consumes
+// pitch, vibrato and timing. Remaining fields are preserved for round-tripping.
+// Do not whitelist arbitrary dF0/tF0 prefixes.
+fn legacy_voice_control(key: &str) -> bool {
+    matches!(key, "tF0Left" | "tF0Right" | "dF0Left" | "dF0Right"
+        | "tF0VbrStart" | "tF0VbrLeft" | "tF0VbrRight" | "dF0Vbr" | "fF0Vbr")
+}
+
+fn legacy_note_control(key: &str) -> bool {
+    legacy_voice_control(key) || matches!(key,
+        "tF0Offset" | "pF0Vbr" | "tNoteOffset" | "exprGroup" | "dur" | "alt")
+}
+
+fn legacy_number(value: &Value) -> bool {
+    // A null optional override uses the inherited/default behavior.
+    value.is_null() || value.as_f64().is_some_and(f64::is_finite)
+}
+
+fn valid_legacy_note_control(key: &str, value: &Value) -> bool {
+    match key {
+        "exprGroup" => value.is_null() || value.is_string(),
+        "dur" => value.is_null() || value.as_array().is_some_and(|entries| {
+            entries.iter().all(|entry| entry.is_null()
+                || entry.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0))
+        }),
+        "alt" => value.is_null() || value.as_array().is_some_and(|entries| {
+            entries.iter().all(|entry| entry.is_null() || entry.as_u64().is_some())
+        }),
+        _ => legacy_number(value),
+    }
+}
+
+fn report_legacy_note_controls(input: &OwnerInput) {
+    let mut keys = std::collections::BTreeSet::new();
+    for note in &input.notes {
+        for key in note.attributes.keys() {
+            if matches!(key.as_str(), "exprGroup" | "alt") {
+                keys.insert(key.as_str());
+            }
+        }
+    }
+     if !keys.is_empty() {
+        eprintln!(
+            "RynthV: group {} uses legacy SV1 controls {:?}; unsupported legacy fields preserved; native defaults used",
+            input.group_id, keys
+        );
+    }
 }
 
 fn unsupported<T>(feature: impl std::fmt::Display) -> Result<T> {
@@ -394,6 +448,60 @@ mod legacy_take_tests {
             assert!(validate_voice(&json!({"choirSeatingSeparation": separation}), "instance").is_ok());
         }
         assert!(validate_voice(&json!({"choirSeatingSeparation": 0.5}), "instance").is_err());
+    }
+
+    #[test]
+    fn documented_sv1_attributes_do_not_block_native_synthesis() {
+        let mut project = Project::default();
+        let track = &mut project.tracks[0];
+        let mut note = Note::new(0, QUARTER, 60);
+        let attributes = json!({
+            "tF0Offset": -0.02, "tF0Left": 0.1, "tF0Right": 0.12,
+            "dF0Left": 0.4, "dF0Right": 0.15,
+            "tF0VbrStart": 0.25, "tF0VbrLeft": 0.1, "tF0VbrRight": 0.1,
+            "dF0Vbr": 0.3, "pF0Vbr": -0.2, "fF0Vbr": 5.5,
+            "tNoteOffset": -0.01, "exprGroup": "legacy",
+            "dur": [1.0, 0.8], "alt": [0, 1],
+            "dF0VbrMod": 1.2
+        });
+        for (key, value) in attributes.as_object().unwrap() {
+            note.attributes.insert(key.clone(), value.clone());
+        }
+        track.main_ref.extra.insert("voice".into(), json!({
+            "dF0Left": 0.3, "dF0Right": null,
+            "tF0Left": 0.1, "tF0Right": 0.1, "tF0VbrStart": 0.25,
+            "tF0VbrLeft": 0.1, "tF0VbrRight": 0.1,
+            "dF0Vbr": 0.3, "fF0Vbr": 5.5
+        }));
+        track.main_group.notes.push(note);
+        let mut planner = Planner::default();
+        let plan = planner.update(&project, 1, |_| None);
+        let input = &plan.requests.values().next().unwrap().input;
+        for family in [VoiceFamily::Sv1, VoiceFamily::Sv2Compatible, VoiceFamily::Sv2] {
+            validate_owner(input, family).unwrap();
+            validate_note(&input.notes[0], family).unwrap();
+        }
+        assert_eq!(input.notes[0].attributes["dF0VbrMod"], json!(1.2));
+        for (key, value) in attributes.as_object().unwrap() {
+            assert_eq!(&project.tracks[0].main_group.notes[0].attributes[key], value);
+        }
+    }
+
+    #[test]
+    fn invalid_legacy_values_and_unknown_attributes_still_fail() {
+        let mut note = Note::new(0, QUARTER, 60);
+        for (key, value) in [
+            ("dF0Left", json!("invalid")),
+            ("dur", json!([1.0, -1.0])),
+            ("alt", json!([0, "bad"])),
+            ("dF0Unrecognized", json!(0.0)),
+        ] {
+            note.attributes.insert(key.into(), value);
+            assert!(validate_note(&NoteInput::from(&note), VoiceFamily::Sv1).is_err());
+            note.attributes.remove(key);
+        }
+        note.attributes.insert("dF0Left".into(), Value::Null);
+        validate_note(&NoteInput::from(&note), VoiceFamily::Sv1).unwrap();
     }
 
     #[test]

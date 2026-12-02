@@ -11,7 +11,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Project, String> {
         .map_or(0, |index| index + 1);
     let parse_error = |error| format!("SVP 解析失败：{error}");
     let mut document = serde_json::from_slice(&bytes[..end]).map_err(parse_error)?;
-    fields::import(&mut document);
+    fields::import(&mut document).map_err(|error| format!("SVP 兼容处理失败：{error}"))?;
     let mut project: Project = serde_json::from_value(document).map_err(parse_error)?;
     super::normalize_legacy_project(&mut project);
     for track in &mut project.tracks {

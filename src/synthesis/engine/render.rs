@@ -30,7 +30,7 @@ pub fn synthesize(
     let started = Instant::now();
     #[cfg(feature = "synth-profile")]
     let profile = crate::synthesis::profiling::span("stage.vocoder");
-    let mut vocoder = VocoderStage::prepare(voice.model("vocoder")?)?;
+    let mut vocoder = VocoderStage::prepare(voice.model("vocoder")?)?.calibrated(voice.family);
     let voice_controls = phrase
         .voice_controls
         .as_ref()

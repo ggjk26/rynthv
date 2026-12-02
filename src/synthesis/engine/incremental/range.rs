@@ -31,6 +31,12 @@ impl IncrementalEdit {
         previous: &PreparedPhrase,
         phrase: &PreparedPhrase,
     ) -> Result<Option<Self>> {
+        // Legacy timing and manual pitch depend on neighboring notes.
+        if [previous, phrase].iter().any(|phrase|
+            phrase.performance_controls.as_ref().is_some_and(|controls| controls.has_legacy_controls()))
+        {
+            return Ok(None);
+        }
         // Row reuse keeps each record's phone allocation on the score clock.
         // Manual boundaries can cross records, so prepare the complete owner.
         if previous

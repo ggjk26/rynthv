@@ -41,7 +41,13 @@ impl From<&Note> for NoteInput {
             phonemes: note.phonemes.clone(),
             musical_type: note.musical_type.clone(),
             attributes,
-            extensions: note_extensions(&note.extra),
+            extensions: {
+                let mut extra = note_extensions(&note.extra);
+                // Historical projects sometimes store this at the wrong scope.
+                // The actual manual vibrato control belongs in attributes.
+                extra.remove("dF0Vbr");
+                extra
+            },
         }
     }
 }
@@ -320,7 +326,8 @@ fn legacy_vibrato(key: &str) -> bool {
 
 fn note_extensions(extra: &Extra) -> Extra {
     let mut options = synthesis_extensions(extra);
-    options.retain(|key, _| !legacy_vibrato(key));
+    // dF0Vbr is now consumed as a note-level manual vibrato depth.
+    options.retain(|key, _| key != "dF0VbrEnv");
     options
 }
 

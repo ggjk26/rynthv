@@ -260,6 +260,17 @@ pub(super) struct WordReadings {
 }
 
 impl WordReadings {
+    pub(super) fn insert_preferred(&mut self, word: &str, reading: &str) {
+        if word.is_empty() || reading.is_empty() { return; }
+        self.max_key_bytes = self.max_key_bytes.max(word.len());
+        self.entries.insert(word.to_owned(), vec![reading.to_owned()]);
+    }
+
+    pub(super) fn preferred_prefix<'a, 'b>(&'b self, text: &'a str) -> Option<(&'a str, &'b str)> {
+        let key = longest_prefix(text, self.max_key_bytes, |key| self.entries.contains_key(key))?;
+        Some((key, self.entries.get(key)?.first()?.as_str()))
+    }
+
     pub(super) fn load(path: &Path) -> Result<Self> {
         let mut result = Self::default();
         for (index, line) in read(path)?.lines().enumerate() {
