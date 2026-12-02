@@ -76,11 +76,14 @@ impl ChirpSynthesizer {
             self.cached_angle = None;
             self.kernel.fill([0.0; 2]);
             for (index, chirp) in self.chirp.iter_mut().enumerate() {
-                let phase = (index as f64 * index as f64 * (angle as f64 * -0.5)) as f32;
+                // Keep the quadratic phase in f64 until sin/cos. Rounding
+                // large phases to f32 first introduces avoidable phase error
+                // in high harmonics and at the end of the synthesis window.
+                let phase = index as f64 * index as f64 * (angle as f64 * -0.5);
                 if !phase.is_finite() {
                     return Err(VoiceError::new("Excitation Fourier chirp angle overflows"));
                 }
-                let (sin, cos) = f64::from(phase).sin_cos();
+                let (sin, cos) = phase.sin_cos();
                 *chirp = [cos as f32, -(sin as f32)];
                 self.kernel[index] = *chirp;
                 if index != 0 {
@@ -128,6 +131,33 @@ fn conjugate([real, imag]: Complex) -> Complex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chirp_matches_direct_fourier_at_native_window_size() {
+        let count = 480;
+        let mut synth = ChirpSynthesizer::new(count).unwrap();
+        let mut output = vec![0.0; count];
+        for f0 in [55.0_f32, 110.0, 220.0, 440.0, 880.0, 1760.0] {
+            let angle = -std::f32::consts::TAU * f0 / 48_000.0;
+            let harmonics = ((24_000.0 / f0) as usize).min(count - 1);
+            let mut real = vec![0.0; count];
+            let mut imag = vec![0.0; count];
+            for n in 1..=harmonics {
+                real[n] = (n as f32 * 0.27).cos() / n as f32;
+                imag[n] = (n as f32 * 0.19).sin() / n as f32;
+            }
+            synth.synthesize(angle, &real, &imag, &mut output).unwrap();
+            for (k, &actual) in output.iter().enumerate() {
+                let expected: f64 = (1..=harmonics).map(|n| {
+                    let phase = -f64::from(angle) * n as f64 * k as f64;
+                    let (sin, cos) = phase.sin_cos();
+                    f64::from(real[n]) * cos - f64::from(imag[n]) * sin
+                }).sum();
+                assert!((f64::from(actual) - expected).abs() < 3e-5,
+                    "F0 {f0}, sample {k}: {actual} vs {expected}");
+            }
+        }
+    }
 
     #[test]
     fn cached_kernel_matches_fresh_transform_across_pitch_changes() {
