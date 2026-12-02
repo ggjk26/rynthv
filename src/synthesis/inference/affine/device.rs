@@ -84,7 +84,52 @@ fn transfer(input: &mut impl Write, output: &mut impl Read, job: &Request) -> io
             return Err(io::Error::other("non-finite GPU result"));
         }
     }
+    // Validate real model activations, not just the startup toy matrix.
+    // Sample both axes (including the tail) in every transfer. A mismatch
+    // disables the device and the caller recomputes the entire affine layer.
+    validate_samples(op, &job.input, &values)?;
     Ok(values)
+}
+
+fn validate_samples(op: &Affine, input: &[f32], output: &[f32]) -> io::Result<()> {
+    let cols = op.input_channels();
+    let rows = op.output_channels();
+    let frames = input.len() / cols;
+    for frame in [0, frames / 2, frames - 1] {
+        let x = &input[frame * cols..(frame + 1) * cols];
+        for row in [0, rows / 4, rows / 2, rows - 1] {
+            let expected = op.dot(row, x, None, 0.0)
+                + op.bias().map_or(0.0, |b| b[row]);
+            let actual = output[frame * rows + row];
+            if !within_tolerance(expected, actual) {
+                return Err(io::Error::other(format!(
+                    "GPU affine parity mismatch: layer {}, frame {frame}, channel {row}, CPU {expected}, GPU {actual}",
+                    op.id,
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn within_tolerance(expected: f32, actual: f32) -> bool {
+    expected.is_finite() && actual.is_finite()
+        && (expected - actual).abs() <= 2e-4 + 2e-4 * expected.abs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parity_check_accepts_rounding_but_rejects_corruption() {
+        assert!(within_tolerance(0.0, 0.00001));
+        assert!(within_tolerance(4.0, 4.0001));
+        assert!(!within_tolerance(0.0, 0.01));
+        assert!(!within_tolerance(1.0, 0.9));
+        assert!(!within_tolerance(f32::NAN, 1.0));
+        assert!(!within_tolerance(1.0, f32::INFINITY));
+    }
 }
 
 impl Worker {
