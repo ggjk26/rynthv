@@ -171,7 +171,14 @@ impl<'a> ParameterStream<'a> {
         };
         self.logits.push(logits)?;
         let source_frames = self.physical.frames().min(self.logits.frames());
-        let physical = self.physical.take(source_frames)?;
+        let mut physical = self.physical.take(source_frames)?;
+        // Use the same explicit model voicing override in LF excitation
+        // as in the neural conditions. Preserve the caller's acoustic rows.
+        if self.stage.condition.force_voiced {
+            for frame in physical.values.chunks_exact_mut(CHANNELS) {
+                frame[0] = 1.0;
+            }
+        }
         let logits = self.logits.take(source_frames)?;
         self.excitation.extend(source::excitation_frames(
             &physical,
