@@ -6,7 +6,7 @@ use super::context::ContextImport;
 pub const HELP: &str = r#"RynthV synthesis tools
 
   rynthv-synth render-score --input SCORE.json --wav OUTPUT.wav [OPTIONS]
-  rynthv-synth render-vocoder --input FRAMES.json --wav OUTPUT.wav [--chunk-frames N] [OPTIONS]
+  rynthv-synth render-vocoder --input FRAMES.json --wav OUTPUT.wav [--chunk-frames N] [--dump-stages FILE] [OPTIONS]
   rynthv-synth inspect-voice [OPTIONS]
   rynthv-synth prepare-voice [OPTIONS]
   rynthv-synth import-context --context-file CONTEXT.json [OPTIONS]
@@ -46,7 +46,8 @@ render-score takes explicit note/phone records and writes native float32 WAV.
 See examples/synthesis/mandarin-phrase.json for the score format.
 render-vocoder takes a flat frame-major array of physical 72-channel acoustics.
 It bypasses score, duration, F0 prediction and timbre; optional --chunk-frames
-checks the same model through a bounded streaming schedule.
+checks the same model through a bounded streaming schedule. --dump-stages
+writes diagnostic tensors from an independent full parameter pass plus PCM.
 run-module takes a flat frame-major f32 JSON array and returns intermediate
 model values, not audio. Indices are zero-based.
 "#;
@@ -80,6 +81,7 @@ pub struct VocoderArgs {
     pub input: PathBuf,
     pub wav: PathBuf,
     pub chunk_frames: Option<usize>,
+    pub dump_stages: Option<PathBuf>,
 }
 
 pub struct RenderArgs {
@@ -155,6 +157,7 @@ impl Args {
                         "--dump-duration",
                         "--dump-acoustic",
                         "--chunk-frames",
+                        "--dump-stages",
                         "--profile",
                     ]
                     .contains(key)
@@ -274,15 +277,16 @@ impl Args {
                 .ok_or("render-vocoder requires --input JSON")?);
             let wav = PathBuf::from(values.remove("--wav")
                 .ok_or("render-vocoder requires --wav FILE")?);
+            let dump_stages = values.remove("--dump-stages").map(PathBuf::from);
             let mut paths = std::collections::BTreeSet::new();
-            for path in [Some(&input), Some(&wav), output.as_ref()].into_iter().flatten() {
+            for path in [Some(&input), Some(&wav), output.as_ref(), dump_stages.as_ref()].into_iter().flatten() {
                 let path = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))
                     .map_err(|e| e.to_string())?;
                 if !paths.insert(path) {
                     return Err("Input, WAV, and report must be different files".into());
                 }
             }
-            Some(VocoderArgs { input, wav, chunk_frames })
+            Some(VocoderArgs { input, wav, chunk_frames, dump_stages })
         } else {
             None
         };
