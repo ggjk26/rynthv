@@ -7,6 +7,22 @@ use std::ops::Range;
 use super::{ExpandedFeatures, FeatureNetwork, FrameConditioning};
 
 impl FeatureNetwork<'_> {
+    /// Acoustic A only consumes the main feature branch. Its optional
+    /// auxiliary head may have a different width and must not be executed
+    /// or validated as if it were the main acoustic feature matrix.
+    pub(crate) fn project_main(&self, expanded: &ExpandedFeatures) -> Result<crate::synthesis::inference::Sequence> {
+        let PreparedModule::Affine(projection) = &self.tree.node(self.children[7])?.module else {
+            return Err(VoiceError::new("Feature frame projection is not prepared"));
+        };
+        if expanded.full_width != projection.input_features
+            || expanded.frames.checked_mul(expanded.full_width) != Some(expanded.full.len()) {
+            return Err(VoiceError::new("Invalid main feature projection input"));
+        }
+        let projected = self.tree.execute_node(self.children[7], &expanded.full)?;
+        let output = self.tree.execute_node(self.children[9], &projected)?;
+        crate::synthesis::inference::Sequence::new(expanded.frames, self.configuration.frame_channels, output)
+    }
+
     /// Project a complete sequence through two independent branches that
     /// share the same initial projection.
     pub fn project(&self, expanded: &ExpandedFeatures) -> Result<FrameConditioning> {
