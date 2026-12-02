@@ -35,10 +35,10 @@ pub fn synthesize_with_acoustic_observer(
     duration_identity: Option<u64>,
     phrase: &PreparedPhrase,
     mut checkpoint: impl FnMut(RenderStage) -> Result<()>,
-    observe: impl FnOnce(&crate::synthesis::inference::Sequence) -> Result<()>,
+    observe: impl FnOnce(&crate::synthesis::inference::Sequence) -> std::result::Result<(), String>,
 ) -> Result<RenderResult> {
     let acoustic = synthesize_acoustics(voice, duration_identity, phrase, &mut checkpoint)?;
-    observe(&acoustic.timbre.acoustics)?;
+    observe(&acoustic.timbre.acoustics).map_err(crate::synthesis::voice::VoiceError::new)?;
     checkpoint(RenderStage::Vocoder)?;
     let started = Instant::now();
     #[cfg(feature = "synth-profile")]
