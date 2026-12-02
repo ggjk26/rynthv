@@ -29,6 +29,7 @@ pub struct ExcitationBatch {
 
 pub struct Excitation {
     hop: usize,
+    reference: bool,
     frame_period: f32,
     sample_rate: f32,
     window: Vec<f32>,
@@ -78,6 +79,7 @@ impl Excitation {
             .collect();
         Ok(Self {
             hop,
+            reference: crate::synthesis::execution::kernel() == crate::synthesis::inference::quantized::Kernel::NativeFixed,
             frame_period,
             sample_rate,
             window,
@@ -162,7 +164,13 @@ impl Excitation {
             // Unvoiced acoustic frames can carry a placeholder F0. Do not
             // interpolate that value into the first audible voiced window.
             // Keep the phase clock running for the learned modulation path.
-            phase = advance_phase(&mut previous_hop_cycles, phase, hop_cycles, frame.voicing);
+            phase = if self.reference {
+                // Float32 hop increment, float64 cumulative sum; unvoiced
+                // frames still advance with their supplied physical F0.
+                phase + f64::from(self.frame_period * frame.f0_hz)
+            } else {
+                advance_phase(&mut previous_hop_cycles, phase, hop_cycles, frame.voicing)
+            };
             if !phase.is_finite() {
                 return Err(VoiceError::new("Vocoder excitation phase overflow"));
             }
@@ -205,14 +213,18 @@ impl Excitation {
         let limit = (self.sample_rate * 0.5) / frame.f0_hz;
         // An out-of-range harmonic count skips excitation. A saturating cast
         // would instead create the maximum allowed set of harmonics.
-        let count = if limit < i32::MAX as f32 {
-            limit as usize
+        let width = self.hop * 2;
+        let count = if self.reference {
+            // The reference normalizes by min(floor(Nyquist/F0), width),
+            // even though bin zero is DC and the final bin is not generated.
+            (limit as usize).min(width)
+        } else if limit < i32::MAX as f32 {
+            (limit as usize).min(width - 1)
         } else {
             0
         };
-        // Bin zero is DC; the transform accepts indices 0..length.
-        // Do not normalize against a harmonic that cannot be synthesized.
-        let count = count.min(self.hop * 2 - 1);
+        let normalization_count = count;
+        let count = count.min(width - 1);
         self.waveform.fill(0.0);
         if count == 0 {
             return Ok(());
@@ -236,18 +248,24 @@ impl Excitation {
         }
         let phase_reference = -self.phases[0];
         let fraction = phase.fract() as f32;
-        let normalization = limit.min((self.hop * 2 - 1) as f32);
+        let normalization = limit.min((width - 1) as f32);
         for harmonic in 1..=count {
-            let edge = nyquist_gain(harmonic as f32 / limit);
-            let amplitude = (((self.amplitudes[harmonic - 1] / normalization) / frame.f0_hz)
-                * self.sample_rate)
-                * 0.1
-                * edge;
-            let angle = (fraction - self.frame_period * frame.f0_hz)
-                * harmonic as f32
-                * std::f32::consts::TAU
-                + phase_reference * harmonic as f32
-                + self.phases[harmonic - 1];
+            let (amplitude, angle) = if self.reference {
+                let magnitude = (((self.amplitudes[harmonic - 1] * (1.0 / normalization_count as f32))
+                    / frame.f0_hz) * self.sample_rate) * 0.1;
+                let aligned = self.phases[harmonic - 1] - harmonic as f32 * self.phases[0];
+                let angle = ((fraction - self.frame_period * frame.f0_hz) * harmonic as f32)
+                    * std::f32::consts::TAU + aligned;
+                (magnitude, angle)
+            } else {
+                let edge = nyquist_gain(harmonic as f32 / limit);
+                let amplitude = (((self.amplitudes[harmonic - 1] / normalization) / frame.f0_hz)
+                    * self.sample_rate) * 0.1 * edge;
+                let angle = (fraction - self.frame_period * frame.f0_hz)
+                    * harmonic as f32 * std::f32::consts::TAU
+                    + phase_reference * harmonic as f32 + self.phases[harmonic - 1];
+                (amplitude, angle)
+            };
             let (sine, cosine) = angle.sin_cos();
             self.real[harmonic] = cosine * amplitude;
             self.imag[harmonic] = sine * amplitude;
@@ -329,5 +347,30 @@ mod phase_tests {
         assert_eq!(silent, 12.0);
         assert_eq!(previous, None);
         assert_eq!(advance_phase(&mut previous, silent, 3.0, 1.0), 15.0);
+    }
+}
+
+#[cfg(test)]
+mod native_clock_tests {
+    use super::*;
+    #[test]
+    fn native_clock_consumes_unvoiced_pitch_and_is_chunk_invariant() {
+        let frames = [ExcitationFrame { f0_hz: 220.0, shape: 1.2, voicing: 1.0 },
+            ExcitationFrame { f0_hz: 100.0, shape: 1.2, voicing: 0.0 },
+            ExcitationFrame { f0_hz: 330.0, shape: 1.2, voicing: 1.0 }];
+        let mut source = crate::synthesis::execution::with_native_fixedpoint(|| Excitation::new(240, 0.005, 1.0)).unwrap();
+        let full = source.process(&frames, true).unwrap();
+        let mut expected = 0.0;
+        for (frame, phase) in frames.iter().zip(&full.phase_cycles) {
+            expected += f64::from(0.005_f32 * frame.f0_hz);
+            assert_eq!(*phase, expected);
+        }
+        source.reset();
+        let mut split = Vec::new();
+        for frame in &frames {
+            split.extend(source.process(std::slice::from_ref(frame), false).unwrap().samples);
+        }
+        split.extend(source.process(&[], true).unwrap().samples);
+        assert_eq!(split, full.samples);
     }
 }
