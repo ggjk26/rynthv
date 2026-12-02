@@ -51,8 +51,19 @@ pub fn run(
         rynthv::synthesis::profiling::start();
     }
     let started = Instant::now();
-    let output = engine::synthesize(voice, identity, &phrase, |stage| {
+    let output = engine::synthesize_with_acoustic_observer(voice, identity, &phrase, |stage| {
         eprintln!("合成：{}", stage.label());
+        Ok(())
+    }, |acoustic| {
+        if let Some(path) = &args.dump_acoustic {
+            use rynthv::synthesis::voice::VoiceError;
+            let bytes = serde_json::to_vec(&acoustic.values)
+                .map_err(|e| VoiceError::new(e.to_string()))?;
+            if bytes.len() > 16 * 1024 * 1024 {
+                return Err(VoiceError::new("Acoustic dump exceeds 16 MiB; use a shorter score"));
+            }
+            rynthv::storage::atomic_write(path, &bytes).map_err(VoiceError::new)?;
+        }
         Ok(())
     })
     .map_err(|error| error.to_string());
