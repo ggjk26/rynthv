@@ -200,6 +200,11 @@ impl Gru {
     }
 
     fn step_validated(&self, input: &[f32], state: &mut GruState) -> Result<(), RecurrentError> {
+        if crate::synthesis::execution::kernel() == super::quantized::Kernel::NativeFixed {
+            // TrainSV2 uses ordinary floating-point torch GRU weights, not
+            // MatrixParameter.linear's fixed-point contract for these gates.
+            return crate::synthesis::execution::with_kernel(super::quantized::Kernel::Precise, || self.step_validated(input, state));
+        }
         self.layers[0].execute(input, &mut state.scratch)?;
         self.layers[3].execute_accumulate(&state.hidden, &mut state.scratch)?;
         sigmoid(&state.scratch, &mut state.reset)?;
