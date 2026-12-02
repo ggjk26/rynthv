@@ -58,6 +58,11 @@ pub(crate) fn with_kernel<T>(kernel: Kernel, run: impl FnOnce() -> T) -> T {
     run()
 }
 
+/// Diagnostic-only arithmetic scope; ordinary editor rendering keeps its chosen kernel.
+pub fn with_native_fixedpoint<T>(run: impl FnOnce() -> T) -> T {
+    with_kernel(Kernel::NativeFixed, run)
+}
+
 thread_local! {
     static CURRENT: RefCell<Option<Cancellation>> = const { RefCell::new(None) };
 }
