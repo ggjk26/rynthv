@@ -1,11 +1,13 @@
 //! Optional, process-isolated FP32 device worker. CPU remains the default.
+mod python;
 use super::Affine;
 use crate::synthesis::tuning::{self, Backend};
 use std::{
     io::{self, Read, Write},
     process::{Child, Command, Stdio},
     sync::{Mutex, mpsc},
-    time::Duration,
+    path::Path,
+    time::{Duration, Instant},
 };
 
 struct Request {
@@ -135,14 +137,35 @@ mod tests {
 impl Worker {
     fn start() -> io::Result<Self> {
         let config = tuning::active();
-        let python = &config.python;
         let backend = match config.backend {
             Backend::Cuda => "cuda",
             Backend::DirectMl => "directml",
             Backend::Cpu => return Err(io::Error::other("CPU selected")),
         };
+        let candidates = python::candidates(&config.python);
+        if candidates.is_empty() {
+            return Err(io::Error::other("No Python interpreter found. Select the python.exe shown by IDLE's sys.executable."));
+        }
+        let deadline = Instant::now() + Duration::from_secs(75);
+        let mut errors = Vec::new();
+        for path in candidates {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                errors.push("Automatic search time limit reached; select an interpreter manually.".into());
+                break;
+            }
+            let timeout = remaining.min(Duration::from_secs(if config.python.as_os_str().is_empty() { 20 } else { 60 }));
+            match Self::start_at(&path, backend, timeout) {
+                Ok(worker) => return Ok(worker),
+                Err(error) => errors.push(format!("{}: {error}", path.display())),
+            }
+        }
+        Err(io::Error::other(errors.join("\n")))
+    }
+
+    fn start_at(python: &Path, backend: &str, timeout: Duration) -> io::Result<Self> {
         if !python.is_absolute() || !python.is_file() {
-            return Err(io::Error::other("Select a Python executable"));
+            return Err(io::Error::other("Select an existing absolute Python executable"));
         }
         if cfg!(target_endian = "big") {
             return Err(io::Error::other("unsupported byte order"));
@@ -154,7 +177,9 @@ impl Worker {
             command.creation_flags(0x08000000);
         }
         let mut child = command
-            .args(["-I", "-c", include_str!("device.py"), backend])
+            // Ignore PYTHON* overrides, but retain the user's installed site-packages.
+            // device.py removes the implicit current-directory import path.
+            .args(["-E", "-c", include_str!("device.py"), backend])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -177,8 +202,8 @@ impl Worker {
             }
         })?;
         let name = handshake
-            .recv_timeout(Duration::from_secs(30))
-            .map_err(io::Error::other)??;
+            .recv_timeout(timeout)
+            .map_err(|_| io::Error::other("Python worker startup timed out or closed its output"))??;
         *STATUS.lock().unwrap() = Status::Ready { name, batches: 0 };
         Ok(worker)
     }
