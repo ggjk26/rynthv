@@ -88,8 +88,7 @@ impl<'a> ParameterStream<'a> {
         physical.validate()?;
         let metadata = metadata::from_timbre(controls, physical.frames)?;
         let normalized = self.stage.condition.normalize_with_voicing(
-            physical, self.stage.binary_voicing_condition && crate::synthesis::execution::kernel()
-                != crate::synthesis::inference::quantized::Kernel::NativeFixed,
+            physical, self.stage.binary_voicing_condition && !crate::synthesis::execution::reference_dsp(),
         )?;
         if voice_controls.is_some_and(|values| values.len() != physical.frames) {
             return Err(VoiceError::new(
