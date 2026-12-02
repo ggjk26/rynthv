@@ -3,8 +3,8 @@
 The TrainSV repository's current main branch (`pyproject.toml` version 1.0.0)
 contains a differentiable NHV implementation in `opensv_train/vocoder.py`.
 It is an independent reference, not an official Synthesizer V Studio
-implementation. TrainSV 1.3.1's supplied partial source and regression descriptions have now
-been reviewed; the SV2 2.1 materials contain tests but not the SV2 implementations. Keep the supported model and family contracts separate.
+implementation. TrainSV 1.3.1 and the supplied TrainSV2 2.1 implementation files have now
+been reviewed. No matching SV2 model or native SV2 capture was supplied. Keep the supported model and family contracts separate.
 
 ## Confirmed comparisons
 
@@ -12,11 +12,11 @@ been reviewed; the SV2 2.1 materials contain tests but not the SV2 implementatio
 | --- | --- | --- | --- |
 | Physical frame layout | 72 channels, log of positive F0 at index 1 | Same | Shared diagnostic input |
 | _vocfv2 overwrite flag | Explicitly sets voicing to one for source and neural conditions | Supports 0/1 model flag on both paths | Implemented; other values rejected |
-| Range normalization | Clamp denominator to 1e-5 and result to target bounds | Add 1e-5 to denominator; clip ratio to [-1, 1] | Compare actual normalized activations before changing recovered behavior |
+| Range normalization | Legacy NHV clamps denominator and final bounds; SV2 clips ratio to [-1,1] with epsilon | Model-topology-specific normalization now matches these separate conventions | Verify actual normalized activations on matching model |
 | LF source | Binary voicing, cumulative phase, integer count normalization | Continuous source confidence, trapezoidal voiced phase, continuous count and Nyquist taper | Intentional/experimental differences; listening and same-input evidence required |
 | Final spectral overlap | Exactly one analysis window per acoustic frame | Last spectral response held for residual overlap | Boundary difference; check end-of-phrase samples |
 | Residual analysis/synthesis bank | Analysis begins at -33; initial synthesis impulses held at zero | Legacy 13-child program uses the reference boundary; positional SV2 unchanged | Direct convolution tests added; matching-model capture still required |
-| Native SV2 positional condition | Not present in this main-branch 13-child reference | Supports positional GRU child where present | Requires the separate SV2 reference |
+| Native SV2 positional condition | TrainSV2 2.1 projects 64 spectral channels and appends sin/cos before torch GRU | Same structural layout; different arithmetic implementation | Compare actual recurrent output |
 | Root noise gain / sample-domain normalizer | Not applied by this reference | Parsed, not applied | No verified semantics; do not apply arbitrary gain |
 
 ## Local reproduction (no model uploads)
@@ -77,3 +77,31 @@ The supplied SV2 2.1 tests import `trainsv2.sv2_acoustic`,
 are the next useful reference; tests alone do not establish the native
 SV2 GRU computation. Do not extrapolate legacy source boundaries or
 fixed-point/activation behavior to the native positional program.
+
+## TrainSV2 2.1 reference arithmetic (experimental)
+
+The supplied `layers.py` implements fixed-point products with round-to-even
+input quantization using the model's second header word, per-product rounded
+multiplication and signed 16-bit saturation after each addition. This differs
+from the existing dynamic Fixed14 preview kernel. The new opt-in
+`render-vocoder --quantization native` scope preserves original 8/16-bit
+weight codes, uses ordered convolution taps and the reference FMA/reciprocal
+activation grid. Normal editor rendering does not select this scope.
+Native SV2 diagnostics also use the reference filterbank boundary convention.
+The reference's positional projection and GRU use floating point; they are
+excluded from the new fixed-point path. Transposed convolution remains float.
+
+The new path is a CPU numerical experiment, not a native CUDA backend.
+It does not reproduce all reference DSP: LF phase, harmonic normalization,
+Nyquist taper, final overlap and noise generation are separate comparisons.
+GRU arithmetic and reference-level numerical parity remain unverified.
+
+```powershell
+rynthv-synth render-vocoder --voice VOICE_PATH --input frames.json --wav candidate.wav --dump-stages candidate.json --quantization native
+python scripts/compare_trainsv_vocoder.py --family sv2 --trainsv PATH_TO_TRAINSV2 --model LOCAL_SUPPORTED_MODEL_DIRECTORY --frames frames.json --reference-quantization native --rynthv-stages candidate.json --rynthv-wav candidate.wav --output-dir reference
+```
+
+The local supported reference model directory must already contain the matching
+model's manifest and property files. This workflow does not acquire, decrypt
+or redistribute voice models. The original uploaded source and capture files
+are not included in the RynthV repository.
