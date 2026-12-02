@@ -95,7 +95,28 @@ pub fn run(
         .sum::<f64>()
         / output.audio.samples().len() as f64)
         .sqrt();
+    // Diagnose the native components on the same visible timeline without
+    // the editor mixer, peak normalization or destructive postprocessing.
+    let components = &output.state.components;
+    let primary = components.component_samples(&output.audio, false)
+        .map_err(|error| error.to_string())?;
+    let secondary = components.component_samples(&output.audio, true)
+        .map_err(|error| error.to_string())?;
+    let power = |samples: &[f32]| samples.iter()
+        .map(|&v| f64::from(v).powi(2)).sum::<f64>();
+    let primary_power = power(primary);
+    let secondary_power = power(secondary);
+    let count = primary.len().max(1) as f64;
+    let total_power = primary_power + secondary_power;
     Ok(json!({
+        "native_components": {
+            "primary_rms": (primary_power / count).sqrt(),
+            "secondary_rms": (secondary_power / count).sqrt(),
+            "secondary_power_fraction": if total_power > 0.0 { secondary_power / total_power } else { 0.0 },
+            "primary_peak": primary.iter().fold(0.0_f32, |p, v| p.max(v.abs())),
+            "secondary_peak": secondary.iter().fold(0.0_f32, |p, v| p.max(v.abs())),
+            "note": "Native components are not stereo channels; fraction is computed before summation."
+        },
         "wav": args.wav,
         "sample_rate": output.audio.sample_rate(),
         "channels": output.audio.layout().channels(),
