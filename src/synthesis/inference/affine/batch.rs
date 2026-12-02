@@ -115,6 +115,7 @@ impl Affine {
             let mut done = 0;
             if frames >= 8
                 && self.output_channels() >= 8
+                && !(kernel == Kernel::NativeFixed && self.matrix.quantization().is_some())
                 && self.matrix.float_row(0).is_some()
                 && std::arch::is_x86_feature_detected!("avx2")
             {
