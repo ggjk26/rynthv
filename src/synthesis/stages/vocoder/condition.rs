@@ -29,6 +29,8 @@ pub struct VocoderCondition {
     pub sample_rate: u32,
     pub frame_seconds: f32,
     pub frame_samples: usize,
+    /// Model-declared overwrite of the physical and neural voicing input.
+    pub force_voiced: bool,
     /// Child 1 is a separate sample-domain normalizer. It does not normalize
     /// the 72 acoustic features; its consumption belongs to the root program.
     pub sample_normalizer_node: usize,
@@ -65,11 +67,12 @@ impl VocoderCondition {
         // pitch transform, and no alternate excitation module. Unsupported
         // variants must not silently run this numerical program. The 48-byte
         // layout has no input-overwrite switch; the 52-byte layout stores it
-        // as its final word. Only disabled input overwrite is implemented.
+        // as its final word. The TrainSV NHV reference treats this boolean
+        // as a voicing overwrite on both the source and network inputs.
         if words[0] != CHANNELS as u32
             || words[1] != 1
             || words[4..12] != [72, 1, 1, 0, 1, 1, 1, 0]
-            || (words.len() == 13 && words[12] != 0)
+            || (words.len() == 13 && words[12] > 1)
         {
             return Err(VoiceError::new("Unsupported vocoder condition layout"));
         }
@@ -104,6 +107,7 @@ impl VocoderCondition {
             frame_seconds,
             frame_samples: (sample_rate as f32 * frame_seconds).round() as usize,
             sample_normalizer_node: node.children[1],
+            force_voiced: words.get(12).copied() == Some(1),
         })
     }
 
@@ -132,6 +136,8 @@ impl VocoderCondition {
             for (channel, &value) in frame.iter().enumerate() {
                 let value = if channel == PITCH_CHANNEL {
                     value.ln()
+                } else if channel == 0 && self.force_voiced {
+                    1.0
                 } else if channel == 0 && binary_voicing {
                     // Preserve the recovered DDS vocoder input contract.
                     if value > 0.5 { 1.0 } else { 0.0 }
@@ -145,5 +151,34 @@ impl VocoderCondition {
             }
         }
         Ok(normalized)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn force_voiced_overrides_only_voicing_condition() {
+        let mut condition = VocoderCondition {
+            normalizer: RangeNormalizer::new(vec![0.0; CHANNELS].into(), vec![10.0; CHANNELS].into(), &[0.0, 1.0]).unwrap(),
+            sample_rate: 48_000,
+            frame_seconds: 0.005,
+            frame_samples: 240,
+            sample_normalizer_node: 0,
+            force_voiced: false,
+        };
+        let mut input = Sequence::zeros(1, CHANNELS).unwrap();
+        input.values[0] = 0.2;
+        input.values[1] = 220.0;
+        input.values[2] = 0.7;
+        let regular = condition.normalize(&input).unwrap();
+        condition.force_voiced = true;
+        let forced = condition.normalize_with_voicing(&input, true).unwrap();
+        let expected = condition.normalizer.normalize_scalar(0, 1.0, true).unwrap();
+        assert_eq!(forced.values[0], expected);
+        assert_ne!(regular.values[0], forced.values[0]);
+        assert_eq!(regular.values[1..], forced.values[1..]);
+        assert_eq!(input.values[0], 0.2);
     }
 }
