@@ -6,7 +6,7 @@ use super::context::ContextImport;
 pub const HELP: &str = r#"RynthV synthesis tools
 
   rynthv-synth render-score --input SCORE.json --wav OUTPUT.wav [OPTIONS]
-  rynthv-synth render-vocoder --input FRAMES.json --wav OUTPUT.wav [--chunk-frames N] [--dump-stages FILE] [--quantization float|native] [OPTIONS]
+  rynthv-synth render-vocoder --input FRAMES.json --wav OUTPUT.wav [--chunk-frames N] [--dump-stages FILE] [--quantization float|native] [--dsp smooth|reference] [OPTIONS]
   rynthv-synth inspect-voice [OPTIONS]
   rynthv-synth prepare-voice [OPTIONS]
   rynthv-synth import-context --context-file CONTEXT.json [OPTIONS]
@@ -83,6 +83,7 @@ pub struct VocoderArgs {
     pub chunk_frames: Option<usize>,
     pub dump_stages: Option<PathBuf>,
     pub native_fixedpoint: bool,
+    pub reference_dsp: Option<bool>,
 }
 
 pub struct RenderArgs {
@@ -160,6 +161,7 @@ impl Args {
                         "--chunk-frames",
                         "--dump-stages",
                         "--quantization",
+                        "--dsp",
                         "--profile",
                     ]
                     .contains(key)
@@ -288,6 +290,14 @@ impl Args {
                     _ => return Err("--quantization must be float or native".into()),
                 },
             };
+            let reference_dsp = match values.remove("--dsp") {
+                None => None,
+                Some(value) => match value.to_str() {
+                    Some("smooth") => Some(false),
+                    Some("reference") => Some(true),
+                    _ => return Err("--dsp must be smooth or reference".into()),
+                },
+            };
             let mut paths = std::collections::BTreeSet::new();
             for path in [Some(&input), Some(&wav), output.as_ref(), dump_stages.as_ref()].into_iter().flatten() {
                 let path = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))
@@ -296,7 +306,7 @@ impl Args {
                     return Err("Input, WAV, and report must be different files".into());
                 }
             }
-            Some(VocoderArgs { input, wav, chunk_frames, dump_stages, native_fixedpoint })
+            Some(VocoderArgs { input, wav, chunk_frames, dump_stages, native_fixedpoint, reference_dsp })
         } else {
             None
         };
