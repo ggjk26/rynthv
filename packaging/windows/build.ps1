@@ -6,9 +6,10 @@ $OutDir = [IO.Path]::GetFullPath($OutDir)
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $stage = Join-Path ([IO.Path]::GetTempPath()) ("RynthV-msix-" + [guid]::NewGuid())
 New-Item -ItemType Directory "$stage/Assets" -Force | Out-Null
+$devCert = $null
 function Check([string]$Name) { if ($LASTEXITCODE -ne 0) { throw "$Name failed ($LASTEXITCODE)" } }
 try {
-  foreach ($name in @("rynthv.exe","rynthv-synth.exe","rynthv-flat-inspect.exe")) {
+  foreach ($name in @("rynthv.exe","rynthv-synth.exe","rynthv-flat-inspect.exe","rynthv-daw-render.exe")) {
     Copy-Item -LiteralPath (Join-Path $BinDir $name) -Destination $stage
   }
   foreach ($name in @("README.md","LICENSE","MOZC-DICTIONARY-LICENSE.txt")) { Copy-Item "$root/$name" $stage }
@@ -25,7 +26,7 @@ try {
   $icon = [Drawing.Image]::FromFile("$root/assets/branding/app-icon.png")
   try {
     foreach ($entry in @(@("StoreLogo",50),@("Square150",150),@("Square44",44))) {
-      $bmp = New-Object Drawing.Bitmap ([int]$entry[1]),([int]$entry[1])
+      $bmp = [Drawing.Bitmap]::new([int]$entry[1],[int]$entry[1])
       $g = [Drawing.Graphics]::FromImage($bmp)
       try { $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
         $g.DrawImage($icon,0,0,$bmp.Width,$bmp.Height)
@@ -39,15 +40,21 @@ try {
   $msix = "$OutDir/RynthV-Windows-x64.msix"
   & "$($sdk.FullName)/x64/makeappx.exe" pack /d $stage /p $msix /o
   Check MakeAppx
+  # A tagged distribution must use a persistent publisher certificate.
+  # PR/development builds get a short-lived, explicitly test-only signature.
   if ($env:RYNTHV_SIGN_PFX_BASE64) {
     $pfx = Join-Path $stage "signing.pfx"
     [IO.File]::WriteAllBytes($pfx,[Convert]::FromBase64String($env:RYNTHV_SIGN_PFX_BASE64))
-    & "$($sdk.FullName)/x64/signtool.exe" sign /fd SHA256 /f $pfx /p $env:RYNTHV_SIGN_PFX_PASSWORD $msix
-    Check SignTool
-    Remove-Item $pfx -Force
+    $sign = @("/f",$pfx,"/p",$env:RYNTHV_SIGN_PFX_PASSWORD)
   } else {
-    Write-Warning "Unsigned MSIX: Windows requires a trusted publisher signature before installation. No trust store is changed."
+    if ($env:GITHUB_REF -like "refs/tags/v*") { throw "Production MSIX signing requires RYNTHV_SIGN_PFX_BASE64 and RYNTHV_SIGN_PFX_PASSWORD" }
+    $devCert = New-SelfSignedCertificate -Subject $manifest.Package.Identity.Publisher -Type CodeSigningCert -CertStoreLocation "Cert:\CurrentUser\My" -NotAfter (Get-Date).AddDays(30)
+    Export-Certificate -Cert $devCert -FilePath "$OutDir/RynthV-Development.cer" | Out-Null
+    $sign = @("/sha1",$devCert.Thumbprint)
+    Write-Warning "Development signature only. Trust is never installed automatically."
   }
+  & "$($sdk.FullName)/x64/signtool.exe" sign /fd SHA256 @sign $msix
+  Check SignTool
   $csc = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
   $args = @("/nologo","/target:winexe","/platform:x64","/reference:System.Windows.Forms.dll","/reference:System.Drawing.dll",
     "/reference:System.IO.Compression.dll","/reference:System.IO.Compression.FileSystem.dll",
@@ -59,10 +66,9 @@ try {
   }
   & $csc @args "$PSScriptRoot/Setup.cs"
   Check SetupCompiler
-  if ($env:RYNTHV_SIGN_PFX_BASE64) {
-    $pfx = Join-Path $stage "signing.pfx"
-    [IO.File]::WriteAllBytes($pfx,[Convert]::FromBase64String($env:RYNTHV_SIGN_PFX_BASE64))
-    & "$($sdk.FullName)/x64/signtool.exe" sign /fd SHA256 /f $pfx /p $env:RYNTHV_SIGN_PFX_PASSWORD "$OutDir/RynthV-Setup.exe"
-    Check SignTool
-  }
-} finally { Remove-Item $stage -Recurse -Force }
+  & "$($sdk.FullName)/x64/signtool.exe" sign /fd SHA256 @sign "$OutDir/RynthV-Setup.exe"
+  Check SignTool
+} finally {
+  if ($devCert) { Remove-Item "Cert:\CurrentUser\My\$($devCert.Thumbprint)" -Force }
+  Remove-Item $stage -Recurse -Force
+}
