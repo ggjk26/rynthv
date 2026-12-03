@@ -56,10 +56,31 @@ fn installations(paths: &mut Vec<PathBuf>, root: PathBuf) {
 }
 
 pub(super) fn candidates(selected: &Path) -> Vec<PathBuf> {
+    candidates_for(selected, "inspect")
+}
+
+pub(super) fn candidates_for(selected: &Path, mode: &str) -> Vec<PathBuf> {
     if !selected.as_os_str().is_empty() {
         return vec![normalize(selected)];
     }
     let mut paths = Vec::new();
+    // Setup uses isolated environments, discovered before unrelated PATH
+    // interpreters. Manual selection remains authoritative.
+    #[cfg(windows)]
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        let root = PathBuf::from(local).join("RynthVRuntime");
+        let folders: &[&str] = match mode {
+            "cuda" => &["cuda"],
+            "directml" => &["directml"],
+            _ => &["cuda", "directml"],
+        };
+        for folder in folders {
+            add(&mut paths, root.join(folder).join("Scripts").join(EXECUTABLE));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = mode;
+
     for key in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
         if let Some(root) = env::var_os(key) {
             add(&mut paths, normalize(Path::new(&root)));
