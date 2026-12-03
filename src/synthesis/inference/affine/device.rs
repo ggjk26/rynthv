@@ -135,14 +135,8 @@ mod tests {
 }
 
 impl Worker {
-    fn start() -> io::Result<Self> {
-        let config = tuning::active();
-        let backend = match config.backend {
-            Backend::Cuda => "cuda",
-            Backend::DirectMl => "directml",
-            Backend::Cpu => return Err(io::Error::other("CPU selected")),
-        };
-        let candidates = python::candidates(&config.python);
+    fn start(python: &Path, mode: &str) -> io::Result<(Self, String)> {
+        let candidates = python::candidates(python);
         if candidates.is_empty() {
             return Err(io::Error::other("No Python interpreter found. Select the python.exe shown by IDLE's sys.executable."));
         }
@@ -154,8 +148,8 @@ impl Worker {
                 errors.push("Automatic search time limit reached; select an interpreter manually.".into());
                 break;
             }
-            let timeout = remaining.min(Duration::from_secs(if config.python.as_os_str().is_empty() { 20 } else { 60 }));
-            match Self::start_at(&path, backend, timeout) {
+            let timeout = remaining.min(Duration::from_secs(if python.as_os_str().is_empty() { 20 } else { 60 }));
+            match Self::start_at(&path, mode, timeout) {
                 Ok(worker) => return Ok(worker),
                 Err(error) => errors.push(format!("{}: {error}", path.display())),
             }
@@ -163,7 +157,7 @@ impl Worker {
         Err(io::Error::other(errors.join("\n")))
     }
 
-    fn start_at(python: &Path, backend: &str, timeout: Duration) -> io::Result<Self> {
+    fn start_at(python: &Path, backend: &str, timeout: Duration) -> io::Result<(Self, String)> {
         if !python.is_absolute() || !python.is_file() {
             return Err(io::Error::other("Select an existing absolute Python executable"));
         }
@@ -204,9 +198,13 @@ impl Worker {
         let name = handshake
             .recv_timeout(timeout)
             .map_err(|_| io::Error::other("Python worker startup timed out or closed its output"))??;
-        *STATUS.lock().unwrap() = Status::Ready { name, batches: 0 };
-        Ok(worker)
+        Ok((worker, name))
     }
+}
+
+/// Import PyTorch in a separate, short-lived process without touching the active renderer.
+pub fn inspect_python(path: &Path) -> io::Result<String> {
+    Worker::start(path, "inspect").map(|(_, details)| details)
 }
 
 impl Drop for Worker {
@@ -241,8 +239,17 @@ fn initialize(slot: &mut Option<Worker>) {
         return;
     }
     *STATUS.lock().unwrap() = Status::Starting;
-    match Worker::start() {
-        Ok(worker) => *slot = Some(worker),
+    let config = tuning::active();
+    let mode = match config.backend {
+        Backend::Cuda => "cuda",
+        Backend::DirectMl => "directml",
+        Backend::Cpu => { failed(io::Error::other("CPU selected")); return; }
+    };
+    match Worker::start(&config.python, mode) {
+        Ok((worker, name)) => {
+            *slot = Some(worker);
+            *STATUS.lock().unwrap() = Status::Ready { name, batches: 0 };
+        }
         Err(error) => failed(error),
     }
 }

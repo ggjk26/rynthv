@@ -4,6 +4,30 @@ use crate::synthesis::{
     tuning::{self, Backend},
 };
 
+fn inspect(ui: &mut Ui, lang: super::super::UiLanguage, path: &std::path::Path) {
+    let id = ui.id().with("pytorch-import");
+    type Report = (std::path::PathBuf, Option<String>);
+    let report = ui.data(|data| data.get_temp::<Report>(id));
+    let busy = report.as_ref().is_some_and(|(_, result)| result.is_none());
+    let label = lang.text("检测所选 Python 的 PyTorch", "Check PyTorch in selected Python", "選択した Python の PyTorch を確認");
+    if ui.add_enabled(!busy, Button::new(label)).clicked() {
+        let target = path.to_owned();
+        ui.data_mut(|data| data.insert_temp(id, (target.clone(), None::<String>)));
+        let ctx = ui.ctx().clone();
+        if let Err(error) = std::thread::Builder::new().spawn(move || {
+            let info = device::inspect_python(&target).unwrap_or_else(|error| error.to_string());
+            ctx.data_mut(|data| data.insert_temp(id, (target, Some(info))));
+            ctx.request_repaint();
+        }) {
+            ui.data_mut(|data| data.insert_temp(id, (path.to_owned(), Some(error.to_string()))));
+        }
+    }
+    if busy { ui.spinner(); }
+    if let Some((target, Some(info))) = report && target == path {
+        ui.add(Label::new(info).wrap());
+    }
+}
+
 pub(super) fn show(app: &mut App, ui: &mut Ui) {
     let lang = app.preferences.language;
     let config = &mut app.preferences.tuning;
@@ -46,10 +70,11 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         } else {
             ui.add(Label::new(config.python.display().to_string()).wrap());
         }
+        inspect(ui, lang, &config.python);
         ui.weak(lang.text("可在 IDLE 中运行 import sys; print(sys.executable)，然后选择该文件。支持同目录的 pythonw.exe。", "In IDLE, run import sys; print(sys.executable), then select that file. pythonw.exe is accepted.", "IDLE で import sys; print(sys.executable) を実行し、そのファイルを選択してください。pythonw.exe にも対応します。"));
-        ui.weak(lang.text("需安装 NumPy 和 CUDA 版 PyTorch 或 torch-directml。音质优先模式下，大型全连接层可使用 GPU。",
-            "Requires NumPy and CUDA PyTorch or torch-directml. Quality first enables GPU use for large dense layers.",
-            "NumPy と CUDA 版 PyTorch または torch-directml が必要です。音質優先時に大規模な全結合層を GPU で処理します。"));
+        ui.weak(lang.text("GPU 推理使用 CUDA 版 PyTorch 或 torch-directml。音质优先模式下，大型全连接层可使用 GPU。",
+            "GPU inference uses CUDA PyTorch or torch-directml. Quality first enables GPU use for large dense layers.",
+            "GPU 推論には CUDA 版 PyTorch または torch-directml を使用します。音質優先時に大規模な全結合層を GPU で処理します。"));
     }
     ui.label(format!(
         "{} · {}",
@@ -166,9 +191,9 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     }
     if &resolved != active {
         ui.label(lang.text(
-            "重启 RynthV 后应用更改。检测按钮仅检查本次启动的设置。",
-            "Restart RynthV to apply changes. Check only tests the current session.",
-            "変更は RynthV の再起動後に適用されます。確認は現在のセッション設定を使用します。",
+            "重启 RynthV 后将新设置用于合成。",
+            "Restart RynthV to use these settings for synthesis.",
+            "変更した合成設定は RynthV の再起動後に適用されます。",
         ));
     }
 }

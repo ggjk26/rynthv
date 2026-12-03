@@ -46,7 +46,7 @@ fn installations(paths: &mut Vec<PathBuf>, root: PathBuf) {
     if !root.is_absolute() { return; }
     let Ok(entries) = fs::read_dir(root) else { return; };
     let mut dirs: Vec<_> = entries.filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("Python"))
+        .filter(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase().starts_with("python"))
         .map(|entry| entry.path()).collect();
     dirs.sort();
     dirs.reverse();
@@ -73,10 +73,22 @@ pub(super) fn candidates(selected: &Path) -> Vec<PathBuf> {
             add(&mut paths, dir.join("python3"));
         }
     }
+    // Conda records named environments here even when the editor starts from Explorer.
+    #[cfg(windows)]
+    if let Some(home) = env::var_os("USERPROFILE") {
+        let registry = PathBuf::from(home).join(".conda").join("environments.txt");
+        if let Ok(entries) = fs::read_to_string(registry) {
+            for root in entries.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                add(&mut paths, Path::new(root).join(EXECUTABLE));
+            }
+        }
+    }
     #[cfg(windows)]
     {
         if let Some(root) = env::var_os("LOCALAPPDATA") {
-            installations(&mut paths, PathBuf::from(root).join("Programs").join("Python"));
+            let root = PathBuf::from(root);
+            installations(&mut paths, root.join("Programs").join("Python"));
+            installations(&mut paths, root.join("Python"));
         }
         if let Some(root) = env::var_os("ProgramFiles") {
             installations(&mut paths, PathBuf::from(root));
