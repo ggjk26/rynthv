@@ -398,7 +398,7 @@ fn align(notes: &mut [MidiNote], time: &TimeAxis, labels: &[Label]) -> usize {
             if amount > overlap { overlap = amount; best = Some(j); }
         }
         if let Some(j) = best {
-            note.lyrics = Some(if previous == Some(j) && start-previous_end <= 0.12 { "-".into() } else { labels[j].text.trim().into() });
+            note.lyrics = Some(if previous == Some(j) && start-previous_end < crate::synthesis::score::FRAME_SECONDS { "-".into() } else { labels[j].text.trim().into() });
             seen.insert(j);
         }
         previous = best;
@@ -533,6 +533,15 @@ mod tests {
         let notes = segment(&frames,8,&time,0.5);
         assert_eq!(notes.iter().map(|n|n.pitch).collect::<Vec<_>>(),vec![60,64]);
         assert!(notes[0].onset+notes[0].duration < notes[1].onset);
+    }
+    #[test]
+    fn melisma_does_not_inherit_across_real_rest() {
+        let time=TimeAxis::default();
+        let mut notes=segment(&[Some(60.0);20].into_iter().chain([None;5]).chain([Some(64.0);20]).collect::<Vec<_>>(),8,&time,0.45);
+        let labels=[Label{start:0.0,end:0.45,text:"love".into()}];
+        assert_eq!(align(&mut notes,&time,&labels),1);
+        assert_eq!(notes.len(),2);
+        assert_eq!(notes[1].lyrics.as_deref(),Some("love"));
     }
     #[test]
     fn midi_roundtrip_lyrics_and_timing() {

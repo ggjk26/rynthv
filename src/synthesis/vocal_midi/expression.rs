@@ -33,6 +33,27 @@ impl VocalTranscription {
     }
     pub fn voiced_frames(&self)->usize{self.pitch_frames.iter().flatten().count()}
     pub fn has_syllables(&self)->bool{!self.syllables.is_empty()}
+    pub fn syllable_preview(&self,onset:i64)->Option<(&str,&str)>{
+        self.syllables.get(&onset).map(|s|(s.word.as_str(),s.phones.as_str()))
+    }
+    /// A separate, lossless-in-time diagnostic export. Unvoiced frames retain
+    /// their timestamps and have empty frequency/pitch columns.
+    pub fn export_f0(&self,path:&std::path::Path)->Result<(),String>{
+        use std::io::Write;
+        let mut file=std::io::BufWriter::new(std::fs::File::create(path).map_err(|e|e.to_string())?);
+        writeln!(file,"time_seconds,f0_hz,midi_pitch").map_err(|e|e.to_string())?;
+        for (i,frame) in self.pitch_frames.iter().enumerate(){
+            let t=i as f64*0.01;
+            match frame {
+                Some(p) if p.is_finite() && (0.0..=127.0).contains(p)=>{
+                    let hz=440.0*2.0_f64.powf((f64::from(*p)-69.0)/12.0);
+                    writeln!(file,"{t:.2},{hz:.6},{p:.6}").map_err(|e|e.to_string())?;
+                }
+                _=>writeln!(file,"{t:.2},,").map_err(|e|e.to_string())?
+            }
+        }
+        file.flush().map_err(|e|e.to_string())
+    }
     /// Standard MIDI has no independent singing-phoneme field. Offer a
     /// readable lyric export as well as the legacy literal-phone text export.
     pub fn midi_for_export(&self,literal_phones:bool)->MidiFile{
@@ -136,6 +157,37 @@ mod tests{
         let PitchControl::Curve(c)=&curves[2]else{panic!()};
         assert!((target.seconds_at(c.range().unwrap().0+offset)-2.6).abs()<1e-7);
         assert!(r.curves(&target,offset,0.0).unwrap().is_empty());
+    }
+    #[test]
+    fn native_import_is_one_undoable_edit(){
+        let r=sample();
+        let mut project=crate::model::Project::default();
+        project.time.tempo[0].bpm=90.0;
+        project.time.start_time_seconds=2.0;
+        let before=project.clone();
+        let mut editor=crate::editor::Editor::new(project);
+        let summary=editor.import_vocal_transcription(&r,1.0).unwrap();
+        assert_eq!(summary.tracks,1);
+        assert_eq!(summary.notes,3);
+        assert_eq!(editor.project.time,before.time);
+        assert_eq!(editor.notes()[0].lyrics,"tonight");
+        assert_eq!(editor.notes()[1].phonemes,"n ay t");
+        assert_eq!(editor.group().unwrap().pitch_controls.len(),3);
+        editor.undo();
+        assert_eq!(editor.project,before);
+        editor.redo();
+        assert_eq!(editor.group().unwrap().pitch_controls.len(),3);
+    }
+    #[test]
+    fn f0_export_preserves_unvoiced_rows(){
+        let r=sample();
+        let path=std::env::temp_dir().join(format!("rynthv-f0-{}.csv",uuid::Uuid::new_v4()));
+        r.export_f0(&path).unwrap();
+        let data=std::fs::read_to_string(&path).unwrap();
+        let _=std::fs::remove_file(path);
+        assert_eq!(data.lines().count(),81);
+        assert_eq!(data.lines().nth(21),Some("0.20,,"));
+        assert!(data.lines().nth(11).unwrap().starts_with("0.10,"));
     }
     #[test]
     fn original_lyrics_and_explicit_phones_stay_separate(){

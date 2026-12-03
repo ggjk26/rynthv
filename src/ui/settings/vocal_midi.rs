@@ -1,5 +1,5 @@
 mod models;
-use crate::{app::{App, MidiImport, MidiImportMode, MidiImportPhase}, };
+use crate::app::{App, MidiImport, MidiImportMode, MidiImportPhase};
 use crate::synthesis::vocal_midi::{self, Options,VocalTranscription};
 use eframe::egui::*;
 use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}};
@@ -141,7 +141,11 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                     let n=&notes[i];
                     ui.horizontal(|ui|{
                         ui.monospace(format!("{:7.2}s  {:5.0}ms  MIDI {:3}",file.time.seconds_at(n.onset),(file.time.seconds_at(n.onset+n.duration)-file.time.seconds_at(n.onset))*1000.0,n.pitch));
-                        ui.label(n.lyrics.as_deref().unwrap_or("—"));
+                        if let Some((word,phones))=result.syllable_preview(n.onset){
+                            ui.label(word);
+                            ui.weak(phones);
+                        }else{ui.label(n.lyrics.as_deref().unwrap_or("—"));}
+
                     });
                 }
             });
@@ -153,6 +157,12 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         ui.weak(t("0 仅导入音符，1 完整保留有效音高；曲线不会连接休止或失声区。","0 imports notes only; 1 retains valid F0. Curves do not bridge rests or unvoiced frames.","0 はノートのみ、1 は有効な F0 を保持。休符・無声区間は接続しません。"));
         if result.has_syllables(){ui.checkbox(&mut tool.midi_literal_phones,t("MIDI 歌词使用显式音素（兼容旧方式）","Use literal phoneme lyrics in MIDI (legacy)","MIDI 歌詞に音素表記を使用（旧方式）"));}
         if ui.add_enabled(app.midi_import.is_none(),Button::new(t("导入当前工程：音符、歌词与音高曲线","Import notes, lyrics and pitch curves","ノート・歌詞・音高曲線をインポート"))).clicked(){native_import=Some((result.clone(),*strength));}
+        if ui.add_enabled(result.voiced_frames()>0,Button::new(t("导出原始 F0 数据 CSV…","Export measured F0 CSV…","F0 データ CSV 出力…"))).clicked(){
+            if let Some(mut path)=rfd::FileDialog::new().add_filter("CSV",&["csv"]).set_file_name("vocal-f0.csv").save_file(){
+                if path.extension().is_none(){path.set_extension("csv");}
+                match result.export_f0(&path){Ok(())=>{app.status=format!("F0: {}",path.display());tool.error=None;},Err(e)=>tool.error=Some(e)}
+            }
+        }
         if ui.button(t("导出 MIDI…","Export MIDI…","MIDI を保存…")).clicked() {
             if let Some(mut path) = rfd::FileDialog::new().add_filter("MIDI",&["mid"]).set_file_name("vocal.mid").save_file() {
                 if path.extension().is_none() { path.set_extension("mid"); }
@@ -163,14 +173,23 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             }
         }
         if ui.add_enabled(app.midi_import.is_none(),Button::new(t("仅导入 MIDI 音符","Import MIDI notes only","MIDI ノートのみ追加"))).clicked() {
-            let file = vocal_midi::at_project_time(file,&app.editor.project.time);
+            let file = vocal_midi::at_project_time(&result.midi_for_export(tool.midi_literal_phones),&app.editor.project.time);
             import = Some(MidiImport { path: tool.audio.clone().unwrap_or_default(), mode: MidiImportMode::Tracks, phase: MidiImportPhase::Ready { file, selected:vec![true] }, validation_error: None });
         }
     }
     if let Some((result,strength))=native_import {
+        crate::ui::phonemes::phoneme_deactivate(app);
         app.commit_lyric();
         match app.editor.import_vocal_transcription(&result,strength){
-            Ok(summary)=>{app.settings=false;app.piano_collapsed=false;app.view.arrangement_collapsed=false;app.status=format!("{}: {}",t("已导入人声识别音符","Imported vocal notes","歌声ノートをインポート"),summary.notes);},
+            Ok(summary)=>{
+                app.settings=false;app.piano_collapsed=false;app.view.arrangement_collapsed=false;
+                if let Some(first)=app.editor.notes().first(){
+                    let offset=app.editor.active_ref().map_or(0,|r|r.blick_offset);
+                    let start=crate::model::beats(first.onset+offset).floor().max(0.0);
+                    app.view.piano.start=start;app.view.arrangement.start=start;
+                    app.view.top_pitch=(first.pitch+9).clamp(12,127) as f32;
+                }
+                app.status=format!("{}: {}",t("已导入人声识别音符","Imported vocal notes","歌声ノートをインポート"),summary.notes);},
             Err(error)=>app.vocal_midi.error=Some(error),
         }
     }

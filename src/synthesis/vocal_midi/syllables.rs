@@ -73,7 +73,7 @@ pub(super) fn distribute(notes:&mut Vec<MidiNote>,time:&TimeAxis,labels:&[Label]
         let mut end=start+1;
         while end<notes.len(){
             let (a,b)=seconds(&notes[end],time);
-            if notes[end].lyrics.as_deref()!=Some("-")||a-seconds(&notes[end-1],time).1>0.005||overlap(a,b,label)<(b-a)*0.5{break;}
+            if notes[end].lyrics.as_deref()!=Some("-")||a-seconds(&notes[end-1],time).1>=crate::synthesis::score::FRAME_SECONDS||overlap(a,b,label)<(b-a)*0.5{break;}
             end+=1;
         }
         let mut local=notes[start..end].to_vec();
