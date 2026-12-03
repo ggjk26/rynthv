@@ -53,7 +53,9 @@ def intervals(result):
     stamps = result.time_stamps
     if stamps is None:
         raise RuntimeError("Qwen returned no timestamps")
-    items = stamps.items if hasattr(stamps, "items") else stamps
+    items = getattr(stamps, "items", stamps)
+    if callable(items):
+        raise TypeError("Unexpected timestamp container")
     labels = []
     for item in items:
         text = str(item.text).strip()
@@ -127,7 +129,6 @@ def download_demucs(root, name):
     from huggingface_hub import snapshot_download
     path = snapshot_download(repo_id=DEMUCS_REPOS[name], allow_patterns=["*.safetensors", "*.yaml", "*.json", "README.md"])
     # Check that the actual selected model loads from the cached snapshot.
-    os.environ["HF_HUB_OFFLINE"] = "1"
     from demucs.api import Separator
     Separator(model="hf://" + DEMUCS_REPOS[name], device="cpu")
     marker = pathlib.Path(root) / (name + ".ready")
@@ -151,8 +152,36 @@ def separate(root, name, audio, output, device):
     print("Separated vocals:", output)
 
 def download_rmvpe(path):
-    from rmvpe_onnx import ensure_model
-    print("RMVPE:", ensure_model(path))
+    import hashlib
+    import shutil
+    from huggingface_hub import hf_hub_download
+    expected = "5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd"
+    dest = pathlib.Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    def digest(p):
+        h = hashlib.sha256()
+        with p.open("rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(block)
+        return h.hexdigest()
+    if dest.is_file() and digest(dest) == expected:
+        print("RMVPE verified:", dest)
+        return
+    # Do not overwrite arbitrary user-selected models on mismatch.
+    if dest.exists():
+        raise RuntimeError("Existing RMVPE file does not match the canonical checksum; choose a fresh path or remove it manually.")
+    source = pathlib.Path(hf_hub_download(repo_id="lj1995/VoiceConversionWebUI", filename="rmvpe.onnx"))
+    if digest(source) != expected:
+        raise RuntimeError("RMVPE download SHA-256 mismatch")
+    temporary = dest.with_name(dest.name + ".partial")
+    try:
+        shutil.copyfile(source, temporary)
+        if digest(temporary) != expected:
+            raise RuntimeError("RMVPE copy SHA-256 mismatch")
+        os.replace(temporary, dest)
+    finally:
+        temporary.unlink(missing_ok=True)
+    print("RMVPE verified:", dest)
 
 def rmvpe_pitch(path, audio, output, device, threshold):
     import numpy as np
@@ -207,7 +236,117 @@ def probe_extra():
     except ImportError:
         pass
 
-def rosvot(root, audio, output, threshold):
+ROSVOT_REV = "3c8332bf43adae35f6e4d64971862f2f6139b310"
+ROSVOT_WEIGHTS = "https://drive.google.com/uc?id=1JNtNT37KiLq9uFQqHk7JFs-3trxd3bRh"
+
+def unpack_rosvot(archive, destination, prefix):
+    import shutil
+    import zipfile
+    import stat
+    with zipfile.ZipFile(archive) as z:
+        selected = []
+        total = 0
+        for info in z.infolist():
+            p = pathlib.PurePosixPath(info.filename)
+            if p.is_absolute() or ".." in p.parts or "\\" in info.filename or ":" in info.filename:
+                raise RuntimeError("Unsafe archive path")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise RuntimeError("Archive symlinks are not supported")
+            if not p.parts or p.parts[0] != prefix or info.is_dir():
+                continue
+            relative = pathlib.Path(*p.parts[1:])
+            if not relative.parts:
+                continue
+            total += info.file_size
+            if total > 3 * 1024**3 or len(selected) >= 15000:
+                raise RuntimeError("Archive extraction limit exceeded")
+            selected.append((info, relative))
+        if not selected:
+            raise RuntimeError("Archive does not contain the expected folder: " + prefix)
+        for info, relative in selected:
+            out = destination / relative
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(info) as source, out.open("xb") as target:
+                shutil.copyfileobj(source, target)
+
+def rosvot_setup(root, action):
+    import tempfile
+    import shutil
+    import urllib.request
+    root = pathlib.Path(root)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root.parent) as temp:
+        temp = pathlib.Path(temp)
+        archive = temp / "download.zip"
+        staged = temp / "staged"
+        staged.mkdir()
+        if action == "source":
+            if root.exists():
+                raise RuntimeError("Choose a new ROSVOT folder; existing source will not be overwritten")
+            url = "https://github.com/RickyL-2000/ROSVOT/archive/" + ROSVOT_REV + ".zip"
+            with urllib.request.urlopen(url, timeout=60) as src, archive.open("wb") as dst:
+                count = 0
+                while True:
+                    block = src.read(1024 * 1024)
+                    if not block: break
+                    count += len(block)
+                    if count > 128 * 1024**2: raise RuntimeError("Source archive too large")
+                    dst.write(block)
+            unpack_rosvot(archive, staged, "ROSVOT-" + ROSVOT_REV)
+            if not (staged / "inference" / "rosvot.py").is_file():
+                raise RuntimeError("Invalid ROSVOT source archive")
+            staged.rename(root)
+        elif action == "weights":
+            if not (root / "inference" / "rosvot.py").is_file():
+                raise RuntimeError("Download or select ROSVOT source first")
+            target = root / "checkpoints"
+            if target.exists():
+                raise RuntimeError("Existing checkpoints folder will not be overwritten; move it first")
+            import gdown
+            if not gdown.download(ROSVOT_WEIGHTS, str(archive), quiet=False):
+                raise RuntimeError("Official Google Drive download failed")
+            if archive.stat().st_size > 3 * 1024**3:
+                raise RuntimeError("Checkpoint archive too large")
+            unpack_rosvot(archive, staged, "checkpoints")
+            for name in ("rosvot", "rwbd", "rmvpe"):
+                if not (staged / name / "model.pt").is_file():
+                    raise RuntimeError("Incomplete checkpoint archive: " + name)
+            for name in ("rosvot", "rwbd"):
+                if not (staged / name / "config.yaml").is_file():
+                    raise RuntimeError("Missing config: " + name)
+            staged.rename(target)
+        else:
+            raise ValueError(action)
+    print("ROSVOT", action, "ready:", root)
+
+def rosvot_probe(root):
+    import torch
+    import importlib
+    for name in ("librosa", "tqdm", "matplotlib", "yaml", "pretty_midi", "pyworld"):
+        importlib.import_module(name)
+    if not torch.cuda.is_available():
+        raise RuntimeError("ROSVOT requires CUDA")
+    print("Python:", sys.executable, sys.version.split()[0], "| Torch:", torch.__version__)
+    print("CUDA:", torch.cuda.get_device_name(0))
+    print("Source:", root)
+
+def word_durations(labels, duration):
+    # Complete timeline including rests. ROSVOT receives durations rather than
+    # absolute timestamps. Merge tiny gaps so its dataset does not drop tokens.
+    boundaries = [0.0, duration]
+    for label in labels:
+        for key in ("start", "end"):
+            t = float(label[key])
+            if math.isfinite(t) and 0 < t < duration:
+                boundaries.append(t)
+    clean = [0.0]
+    for t in sorted(set(boundaries)):
+        if t - clean[-1] >= 0.035 and duration-t >= 0.035:
+            clean.append(t)
+    clean.append(duration)
+    return [b-a for a,b in zip(clean, clean[1:])]
+
+def rosvot(root, audio, output, threshold, labels_path):
     # ROSVOT upstream targets a different Python/Torch version.
     # Run its documented single-file entrypoint from a user-selected checkout.
     import runpy
@@ -221,12 +360,29 @@ def rosvot(root, audio, output, threshold):
     import torch
     if not torch.cuda.is_available():
         raise RuntimeError("Upstream ROSVOT requires CUDA in its own Python environment")
-    sys.argv = [str(script), "-p", audio, "-o", output, "--thr", threshold, "-v"]
+    import soundfile as sf
+    duration = sf.info(audio).duration
+    # 30k frames at 24kHz/128 samples ~=160 s upstream maximum.
+    # Do not silently truncate long files; use RMVPE or split audio instead.
+    if duration > 150:
+        raise RuntimeError("ROSVOT supports up to 150 seconds per file in this adapter; split longer recordings or use RMVPE.")
+    sys.argv = [str(script), "-o", output, "--thr", threshold, "-v", "--ds_workers", "0", "--bsz", "1", "--sync_saving", "--no_save_every_npy", "--no_save_final_npy"]
+    if labels_path:
+        labels = json.loads(pathlib.Path(labels_path).read_text(encoding="utf-8"))
+        durs = word_durations(labels, duration)
+        if len(durs) > 1500:
+            raise RuntimeError("Too many ROSVOT word boundaries; split audio or use RMVPE")
+        manifest = pathlib.Path(output).parent / "rosvot-manifest.json"
+        # ASCII escaping keeps upstream's locale-dependent JSON reader portable.
+        manifest.write_text(json.dumps([{"item_name":"output","wav_fn":audio,"word_durs":durs}]), encoding="ascii")
+        sys.argv += ["--metadata", str(manifest)]
+    else:
+        sys.argv += ["-p", audio]
     runpy.run_path(str(script), run_name="__main__")
 
 def main():
     action, *args = sys.argv[1:]
-    if action != "rosvot":
+    if action not in ("rosvot", "rosvot_probe", "rosvot_setup", "rosvot_install_helper"):
         check_python()
     if action == "probe":
         probe(*args)
@@ -250,6 +406,13 @@ def main():
         probe_extra()
     elif action == "rosvot":
         rosvot(*args)
+    elif action == "rosvot_setup":
+        rosvot_setup(*args)
+    elif action == "rosvot_probe":
+        rosvot_probe(*args)
+    elif action == "rosvot_install_helper":
+        import subprocess
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "gdown", "soundfile"])
     else:
         raise ValueError("Unknown worker action")
 

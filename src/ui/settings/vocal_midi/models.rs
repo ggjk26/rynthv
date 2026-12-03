@@ -122,7 +122,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
         ui.group(|ui| {
             ui.strong("ROSVOT (experimental / 実験的)");
             ui.checkbox(&mut config.rosvot,t("使用 ROSVOT 音符识别（替代 YIN / RMVPE）","Use ROSVOT note transcription (replaces YIN / RMVPE)","ROSVOT ノート解析（YIN / RMVPE の代替）"));
-            ui.weak(t("需要自行准备官方仓库、checkpoints 和独立 Python 3.9 + CUDA 环境。","Requires the upstream checkout, checkpoints and a separate Python 3.9 + CUDA environment.","公式リポジトリ、チェックポイント、独立した Python 3.9 + CUDA 環境が必要です。"));
+            ui.weak(t("可下载官方源码和权重；需自行准备独立 Python 3.9 + CUDA 环境。","Source and weights can be downloaded; prepare a separate Python 3.9 + CUDA environment.","ソースと重みは取得可能。独立した Python 3.9 + CUDA 環境が必要です。"));
             ui.hyperlink_to(t("官方安装与权重下载说明","Upstream setup and checkpoint download","公式導入・重み取得手順"),"https://github.com/RickyL-2000/ROSVOT#model-weights");
             ui.horizontal_wrapped(|ui| {
                 if ui.button(t("选择 ROSVOT 目录…","Choose ROSVOT folder…","ROSVOT フォルダー…")).clicked() {
@@ -132,7 +132,16 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
                     if let Some(p)=rfd::FileDialog::new().pick_file(){config.rosvot_python=p;}
                 }
             });
-            ui.weak(config.rosvot_root.display().to_string());
+            if let Ok(path)=config.rosvot_path(){ui.weak(path.display().to_string());}
+            let rosvot_python_ok=config.rosvot_config().python_path().is_ok();
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(rosvot_python_ok && !manager.busy(),Button::new(t("下载官方源码","Download upstream source","公式ソース取得"))).clicked(){manager.start(config,Action::RosvotSource,ui.ctx());}
+                if ui.add_enabled(rosvot_python_ok && !manager.busy(),Button::new(t("安装下载助手","Install download helper","取得ツール導入"))).clicked(){manager.start(config,Action::RosvotHelper,ui.ctx());}
+                if ui.add_enabled(rosvot_python_ok && !manager.busy(),Button::new(t("下载官方权重","Download official weights","公式重み取得"))).clicked(){manager.start(config,Action::RosvotWeights,ui.ctx());}
+                if ui.add_enabled(rosvot_python_ok && !manager.busy(),Button::new(t("检测 ROSVOT 环境","Check ROSVOT environment","ROSVOT 環境確認"))).clicked(){manager.start(config,Action::RosvotProbe,ui.ctx());}
+                if ui.button(t("默认路径","Default path","既定パス")).clicked(){config.rosvot_root=PathBuf::new();}
+            });
+            ui.weak(t("ROSVOT 单次最多 150 秒；更长音频请选择 RMVPE 或分段。","ROSVOT: up to 150 seconds per file; use RMVPE or split longer audio.","ROSVOT は最大150秒。長い音声は RMVPE または分割を使用してください。"));
             ui.weak(config.rosvot_python.display().to_string());
             ui.label(if config.rosvot_present(){t("基础文件存在","Basic files present","基本ファイルあり")}else{t("未配置 / 缺少文件","Not configured / missing files","未設定・ファイル不足")});
             ui.add(Slider::new(&mut config.rosvot_threshold,0.1..=0.99).step_by(0.01).text(t("音符边界阈值","Note boundary threshold","ノート境界しきい値")));

@@ -57,13 +57,16 @@ impl Config {
         if self.rmvpe_model.as_os_str().is_empty() { Ok(self.model_root()?.join("rmvpe").join("rmvpe.onnx")) } else { Ok(self.rmvpe_model.clone()) }
     }
     pub fn rmvpe_present(&self) -> bool { self.rmvpe_path().is_ok_and(|p| p.metadata().is_ok_and(|m|m.is_file() && m.len()>0)) }
+    pub fn rosvot_path(&self) -> Result<PathBuf,String> {
+        if self.rosvot_root.as_os_str().is_empty() { Ok(self.model_root()?.join("ROSVOT")) } else { Ok(self.rosvot_root.clone()) }
+    }
     pub fn rosvot_present(&self) -> bool {
-        self.rosvot_root.is_absolute() && self.rosvot_root.join("inference").join("rosvot.py").is_file()
-            && self.rosvot_root.join("checkpoints").join("rosvot").join("model.pt").is_file()
-            && ["rwbd","rmvpe"].iter().all(|name| self.rosvot_root.join("checkpoints").join(name).is_dir())
+        self.rosvot_path().is_ok_and(|root| root.is_absolute() && root.join("inference/rosvot.py").is_file()
+            && ["rosvot","rwbd","rmvpe"].iter().all(|name| root.join("checkpoints").join(name).join("model.pt").metadata().is_ok_and(|m|m.len()>0))
+            && ["rosvot","rwbd"].iter().all(|name| root.join("checkpoints").join(name).join("config.yaml").is_file()))
             && self.rosvot_config().python_path().is_ok()
     }
-    fn rosvot_config(&self) -> Self { let mut c = self.clone(); c.python = self.rosvot_python.clone(); c }
+    pub fn rosvot_config(&self) -> Self { let mut c = self.clone(); c.python = self.rosvot_python.clone(); c }
     pub fn pipeline_ready(&self, external_labels: bool) -> bool {
         (!self.enabled || external_labels || self.ready())
             && (!self.separation || (self.python_path().is_ok() && self.demucs_present()))
@@ -96,7 +99,7 @@ pub fn model_files_present(path: &Path) -> bool {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Action { Probe, Install, Download(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, InstallRmvpe, DownloadRmvpe }
+pub enum Action { Probe, Install, Download(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, InstallRmvpe, DownloadRmvpe, RosvotSource, RosvotWeights, RosvotHelper, RosvotProbe }
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -162,6 +165,10 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
         Action::InstallRmvpe => run(config,&[arg("install_extra"),arg("rmvpe")],cancel,Duration::from_secs(1800)),
         Action::DownloadDemucs => run(config,&[arg("download_demucs"),config.demucs_path()?.into_os_string(),arg(config.demucs_name())],cancel,Duration::from_secs(7200)),
         Action::DownloadRmvpe => run(config,&[arg("download_rmvpe"),config.rmvpe_path()?.into_os_string()],cancel,Duration::from_secs(7200)),
+        Action::RosvotSource => run(&config.rosvot_config(),&[arg("rosvot_setup"),config.rosvot_path()?.into_os_string(),arg("source")],cancel,Duration::from_secs(1800)),
+        Action::RosvotWeights => run(&config.rosvot_config(),&[arg("rosvot_setup"),config.rosvot_path()?.into_os_string(),arg("weights")],cancel,Duration::from_secs(7200)),
+        Action::RosvotHelper => run(&config.rosvot_config(),&[arg("rosvot_install_helper")],cancel,Duration::from_secs(1800)),
+        Action::RosvotProbe => run(&config.rosvot_config(),&[arg("rosvot_probe"),config.rosvot_path()?.into_os_string()],cancel,Duration::from_secs(120)),
     }
 }
 
@@ -175,6 +182,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     let asset = super::super::instrumental::load_for_analysis(path)?;
     let duration = asset.audio.duration_seconds();
     if duration > 900.0 { return Err("Vocal transcription supports up to 15 minutes per job".into()); }
+    if config.rosvot && duration > 150.0 { return Err("ROSVOT supports up to 150 seconds per file; split the audio or select RMVPE.".into()); }
     let source = scratch.0.join("input.wav");
     super::super::audio::save_wav(&source,&asset.audio).map_err(|e|e.to_string())?;
     drop(asset);
@@ -191,7 +199,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     let mut file = if config.rosvot {
         let output = scratch.0.join("rosvot");
         let threshold = if config.rosvot_threshold.is_finite() { config.rosvot_threshold.clamp(0.1,0.99) } else { 0.85 };
-        run(&config.rosvot_config(),&[arg("rosvot"),config.rosvot_root.as_os_str().to_owned(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&threshold.to_string())],cancel,Duration::from_secs(3600))?;
+        run(&config.rosvot_config(),&[arg("rosvot"),config.rosvot_path()?.into_os_string(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&threshold.to_string()),labels.map(|p|p.as_os_str().to_owned()).unwrap_or_default()],cancel,Duration::from_secs(3600))?;
         let midi = output.join("midi").join("output.mid");
         if !midi.is_file() { return Err("ROSVOT produced no output MIDI. Check the upstream checkpoints and CUDA environment.".into()); }
         super::from_external_midi(path,&midi,labels,options,duration)?

@@ -85,7 +85,7 @@ pub(super) fn from_external_midi(path: &Path, midi: &Path, labels: Option<&Path>
     let mut warnings = source.warnings;
     if let Some(path) = labels {
         let labels = read_labels(path)?;
-        let matched = align(&mut notes,&time,&labels);
+        let matched = align_with_boundaries(&mut notes,&time,&labels,options.min_ms);
         if matched<labels.len() { warnings.push(format!("{} timed lyric entries could not be assigned",labels.len()-matched)); }
     }
     let name = path.file_stem().map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Vocal transcription".into());
@@ -123,7 +123,7 @@ fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&
     let mut warnings = Vec::new();
     if let Some(path) = labels {
         let labels = read_labels(path)?;
-        let matched = align(&mut notes, &time, &labels);
+        let matched = align_with_boundaries(&mut notes, &time, &labels, options.min_ms);
         if matched < labels.len() { warnings.push(format!("{} timed lyric entries could not be assigned to distinct notes", labels.len()-matched)); }
     }
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Vocal transcription".into());
@@ -204,6 +204,40 @@ fn read_labels(path: &Path) -> Result<Vec<Label>, String> {
     Ok(labels)
 }
 
+// Split sustained notes only when two distinct aligned lyric intervals have
+// meaningful overlap on opposite sides of the boundary. Do not create notes
+// in rests or split a melisma that belongs to a single lyric.
+fn align_with_boundaries(notes: &mut Vec<MidiNote>, time: &TimeAxis, labels: &[Label], min_ms: u32) -> usize {
+    let min = f64::from(min_ms) / 1000.0;
+    let mut output = Vec::with_capacity(notes.len());
+    let mut cursor = 0;
+    for note in notes.drain(..) {
+        let start = time.seconds_at(note.onset);
+        let end = time.seconds_at(note.onset + note.duration);
+        while cursor < labels.len() && labels[cursor].end <= start { cursor += 1; }
+        let mut last = start;
+        let mut last_tick = note.onset;
+        for j in cursor.saturating_add(1)..labels.len() {
+            let left = &labels[j-1];
+            let right = &labels[j];
+            if right.start >= end { break; }
+            let boundary = right.start;
+            if boundary-last < min || end-boundary < min { continue; }
+            // Large gaps are not evidence of a sung syllable transition.
+            if right.start-left.end > 0.12 || left.end.max(last)-left.start.max(last) < min*0.5
+                || right.end.min(end)-right.start < min*0.5 { continue; }
+            let tick = time.position_at(boundary);
+            if tick <= last_tick || tick >= note.onset+note.duration { continue; }
+            output.push(MidiNote { onset:last_tick, duration:tick-last_tick, pitch:note.pitch, lyrics:None });
+            last = boundary;
+            last_tick = tick;
+        }
+        output.push(MidiNote { onset:last_tick, duration:note.onset+note.duration-last_tick, pitch:note.pitch, lyrics:note.lyrics });
+    }
+    *notes = output;
+    align(notes,time,labels)
+}
+
 // Attach each syllable to the note with the strongest temporal overlap per note.
 // Subsequent contiguous notes in the same syllable use the standard melisma marker.
 fn align(notes: &mut [MidiNote], time: &TimeAxis, labels: &[Label]) -> usize {
@@ -275,6 +309,28 @@ pub fn export(file: &MidiFile, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_pitch_is_split_by_distinct_lyrics() {
+        let time=TimeAxis::default();
+        let mut notes=segment(&[Some(60.0);60],8,&time,0.6);
+        let labels=[Label{start:0.0,end:0.3,text:"你".into()},Label{start:0.3,end:0.6,text:"好".into()}];
+        assert_eq!(align_with_boundaries(&mut notes,&time,&labels,80),2);
+        assert_eq!(notes.len(),2);
+        assert_eq!(notes[0].pitch,notes[1].pitch);
+        assert_eq!(notes[1].lyrics.as_deref(),Some("好"));
+        assert_eq!(notes[0].onset+notes[0].duration,notes[1].onset);
+    }
+    #[test]
+    fn single_lyric_keeps_melisma() {
+        let time=TimeAxis::default();
+        let mut frames=vec![Some(60.0);30];
+        frames.extend([Some(64.0);30]);
+        let mut notes=segment(&frames,8,&time,0.6);
+        let labels=[Label{start:0.0,end:0.6,text:"あ".into()}];
+        assert_eq!(align_with_boundaries(&mut notes,&time,&labels,80),1);
+        assert_eq!(notes.len(),2);
+        assert_eq!(notes[1].lyrics.as_deref(),Some("-"));
+    }
     #[test]
     fn neural_frames_keep_note_timing() {
         let mut f0=vec![Some(440.0);20];
