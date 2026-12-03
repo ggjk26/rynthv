@@ -109,7 +109,7 @@ fn read_lyric(
     Ok((!result.is_empty()).then_some(result))
 }
 
-fn split_phones(
+pub(super) fn split_phones(
     reading: &str,
     language: Language,
     tree: &PreparedTree,

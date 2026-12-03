@@ -116,6 +116,7 @@ impl ExplicitScore {
                     note.id
                 )));
             }
+            let previous_count = score.notes.len();
             if gap_seconds > 0.0 {
                 // SV1 gaps are flagged rest records (kind 1); SV2 gaps
                 // use the default kind and an unset flag.
@@ -154,22 +155,36 @@ impl ExplicitScore {
                 .ok_or_else(|| {
                     VoiceError::new(format!("Note {} pitch is outside MIDI range", note.id))
                 })? as f32;
-            let note_language = lexicon.note_language(note, language)?;
-            // "-" is an extension of the preceding *sounding* phoneme,
-            // not a dictionary entry. Prefer its last vowel/diphthong, but
-            // permit a consonant-only note to carry a consonant as well.
-            // An intervening rest, missing predecessor or changed language
-            // cannot inherit pronunciation from an unrelated phrase.
-            let extension = note.lyrics.trim() == "-";
-            let syllables = if extension && note.phonemes.trim().is_empty() {
-                let inherited = (begin_seconds - previous_end_seconds).abs() < 1e-7
-                    && score.notes.last().is_some_and(|note| note.source_note_id.is_some());
-                let token = if inherited {
-                    last_sustained_phone(&score.notes, note_language.id(), duration_tree)?
-                } else {
+            let extension = crate::model::is_sustain_lyric(&note.lyrics);
+            // Imported note boundaries can differ by less than the 5 ms model
+            // frame. Keep the gap on the score clock and carry only the phone.
+            let predecessor = if extension && begin_seconds - previous_end_seconds < FRAME_SECONDS {
+                score.notes[..previous_count].last()
+            } else {
+                None
+            };
+            let inherited_language = predecessor
+                .and_then(|previous| previous.phones.last())
+                .and_then(|phone| crate::model::Language::parse(&phone.language))
+                .unwrap_or(language);
+            let note_language = lexicon.note_language(note, inherited_language)?;
+            let explicit = note.phonemes.trim();
+            let placeholder = explicit.is_empty()
+                || crate::model::is_sustain_lyric(explicit)
+                || matches!(explicit, "sil" | "pau");
+            let syllables = if extension {
+                let override_phones = if placeholder {
                     None
+                } else {
+                    super::pronunciation::split_phones(explicit, note_language, duration_tree)?
                 };
-                vec![vec![token.unwrap_or_else(|| "sil".to_owned())]]
+                match override_phones {
+                    Some(phones) => phones,
+                    None => {
+                        let token = last_sustained_phone(predecessor, note_language.id(), duration_tree)?;
+                        vec![vec![token.unwrap_or_else(|| "sil".to_owned())]]
+                    }
+                }
             } else {
                 super::pronunciation::resolve_note(
                     note,
@@ -254,11 +269,11 @@ impl ExplicitScore {
 /// is no vowel (e.g. the user explicitly entered a sustained "m" or "n"),
 /// carry that consonant instead. A silence/breath record breaks inheritance.
 fn last_sustained_phone(
-    notes: &[ScoreNote],
+    previous: Option<&ScoreNote>,
     language: &str,
     tree: &PreparedTree,
 ) -> Result<Option<String>> {
-    let Some(previous) = notes.last().filter(|note| note.source_note_id.is_some()) else {
+    let Some(previous) = previous.filter(|note| note.source_note_id.is_some()) else {
         return Ok(None);
     };
     let mut last_consonant = None;
@@ -267,11 +282,15 @@ fn last_sustained_phone(
         if phone.language != language
             || matches!(phone.token.as_str(), "sil" | "pau" | "br")
         {
-            return Ok(None);
+            last_consonant = None;
+            last_vowel = None;
+            continue;
         }
         let resolved = tree.resolve_phone(language, &phone.token)?;
-        if resolved.used_silence_fallback {
-            return Ok(None);
+        if resolved.used_silence_fallback || matches!(resolved.source_class, Some("silence" | "breath")) {
+            last_consonant = None;
+            last_vowel = None;
+            continue;
         }
         if matches!(resolved.source_class, Some("vowel" | "diphthong")) {
             last_vowel = Some(phone.token.clone());

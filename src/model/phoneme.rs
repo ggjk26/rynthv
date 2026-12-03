@@ -2,6 +2,11 @@ use super::{EntityId, Extra};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// A whole-note continuation. Long-vowel marks inside Japanese words are lyrics.
+pub fn is_sustain_lyric(lyric: &str) -> bool {
+    matches!(lyric.trim(), "-" | "－" | "−" | "ー" | "ｰ")
+}
+
 /// Stable phoneme identity on the source note, before syllable redistribution.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 pub struct SourcePhone {
