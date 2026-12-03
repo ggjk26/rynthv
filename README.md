@@ -22,7 +22,7 @@
 
 ## Windows 安装及 DAW 插件
 
-推荐通过 `RynthV-Setup.exe` 安装。可选 Python 3.14、CUDA PyTorch、DirectML 独立环境，以及实验性 VST3 工程乐器。ARA2 尚未实现，安装向导明确禁用该选项。详见 [Windows 安装与 DAW 集成](docs/windows-installation.md)。
+推荐通过 `RynthV-Setup.exe` 安装。可选 Python 3.14、CUDA PyTorch、DirectML 独立环境，以及实验性 VST3 工程乐器。ARA2 已有独立实验构建（真实 ARA SDK 接口与区域播放），尚未通过宿主验证，安装向导明确禁用该选项。详见 [Windows 安装与 DAW 集成](docs/windows-installation.md)。
 
 ## 构建与运行
 
