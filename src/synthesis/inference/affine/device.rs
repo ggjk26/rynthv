@@ -139,7 +139,7 @@ mod tests {
 
 impl Worker {
     fn start(python: &Path, mode: &str) -> io::Result<(Self, String)> {
-        let candidates = python::candidates(python);
+        let candidates = python::candidates_for(python, mode);
         if candidates.is_empty() {
             return Err(io::Error::other("No Python interpreter found. Select the python.exe shown by IDLE's sys.executable."));
         }
