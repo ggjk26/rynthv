@@ -103,10 +103,11 @@ std::vector<float> readWav(const fs::path& path) {
 struct Job { std::wstring project,voice; uint64_t generation=0; };
 std::vector<float> render(const Job& job,const std::atomic<uint64_t>& current) {
     TempDir temp;
-    auto exe=rendererPath(), wav=temp.path/L"vocal.wav";
+    auto exe=rendererPath(), wav=temp.path/L"vocal.wav", report=temp.path/L"render.txt";
     if(GetFileAttributesW(exe.c_str())==INVALID_FILE_ATTRIBUTES)throw std::runtime_error("RynthV MSIX render alias missing or disabled");
     std::wstring cmd=quote(exe.wstring())+L" --project "+quote(job.project)+L" --wav "+quote(wav.wstring());
     if(!job.voice.empty())cmd+=L" --voice "+quote(job.voice);
+    cmd+=L" --report "+quote(report.wstring());
     STARTUPINFOW si{};si.cb=sizeof(si); PROCESS_INFORMATION pi{};
     if(!CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_SUSPENDED,nullptr,
                        temp.path.c_str(),&si,&pi))throw std::runtime_error("Cannot start render helper");
@@ -131,7 +132,17 @@ std::vector<float> render(const Job& job,const std::atomic<uint64_t>& current) {
         }
     }
     CloseHandle(pi.hProcess); if(group)CloseHandle(group);
-    if(exitCode!=0)throw std::runtime_error("Render failed; check project voice and RynthV settings");
+    if(exitCode!=0) {
+        std::error_code error;
+        auto length=fs::file_size(report,error);
+        if(!error&&length>0&&length<=16384) {
+            std::ifstream input(report,std::ios::binary);
+            std::string message(static_cast<std::size_t>(length),'\0');
+            if(input.read(message.data(),static_cast<std::streamsize>(length)))
+                throw std::runtime_error(message);
+        }
+        throw std::runtime_error("Render helper failed (exit "+std::to_string(exitCode)+"); check project voice and RynthV settings");
+    }
     return readWav(wav);
 }
 class Instrument;
@@ -178,7 +189,11 @@ class Instrument final : public SingleComponentEffect {
                 std::lock_guard<std::mutex> jobs(jobMutex);
                 if(next.generation==generation.load()) {
                     std::string message=e.what();
-                    status.assign(message.begin(),message.end());
+                    int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,message.data(),static_cast<int>(message.size()),nullptr,0);
+                    if(count>0) {
+                        status.resize(count);
+                        MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,message.data(),static_cast<int>(message.size()),status.data(),count);
+                    } else status.assign(message.begin(),message.end());
                 }
             }
         }
