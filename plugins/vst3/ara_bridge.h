@@ -271,7 +271,7 @@ public:
             const daw::Region range{region->getStartInPlaybackTime(),region->getDurationInPlaybackTime(),
                 region->getStartInAudioModificationTime(),region->getDurationInAudioModificationTime()};
             if(replacement&&replacementCount&&!replacementSource.empty()&&source->getPersistentID()==replacementSource) {
-                audible|=daw::mixRegion(range,replacement,replacementCount,48000.0,hostRate,position,frames,out,channels);
+                audible|=daw::mixRegion(range,replacement,replacementCount,48000.0,hostRate,position,frames,out,channels,2);
             } else if(!source->pcm.empty()) {
                 for(int c=0;c<channels;++c) {
                     const auto& input=source->pcm[std::min<std::size_t>(c,source->pcm.size()-1)];
