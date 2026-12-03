@@ -96,8 +96,8 @@ protected:
     void didEnableAudioSourceSamplesAccess(AudioSource* source,bool enable) noexcept override {
         if(enable)refresh(static_cast<Source*>(source));
     }
-    void doUpdateAudioSourceContent(AudioSource* source,const ARAContentTimeRange*,ContentUpdateScopes) noexcept override {
-        if(source->isSampleAccessEnabled())refresh(static_cast<Source*>(source));
+    void doUpdateAudioSourceContent(AudioSource* source,const ARAContentTimeRange*,ContentUpdateScopes scopes) noexcept override {
+        if(scopes.affectSamples()&&source->isSampleAccessEnabled())refresh(static_cast<Source*>(source));
     }
     void didUpdateAudioSourceProperties(AudioSource* source) noexcept override {
         if(source->isSampleAccessEnabled())refresh(static_cast<Source*>(source));
@@ -177,6 +177,35 @@ protected:
             archiveRestored=true;
             return true;
         } catch(...) {return false;}
+    }
+    // Poll publication on the host model thread, not from the render worker.
+    // This also invalidates the previous source when the user changes target.
+    std::uint64_t notifiedRevision=0;
+    std::string notifiedSource;
+    void willNotifyModelUpdates() noexcept override {
+        try {
+            std::lock_guard<std::recursive_mutex> graphLock(graph);
+            if(!session||!getDocument())return;
+            std::string sourceId;
+            std::uint64_t revision;
+            {
+                std::unique_lock<std::mutex> lock(session->pcmMutex,std::try_to_lock);
+                if(!lock||session->pcmRevision==notifiedRevision)return;
+                revision=session->pcmRevision;
+                sourceId=session->pcmSource;
+            }
+            for(auto* source:getDocument()->getAudioSources()) {
+                if(source->getPersistentID()!=sourceId&&source->getPersistentID()!=notifiedSource)continue;
+                for(auto* mod:source->getAudioModifications()) {
+                    if(mod->isDeactivatedForUndoHistory())continue;
+                    notifyAudioModificationContentChanged(mod,ContentUpdateScopes::samplesAreAffected());
+                    for(auto* region:mod->getPlaybackRegions())
+                        notifyPlaybackRegionContentChanged(region,ContentUpdateScopes::samplesAreAffected());
+                }
+            }
+            notifiedRevision=revision;
+            notifiedSource=std::move(sourceId);
+        } catch(...) {}
     }
     PlaybackRenderer* doCreatePlaybackRenderer() noexcept override;
 private:
