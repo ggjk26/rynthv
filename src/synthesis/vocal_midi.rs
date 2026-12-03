@@ -64,6 +64,34 @@ pub(super) fn from_f0(path: &Path, hz: Vec<Option<f32>>, duration: f64, labels: 
     finish(path,frames,duration,labels,options,cancel)
 }
 
+// ROSVOT's tempo is only a representation of absolute note timing.
+pub(super) fn from_external_midi(path: &Path, midi: &Path, labels: Option<&Path>, options: Options, duration: f64) -> Result<MidiFile,String> {
+    if !options.bpm.is_finite() || !(30.0..=300.0).contains(&options.bpm) || !(30..=500).contains(&options.min_ms)
+        || !duration.is_finite() || !(0.0..=900.0).contains(&duration) { return Err("Invalid note transcription options".into()); }
+    let source = crate::midi::load(midi)?;
+    let mut time = TimeAxis::default();
+    time.tempo[0].bpm = options.bpm;
+    let mut notes: Vec<MidiNote> = source.tracks.iter().flat_map(|track| track.notes.iter()).filter_map(|note| {
+        let start = source.time.seconds_at(note.onset).clamp(0.0,duration);
+        let end = source.time.seconds_at(note.onset+note.duration).clamp(0.0,duration);
+        if end-start < f64::from(options.min_ms)/1000.0 { return None; }
+        let onset = time.position_at(start);
+        let duration = time.position_at(end)-onset;
+        (duration>0).then_some(MidiNote { onset, duration, pitch:note.pitch, lyrics:note.lyrics.clone() })
+    }).collect();
+    notes.sort_by_key(|n|(n.onset,n.pitch));
+    if notes.is_empty() { return Err("ROSVOT returned no usable notes".into()); }
+    if notes.windows(2).any(|w|w[0].onset+w[0].duration>w[1].onset) { return Err("ROSVOT returned overlapping notes; expected a monophonic sequence".into()); }
+    let mut warnings = source.warnings;
+    if let Some(path) = labels {
+        let labels = read_labels(path)?;
+        let matched = align(&mut notes,&time,&labels);
+        if matched<labels.len() { warnings.push(format!("{} timed lyric entries could not be assigned",labels.len()-matched)); }
+    }
+    let name = path.file_stem().map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Vocal transcription".into());
+    Ok(MidiFile { time, warnings, tracks:vec![MidiTrack { name, source_index:0, channel:Some(0), instrument:"Voice".into(), notes }] })
+}
+
 fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool) -> Result<MidiFile,String> {
     if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
     // Ignore isolated octave/pitch spikes but preserve unvoiced frames.
@@ -247,6 +275,16 @@ pub fn export(file: &MidiFile, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn neural_frames_keep_note_timing() {
+        let mut f0=vec![Some(440.0);20];
+        f0.extend([None;10]);
+        f0.extend([Some(523.251);20]);
+        let file=from_f0(Path::new("voice.wav"),f0,0.5,None,Options::default(),&AtomicBool::new(false)).unwrap();
+        let notes=&file.tracks[0].notes;
+        assert_eq!(notes.iter().map(|n|n.pitch).collect::<Vec<_>>(),vec![69,72]);
+        assert!((file.time.seconds_at(notes[1].onset)-0.3).abs()<0.001);
+    }
     #[test]
     fn tone_and_silence() {
         let wave: Vec<f32> = (0..WINDOW+MAX_LAG).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin()).collect();

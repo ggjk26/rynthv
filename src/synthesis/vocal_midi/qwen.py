@@ -102,7 +102,7 @@ def install_extra(name):
     packages = {"demucs": "demucs==4.1.0", "rmvpe": "rmvpe-onnx==0.2.3"}
     if name == "demucs":
         import torch
-    subprocess.check_call([sys.executable, "-m", "pip", "install", packages[name]])
+    subprocess.check_call([sys.executable, "-m", "pip", "install", packages[name], "soundfile"])
     print("Installed:", packages[name])
 
 DEMUCS_REPOS = {"htdemucs": "adefossez/HTDemucs", "htdemucs_ft": "adefossez/HTDemucs-ft"}
@@ -207,9 +207,27 @@ def probe_extra():
     except ImportError:
         pass
 
+def rosvot(root, audio, output, threshold):
+    # ROSVOT upstream targets a different Python/Torch version.
+    # Run its documented single-file entrypoint from a user-selected checkout.
+    import runpy
+    root = pathlib.Path(root).resolve()
+    script = root / "inference" / "rosvot.py"
+    if not script.is_file():
+        raise FileNotFoundError(script)
+    os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+    os.chdir(root)
+    sys.path.insert(0, str(root))
+    import torch
+    if not torch.cuda.is_available():
+        raise RuntimeError("Upstream ROSVOT requires CUDA in its own Python environment")
+    sys.argv = [str(script), "-p", audio, "-o", output, "--thr", threshold, "-v"]
+    runpy.run_path(str(script), run_name="__main__")
+
 def main():
-    check_python()
     action, *args = sys.argv[1:]
+    if action != "rosvot":
+        check_python()
     if action == "probe":
         probe(*args)
     elif action == "install":
@@ -230,6 +248,8 @@ def main():
         rmvpe_pitch(*args)
     elif action == "probe_extra":
         probe_extra()
+    elif action == "rosvot":
+        rosvot(*args)
     else:
         raise ValueError("Unknown worker action")
 

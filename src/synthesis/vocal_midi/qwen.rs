@@ -21,10 +21,14 @@ pub struct Config {
     pub rmvpe_model: PathBuf,
     pub rmvpe_device: String,
     pub rmvpe_threshold: f32,
+    pub rosvot: bool,
+    pub rosvot_python: PathBuf,
+    pub rosvot_root: PathBuf,
+    pub rosvot_threshold: f32,
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03 }
+        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
     }
 }
 impl Config {
@@ -53,10 +57,17 @@ impl Config {
         if self.rmvpe_model.as_os_str().is_empty() { Ok(self.model_root()?.join("rmvpe").join("rmvpe.onnx")) } else { Ok(self.rmvpe_model.clone()) }
     }
     pub fn rmvpe_present(&self) -> bool { self.rmvpe_path().is_ok_and(|p| p.metadata().is_ok_and(|m|m.is_file() && m.len()>0)) }
+    pub fn rosvot_present(&self) -> bool {
+        self.rosvot_root.is_absolute() && self.rosvot_root.join("inference").join("rosvot.py").is_file()
+            && self.rosvot_root.join("checkpoints").join("rosvot").join("model.pt").is_file()
+            && ["rwbd","rmvpe"].iter().all(|name| self.rosvot_root.join("checkpoints").join(name).is_dir())
+            && self.rosvot_config().python_path().is_ok()
+    }
+    fn rosvot_config(&self) -> Self { let mut c = self.clone(); c.python = self.rosvot_python.clone(); c }
     pub fn pipeline_ready(&self, external_labels: bool) -> bool {
         (!self.enabled || external_labels || self.ready())
             && (!self.separation || (self.python_path().is_ok() && self.demucs_present()))
-            && (!self.rmvpe || (self.python_path().is_ok() && self.rmvpe_present()))
+            && (if self.rosvot { self.rosvot_present() } else { !self.rmvpe || (self.python_path().is_ok() && self.rmvpe_present()) })
     }
     pub fn selected(&self) -> usize { self.asr.min(1) }
     pub fn python_path(&self) -> Result<PathBuf, String> {
@@ -156,7 +167,7 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
 
 pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, options: super::Options, cancel: &AtomicBool) -> Result<crate::midi::MidiFile,String> {
     if !config.pipeline_ready(external_labels.is_some()) { return Err("Configure and download the enabled models first.".into()); }
-    if !config.separation && !config.rmvpe && (!config.enabled || external_labels.is_some()) {
+    if !config.separation && !config.rmvpe && !config.rosvot && (!config.enabled || external_labels.is_some()) {
         return super::transcribe(path,external_labels,options,cancel);
     }
     let scratch = Scratch::new()?;
@@ -177,7 +188,14 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         run(config,&[arg("transcribe"),config.model(config.selected())?.into_os_string(),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language)],cancel,Duration::from_secs(3600))?;
         Some(output.as_path())
     } else { external_labels };
-    let mut file = if config.rmvpe {
+    let mut file = if config.rosvot {
+        let output = scratch.0.join("rosvot");
+        let threshold = if config.rosvot_threshold.is_finite() { config.rosvot_threshold.clamp(0.1,0.99) } else { 0.85 };
+        run(&config.rosvot_config(),&[arg("rosvot"),config.rosvot_root.as_os_str().to_owned(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&threshold.to_string())],cancel,Duration::from_secs(3600))?;
+        let midi = output.join("midi").join("output.mid");
+        if !midi.is_file() { return Err("ROSVOT produced no output MIDI. Check the upstream checkpoints and CUDA environment.".into()); }
+        super::from_external_midi(path,&midi,labels,options,duration)?
+    } else if config.rmvpe {
         let f0 = scratch.0.join("f0.json");
         let threshold = if config.rmvpe_threshold.is_finite() { config.rmvpe_threshold.clamp(0.01,0.99) } else { 0.03 };
         run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),arg(&config.rmvpe_device),arg(&threshold.to_string())],cancel,Duration::from_secs(3600))?;

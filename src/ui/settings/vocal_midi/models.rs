@@ -119,6 +119,24 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
             });
         });
         if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("检测分离及音高环境","Check separation and pitch environment","分離・音高環境の確認"))).clicked() { manager.start(config,Action::ProbeExtra,ui.ctx()); }
+        ui.group(|ui| {
+            ui.strong("ROSVOT (experimental / 実験的)");
+            ui.checkbox(&mut config.rosvot,t("使用 ROSVOT 音符识别（替代 YIN / RMVPE）","Use ROSVOT note transcription (replaces YIN / RMVPE)","ROSVOT ノート解析（YIN / RMVPE の代替）"));
+            ui.weak(t("需要自行准备官方仓库、checkpoints 和独立 Python 3.9 + CUDA 环境。","Requires the upstream checkout, checkpoints and a separate Python 3.9 + CUDA environment.","公式リポジトリ、チェックポイント、独立した Python 3.9 + CUDA 環境が必要です。"));
+            ui.hyperlink_to(t("官方安装与权重下载说明","Upstream setup and checkpoint download","公式導入・重み取得手順"),"https://github.com/RickyL-2000/ROSVOT#model-weights");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(t("选择 ROSVOT 目录…","Choose ROSVOT folder…","ROSVOT フォルダー…")).clicked() {
+                    if let Some(p)=rfd::FileDialog::new().pick_folder(){config.rosvot_root=p;}
+                }
+                if ui.button(t("选择独立 Python…","Choose separate Python…","別の Python を選択…")).clicked(){
+                    if let Some(p)=rfd::FileDialog::new().pick_file(){config.rosvot_python=p;}
+                }
+            });
+            ui.weak(config.rosvot_root.display().to_string());
+            ui.weak(config.rosvot_python.display().to_string());
+            ui.label(if config.rosvot_present(){t("基础文件存在","Basic files present","基本ファイルあり")}else{t("未配置 / 缺少文件","Not configured / missing files","未設定・ファイル不足")});
+            ui.add(Slider::new(&mut config.rosvot_threshold,0.1..=0.99).step_by(0.01).text(t("音符边界阈值","Note boundary threshold","ノート境界しきい値")));
+        });
         ui.separator();
         config.asr = config.selected();
         ui.radio_value(&mut config.asr,0,"Qwen3-ASR-1.7B");
