@@ -9,14 +9,43 @@ use rynthv::{storage, synthesis::{
 use std::{path::PathBuf, process::ExitCode};
 
 fn main() -> ExitCode {
-    match run() {
+    // The DAW's private scratch job can request a bounded diagnostic file.
+    // No inherited host handles, shell commands or stdout redirection needed.
+    let mut args = std::env::args_os().skip(1);
+    let mut forwarded = Vec::new();
+    let mut report = None;
+    while let Some(key) = args.next() {
+        if key == "--report" {
+            if report.is_some() { eprintln!("Duplicate report option"); return ExitCode::FAILURE; }
+            report = args.next().map(PathBuf::from);
+            if report.is_none() { eprintln!("Missing report path"); return ExitCode::FAILURE; }
+        } else {
+            forwarded.push(key);
+            if let Some(value) = args.next() { forwarded.push(value); }
+        }
+    }
+    // Create a new report only, and reject a collision with the WAV output.
+    if let Some(path) = report.as_ref() {
+        if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("txt")) || !path.is_absolute()
+            || path.exists() {
+            eprintln!("Report must be a new absolute .txt file"); return ExitCode::FAILURE;
+        }
+    }
+    let result = run(forwarded.into_iter());
+    if let Some(path) = report.as_ref() {
+        use std::io::Write;
+        let text = match &result { Ok(()) => "OK".to_owned(), Err(e) => e.chars().take(4096).collect() };
+        if let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+            let _ = file.write_all(text.as_bytes());
+        }
+    }
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
     }
 }
 
-fn run() -> Result<(), String> {
-    let mut args = std::env::args_os().skip(1);
+fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
     let (mut project, mut output, mut voice) = (None,None,None);
     while let Some(key) = args.next() {
         let dest = match key.to_str() {
