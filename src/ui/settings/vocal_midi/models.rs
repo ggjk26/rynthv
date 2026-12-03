@@ -51,7 +51,19 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
             config.enabled=true;config.asr=0;config.rmvpe=true;config.rosvot=false;
             config.rmvpe_threshold=0.03;
         }
+        if ui.button(t("已分离 / 带混音人声：Qwen + RMVPE","Mixed vocal stem preset: Qwen + RMVPE","分離済み・ミックス歌声：Qwen + RMVPE")).clicked(){
+            config.enabled=true;config.asr=0;config.rmvpe=true;config.rosvot=false;
+            config.separation=false;config.mixed_vocals=true;config.center_strength=0.65;config.rmvpe_threshold=0.03;
+        }
         ui.checkbox(&mut config.enabled,t("使用 Qwen 自动识别歌词","Automatically recognize lyrics with Qwen","Qwen で歌詞を自動認識"));
+        ui.group(|ui|{
+            ui.strong(t("残留混音处理","Residual mix conditioning","残留ミックス処理"));
+            ui.checkbox(&mut config.mixed_vocals,t("启用中央人声增强与音高候选校正","Center focus and pitch candidate correction","中央歌声強調と音高候補補正"));
+            ui.add_enabled_ui(config.mixed_vocals,|ui|{
+                ui.add(Slider::new(&mut config.center_strength,0.0..=1.0).step_by(0.05).text(t("增强强度","Focus strength","強調強度")));
+                ui.weak(t("适用于 KIM Vocals 2 等已分离素材；不会消除所有中央和声。0 仅关闭频谱增强，仍保留 RMVPE 抗干扰处理。","For separated stems such as KIM Vocals 2; centered harmonies may remain. Zero disables spectral focus but retains RMVPE ambiguity handling.","KIM Vocals 2 等の分離済み音声向け。中央のハモリは残ることがあります。0 はスペクトル強調のみ無効。"));
+            });
+        });
         ui.weak(t("建议使用独立 Python 3.12 环境，预装对应 CPU/CUDA 版 PyTorch。不会修改歌声合成环境。","Use a dedicated Python 3.12 environment with CPU/CUDA PyTorch installed. Keep it separate from synthesis.","合成環境とは別の Python 3.12 環境に CPU/CUDA PyTorch を導入してください。"));
         ui.horizontal(|ui| {
             if ui.button(t("选择 Python…","Choose Python…","Python を選択…")).clicked() {

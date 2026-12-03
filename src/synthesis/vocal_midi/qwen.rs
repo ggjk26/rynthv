@@ -21,6 +21,8 @@ pub struct Config {
     pub rmvpe_model: PathBuf,
     pub rmvpe_device: String,
     pub rmvpe_threshold: f32,
+    pub mixed_vocals: bool,
+    pub center_strength: f32,
     pub rosvot: bool,
     pub rosvot_python: PathBuf,
     pub rosvot_root: PathBuf,
@@ -28,7 +30,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
+        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
     }
 }
 impl Config {
@@ -73,6 +75,7 @@ impl Config {
         (!known_text || (self.enabled && self.python_path().is_ok() && self.language != "auto" && self.model(2).is_ok_and(|p| model_files_present(&p))))
             && (!self.enabled || external_labels || known_text || self.ready())
             && (!self.separation || (self.python_path().is_ok() && self.demucs_present()))
+            && (!self.mixed_vocals || self.python_path().is_ok())
             && (if self.rosvot { self.rosvot_present() } else { !self.rmvpe || (self.python_path().is_ok() && self.rmvpe_present()) })
     }
     pub fn selected(&self) -> usize { self.asr.min(1) }
@@ -178,7 +181,7 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
 pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, known_text: Option<&str>, options: super::Options, cancel: &AtomicBool) -> Result<crate::midi::MidiFile,String> {
     if !config.pipeline_ready(external_labels.is_some(),known_text.is_some()) { return Err("Configure and download the enabled models first.".into()); }
     if let Some(path) = external_labels { super::read_labels(path)?; }
-    if !config.separation && !config.rmvpe && !config.rosvot && (!config.enabled || external_labels.is_some()) {
+    if !config.separation && !config.rmvpe && !config.rosvot && !config.mixed_vocals && (!config.enabled || external_labels.is_some()) {
         return super::transcribe(path,external_labels,options,cancel);
     }
     let scratch = Scratch::new()?;
@@ -195,6 +198,13 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         run(config,&[arg("separate"),config.demucs_path()?.into_os_string(),arg(config.demucs_name()),source.into_os_string(),vocals.as_os_str().to_owned(),arg(&config.device)],cancel,Duration::from_secs(3600))?;
         vocals
     } else { source };
+    // Both ASR and F0 consume exactly the same conditioned timeline.
+    let source = if config.mixed_vocals {
+        let focused = scratch.0.join("focused.wav");
+        let strength = if config.center_strength.is_finite() {config.center_strength.clamp(0.0,1.0)} else {0.65};
+        run(config,&[arg("prepare_vocals"),source.into_os_string(),focused.as_os_str().to_owned(),arg(&strength.to_string())],cancel,Duration::from_secs(600))?;
+        focused
+    } else {source};
     let output = scratch.0.join("labels.json");
     let labels = if let Some(text)=known_text.filter(|_|external_labels.is_none()) {
         if duration>280.0 {return Err("Known-lyrics alignment supports up to 280 seconds; split longer recordings.".into());}
@@ -217,13 +227,14 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     } else if config.rmvpe {
         let f0 = scratch.0.join("f0.json");
         let threshold = if config.rmvpe_threshold.is_finite() { config.rmvpe_threshold.clamp(0.01,0.99) } else { 0.03 };
-        run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),arg(&config.rmvpe_device),arg(&threshold.to_string())],cancel,Duration::from_secs(3600))?;
+        run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),arg(&config.rmvpe_device),arg(&threshold.to_string()),arg(if config.mixed_vocals {"1"} else {"0"})],cancel,Duration::from_secs(3600))?;
         let mut data = Vec::new();
         fs::File::open(&f0).map_err(|e|e.to_string())?.take(8*1024*1024+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
         if data.len()>8*1024*1024 { return Err("RMVPE F0 output exceeds 8 MiB".into()); }
         let hz: Vec<Option<f32>> = serde_json::from_slice(&data).map_err(|e|e.to_string())?;
         super::from_f0(path,hz,duration,labels,options,cancel)?
     } else { super::transcribe(&source,labels,options,cancel)? };
+    if config.mixed_vocals {file.warnings.push("Mixed-vocal conditioning enabled; centered harmonies may remain. Review the extracted melody.".into());}
     if let Some(track) = file.tracks.first_mut() {
         track.name = path.file_stem().map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Vocal transcription".into());
     }

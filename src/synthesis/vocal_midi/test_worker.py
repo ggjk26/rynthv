@@ -1,11 +1,11 @@
-"""Dependency-free tests for the Python worker's timing and archive helpers.
+"""Tests for Python worker timing, archive and signal-processing helpers.
 Run: python -m unittest discover -s src/synthesis/vocal_midi -p test_worker.py
 """
 import pathlib
 import tempfile
 import unittest
 import zipfile
-from qwen import word_durations, unpack_rosvot, intervals
+from qwen import word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch
 from types import SimpleNamespace
 
 class WorkerTests(unittest.TestCase):
@@ -33,6 +33,53 @@ class WorkerTests(unittest.TestCase):
     def test_direct_aligner_result(self):
         result = SimpleNamespace(items=[SimpleNamespace(text="歌",start_time=0.1,end_time=0.5)])
         self.assertEqual(intervals(result),[dict(start=0.1,end=0.5,text="歌")])
+
+    def test_center_focus_reduces_asymmetric_leakage(self):
+        import numpy as np
+        t=np.arange(32000)/16000
+        center=.4*np.sin(2*np.pi*440*t)
+        side=.4*np.sin(2*np.pi*660*t)
+        samples=np.stack([center+side,center-.2*side],axis=1).astype(np.float32)
+        raw=center_focus(samples,16000,0)
+        out=center_focus(samples,16000,.65)
+        amp=lambda x,hz: abs(np.dot(x,np.exp(-2j*np.pi*hz*t)))*2/len(t)
+        self.assertEqual(len(out),len(raw))
+        self.assertGreater(amp(out,440),.98*amp(raw,440))
+        self.assertLess(amp(out,660),.8*amp(raw,660))
+        self.assertTrue(np.isfinite(out).all())
+
+    def test_center_focus_preserves_mono(self):
+        import numpy as np
+        x=np.linspace(-.2,.2,16000,dtype=np.float32)
+        np.testing.assert_allclose(center_focus(x[:,None],16000,.65),x,atol=1e-6)
+
+    def test_salience_correction_requires_alternative_evidence(self):
+        import numpy as np
+        cents=1997.3794084376191+20*np.arange(360)
+        hz=10*2**(cents/1200)
+        base=int(np.argmin(abs(hz-440)))
+        other=int(np.argmin(abs(hz-660)))
+        f=np.full(20,hz[base])
+        f[8:12]=hz[other]
+        c=np.full(20,.9)
+        a=np.zeros((20,360))
+        a[:,base]=.9
+        a[8:12,base]=.75
+        a[8:12,other]=.9
+        fixed=resolve_ambiguous_pitch(f,c,a,.03)
+        np.testing.assert_allclose(fixed[8:12],hz[base],rtol=.001)
+        a[8:12,base]=.1
+        np.testing.assert_array_equal(resolve_ambiguous_pitch(f,c,a,.03),f)
+
+    def test_salience_keeps_sustained_leap(self):
+        import numpy as np
+        cents=1997.3794084376191+20*np.arange(360)
+        hz=10*2**(cents/1200)
+        base=int(np.argmin(abs(hz-440)))
+        other=int(np.argmin(abs(hz-660)))
+        f=np.full(40,hz[base]);f[10:30]=hz[other]
+        a=np.zeros((40,360));a[:,base]=.75;a[10:30,other]=.9
+        np.testing.assert_array_equal(resolve_ambiguous_pitch(f,np.full(40,.9),a,.03),f)
 
     def test_archive_rejects_traversal(self):
         with tempfile.TemporaryDirectory() as d:

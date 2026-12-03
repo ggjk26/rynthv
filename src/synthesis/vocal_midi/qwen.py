@@ -207,7 +207,107 @@ def download_rmvpe(path):
         temporary.unlink(missing_ok=True)
     print("RMVPE verified:", dest)
 
-def rmvpe_pitch(path, audio, output, device, threshold):
+def center_focus(samples, rate, strength=0.65):
+    """Time-preserving, bounded center-dominance mask for stereo vocal stems."""
+    import numpy as np
+    from scipy.signal import stft, istft, resample_poly
+    from scipy.ndimage import uniform_filter
+    samples = np.asarray(samples, dtype=np.float32)
+    if samples.ndim != 2 or samples.shape[1] not in (1, 2) or len(samples) == 0:
+        raise ValueError("Expected nonempty mono or stereo PCM")
+    if not np.isfinite(samples).all() or not math.isfinite(strength) or not 0 <= strength <= 1:
+        raise ValueError("Invalid audio or focus strength")
+    ratio = math.gcd(int(rate), 16000)
+    if samples.shape[1] == 1:
+        return resample_poly(samples[:, 0], 16000//ratio, int(rate)//ratio).astype(np.float32)
+    stereo = resample_poly(samples, 16000//ratio, int(rate)//ratio, axis=0).astype(np.float32)
+    mid = stereo.mean(axis=1)
+    side = (stereo[:, 0] - stereo[:, 1])*0.5
+    if not strength:
+        return mid
+    out = np.empty_like(mid)
+    for start in range(0, len(mid), 320000):
+        end = min(len(mid), start+320000)
+        a, b = max(0,start-4096), min(len(mid),end+4096)
+        if b-a < 512:
+            out[start:end] = mid[start:end]
+            continue
+        _, _, m = stft(mid[a:b], fs=16000, nperseg=512, noverlap=384)
+        _, _, s = stft(side[a:b], fs=16000, nperseg=512, noverlap=384)
+        pm = np.maximum(0, uniform_filter(np.abs(m)**2,size=(3,5)))
+        ps = np.maximum(0, uniform_filter(np.abs(s)**2,size=(3,5)))
+        gain = np.sqrt((pm+1e-12)/(pm+1.5*ps+1e-12))
+        gain = 1-strength*(1-np.maximum(0.35,gain))
+        _, v = istft(m*gain,fs=16000,nperseg=512,noverlap=384)
+        out[start:end] = v[start-a:end-a]
+    return out
+
+def prepare_vocals(audio, output, strength):
+    import soundfile as sf
+    import numpy as np
+    samples, rate = sf.read(audio,dtype="float32",always_2d=True)
+    if samples.shape[1] == 1:
+        # Do not unnecessarily alter an already monophonic stem.
+        sf.write(output,samples,rate,subtype="FLOAT")
+        print("Center focus bypassed: mono input")
+        return
+    focused = center_focus(samples,rate,float(strength))
+    sf.write(output,focused,16000,subtype="FLOAT")
+    print("Center focus:",strength,"| seconds:",len(focused)/16000)
+
+def resolve_ambiguous_pitch(frequency, confidence, activation, threshold):
+    """Correct only short, bracketed excursions with a supported alternate peak.
+
+    Uses the RMVPE 0.2.3 360-bin, 20-cent grid; no synthetic pitch candidates.
+    Returns a copy of frequencies. Long or unsupported leaps stay untouched.
+    """
+    import numpy as np
+    f = np.asarray(frequency,dtype=np.float64).copy()
+    c = np.asarray(confidence,dtype=np.float64)
+    a = np.asarray(activation)
+    if a.shape != (len(f),360):
+        raise ValueError("Unexpected RMVPE salience shape")
+    valid = np.isfinite(f) & (f>=40) & (f<=2000) & np.isfinite(c) & (c>=threshold)
+    keys = np.full(len(f),np.nan)
+    keys[valid] = 69+12*np.log2(f[valid]/440)
+    cents = 1997.3794084376191+20*np.arange(360)
+    bin_keys = 69+12*np.log2(10*2**(cents/1200)/440)
+    i = 3
+    while i+3 < len(f):
+        if not np.isfinite(keys[i-3:i+1]).all():
+            i += 1
+            continue
+        anchor = float(np.median(keys[i-3:i]))
+        if np.max(np.abs(keys[i-3:i]-anchor))>0.8 or abs(keys[i]-anchor)<2:
+            i += 1
+            continue
+        end = i
+        while end<len(f) and end-i<=8 and np.isfinite(keys[end]) and abs(keys[end]-anchor)>=2:
+            end += 1
+        if not 1<=end-i<=8 or end+3>len(f) or not np.isfinite(keys[end:end+3]).all() or np.max(np.abs(keys[end:end+3]-anchor))>0.8:
+            i = max(i+1,end)
+            continue
+        bins = np.flatnonzero(np.abs(bin_keys-anchor)<=0.65)
+        corrected = []
+        for k in range(i,end):
+            if not len(bins) or not np.isfinite(a[k]).all():
+                break
+            peak = int(bins[np.argmax(a[k,bins])])
+            # Require real model evidence near the anchor, not simply a prior.
+            if a[k,peak]<max(threshold,0.72*c[k]):
+                break
+            lo,hi = max(0,peak-2),min(360,peak+3)
+            weights = np.maximum(a[k,lo:hi],0)
+            if weights.sum()<=0:
+                break
+            hz = 10*2**(float(np.dot(weights,cents[lo:hi])/weights.sum())/1200)
+            corrected.append(hz)
+        if len(corrected)==end-i:
+            f[i:end] = corrected
+        i = end
+    return f
+
+def rmvpe_pitch(path, audio, output, device, threshold, mixed="0"):
     import numpy as np
     import soundfile as sf
     import onnxruntime as ort
@@ -229,6 +329,8 @@ def rmvpe_pitch(path, audio, output, device, threshold):
     # Resample once and use aligned 10 ms chunks with 1 s context on either side.
     from scipy.signal import resample_poly
     import math
+    mixed = mixed == "1"
+    threshold = float(threshold)
     mono = samples.mean(axis=1)
     g = math.gcd(rate, 16000)
     mono = resample_poly(mono, 16000 // g, rate // g).astype(np.float32)
@@ -239,14 +341,28 @@ def rmvpe_pitch(path, audio, output, device, threshold):
     padded = np.pad(mono, (160, 160))
     energy = np.array([np.sqrt(np.mean(padded[i*160:i*160+320]**2)) for i in range(count)])
     floor = max(1e-6, float(np.percentile(energy, 95)) * 0.002) if count else 1e-6
+    if mixed and count:
+        from scipy.ndimage import maximum_filter1d
+        local_peak = maximum_filter1d(energy, size=101, mode="nearest")
+    else:
+        local_peak = None
     for start in range(0, count, 3000):
         end = min(count, start + 3000)
         left, right = max(0, start - 100), min(count, end + 100)
-        t, f, c, _ = model.predict(audio=mono[left*160:right*160], sr=16000)
+        t, f, c, activation = model.predict(audio=mono[left*160:right*160], sr=16000)
+        if mixed:
+            f = resolve_ambiguous_pitch(f,c,activation,threshold)
         for time, frequency, confidence in zip(t, f, c):
             index = left + round(float(time) * 100)
-            if start <= index < end and energy[index] >= floor and np.isfinite(frequency) and 40 <= frequency <= 2000 and np.isfinite(confidence) and confidence >= float(threshold):
-                frames[index] = float(frequency)
+            if not start <= index < end:
+                continue
+            if energy[index] < floor or not np.isfinite(frequency) or not 40 <= frequency <= 2000 or not np.isfinite(confidence) or confidence < threshold:
+                continue
+            # In a mixed stem, only reject a weak local tail when the model
+            # is also uncertain. Strong quiet vocal evidence is retained.
+            if local_peak is not None and energy[index] < local_peak[index]*0.025 and confidence < max(0.12,threshold):
+                continue
+            frames[index] = float(frequency)
     pathlib.Path(output).write_text(json.dumps(frames, allow_nan=False), encoding="utf-8")
     print("RMVPE provider:", actual, "| Frames:", count)
 
@@ -436,6 +552,8 @@ def main():
         download_rmvpe(*args)
     elif action == "rmvpe":
         rmvpe_pitch(*args)
+    elif action == "prepare_vocals":
+        prepare_vocals(*args)
     elif action == "probe_extra":
         probe_extra()
     elif action == "rosvot":
