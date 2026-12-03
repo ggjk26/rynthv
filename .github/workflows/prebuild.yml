@@ -72,6 +72,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "VST3 configure failed" }
           cmake --build vst3-build --config Release --target RynthV --parallel 2
           if ($LASTEXITCODE -ne 0) { throw "VST3 build or validator failed" }
+          cmake --build vst3-build --config Release --target rynthv-timeline-tests
+          if ($LASTEXITCODE -ne 0) { throw "Timeline test build failed" }
+          ctest --test-dir vst3-build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "Timeline tests failed" }
           $bundle = Get-ChildItem vst3-build -Directory -Filter RynthV.vst3 -Recurse | Select-Object -First 1
           if (!$bundle) { throw "VST3 bundle missing" }
           New-Item -ItemType Directory -Force dist/plugin | Out-Null
