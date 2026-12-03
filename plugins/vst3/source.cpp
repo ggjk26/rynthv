@@ -10,6 +10,7 @@
 #include <commdlg.h>
 #include <commctrl.h>
 #include <shobjidl.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
@@ -43,15 +44,14 @@ std::wstring quote(const std::wstring& s) {
     result.append(n*2,L'\\'); return result+L"\"";
 }
 fs::path rendererPath() {
-    HMODULE module=nullptr;
-    static int anchor;
-    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-       reinterpret_cast<LPCWSTR>(&anchor),&module)) throw std::runtime_error("Cannot locate plug-in module");
-    std::wstring filename(32768,L'\0');
-    DWORD len=GetModuleFileNameW(module,filename.data(),static_cast<DWORD>(filename.size()));
-    if(!len||len>=filename.size()) throw std::runtime_error("Invalid module path");
-    filename.resize(len);
-    return fs::path(filename).parent_path().parent_path()/L"Resources"/L"rynthv-daw-render.exe";
+    // An MSIX execution alias launches with the same package identity as
+    // RynthV, so private settings and installed voice configuration agree.
+    PWSTR local=nullptr;
+    if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&local)))
+        throw std::runtime_error("Cannot locate user AppData");
+    fs::path path(local);
+    CoTaskMemFree(local);
+    return path/L"Microsoft"/L"WindowsApps"/L"rynthv-daw-render-bridge.exe";
 }
 struct TempDir {
     fs::path path;
@@ -97,7 +97,7 @@ struct Job { std::wstring project,voice; uint64_t generation=0; };
 std::vector<float> render(const Job& job,const std::atomic<uint64_t>& current) {
     TempDir temp;
     auto exe=rendererPath(), wav=temp.path/L"vocal.wav";
-    if(!fs::is_regular_file(exe))throw std::runtime_error("RynthV render helper missing");
+    if(GetFileAttributesW(exe.c_str())==INVALID_FILE_ATTRIBUTES)throw std::runtime_error("RynthV MSIX render alias missing or disabled");
     std::wstring cmd=quote(exe.wstring())+L" --project "+quote(job.project)+L" --wav "+quote(wav.wstring());
     if(!job.voice.empty())cmd+=L" --voice "+quote(job.voice);
     STARTUPINFOW si{};si.cb=sizeof(si); PROCESS_INFORMATION pi{};
