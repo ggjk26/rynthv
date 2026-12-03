@@ -156,7 +156,42 @@ impl PackedWeights {
     ) -> Result<(), ConvolutionError> {
         let inputs = self.input_channels();
         let outputs = self.output_channels();
-        for (frame, output) in output.chunks_exact_mut(outputs).enumerate() {
+        // Four frames share each decoded weight vector. Preserve per-frame
+        // tap/input order, including the distinction between missing padding
+        // and actual zero-valued input rows.
+        let frames = output.len() / outputs;
+        let mut frame = 0;
+        while frames - frame >= 4 {
+            if frame.is_multiple_of(32) { check_cancelled(cancellation)?; }
+            for channel in (0..outputs).step_by(OUTPUT_BLOCK) {
+                let width = (outputs - channel).min(OUTPUT_BLOCK);
+                let block = channel / OUTPUT_BLOCK;
+                let mut sums = [[0.0; OUTPUT_BLOCK];4];
+                for tap in 0..config.kernel {
+                    let rows: [_;4] = std::array::from_fn(|i|
+                        source_row(pending, first + frame + i, tap, inputs, config));
+                    let (weights, scales) = self.compact_tap(block,tap);
+                    if let [Some(a),Some(b),Some(c),Some(d)] = rows {
+                        compact::accumulate_four(weights, scales, [a,b,c,d], &mut sums);
+                    } else {
+                        for (sum,row) in sums.iter_mut().zip(rows) {
+                            if let Some(row) = row {
+                                compact::accumulate(weights,scales,row,sum);
+                            }
+                        }
+                    }
+                }
+                for (i,sum) in sums.iter().enumerate() {
+                    let start = (frame+i)*outputs+channel;
+                    for (lane,target) in output[start..start+width].iter_mut().enumerate() {
+                        *target = sum[lane] + bias.map_or(0.0, |b| b[channel+lane]);
+                    }
+                }
+            }
+            frame += 4;
+        }
+        let first = first + frame;
+        for (frame, output) in output[frame*outputs..].chunks_exact_mut(outputs).enumerate() {
             if frame.is_multiple_of(32) {
                 check_cancelled(cancellation)?;
             }
