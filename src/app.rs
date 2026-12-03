@@ -109,6 +109,11 @@ impl App {
         error = preferences_error.or(error);
         preferences.apply(&cc.egui_ctx);
         synthesis::tuning::configure(&preferences.tuning);
+        // Start device discovery while the editor loads, rather than blocking
+        // the first large acoustic projection on Python/Torch startup.
+        if synthesis::tuning::active().backend != synthesis::tuning::Backend::Cpu {
+            synthesis::inference::affine::device::probe();
+        }
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
         let last_preferences =
