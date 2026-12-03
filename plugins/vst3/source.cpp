@@ -6,6 +6,7 @@
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/base/fstrdefs.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
+#include "timeline.h"
 #include <windows.h>
 #include <commdlg.h>
 #include <commctrl.h>
@@ -249,15 +250,11 @@ public:
         // Never wait for model loading, file IO or cache publication.
         std::unique_lock<std::mutex> lock(pcmMutex,std::try_to_lock);
         if(!lock||pcm.empty())return kResultOk;
-        const double step=48000./rate.load();
-        double pos=double(data.processContext->projectTimeSamples)*step;
-        bool audible=false;
-        for(int32 i=0;i<data.numSamples;++i,pos+=step) {
-            if(pos<0||pos>=double(pcm.size()))continue;
-            auto k=static_cast<std::size_t>(pos);float a=pcm[k],b=k+1<pcm.size()?pcm[k+1]:0.f;
-            float value=a+(b-a)*float(pos-double(k));audible|=value!=0.f;
-            for(int32 c=0;c<bus.numChannels;++c)if(bus.channelBuffers32[c])bus.channelBuffers32[c][i]=value;
-        }
+        const double duration=static_cast<double>(pcm.size())/48000.0;
+        const rynthv::daw::Region region{0.0,duration,0.0,duration};
+        bool audible=rynthv::daw::mixRegion(region,pcm.data(),pcm.size(),48000.0,
+            rate.load(),data.processContext->projectTimeSamples,data.numSamples,
+            bus.channelBuffers32,bus.numChannels);
         if(audible)bus.silenceFlags=0;
         return kResultOk;
     }
