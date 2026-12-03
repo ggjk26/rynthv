@@ -102,3 +102,33 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 mod binding;
+
+#[cfg(test)]
+pub(crate) fn test_sustain_phone_tree() -> Result<PreparedTree> {
+    // Synthetic vocabulary only: no voice weights or copied voice resources.
+    fn string(out: &mut Vec<u8>, value: &str) {
+        out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+    fn strings(out: &mut Vec<u8>, values: &[&str]) {
+        out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+        for value in values {
+            string(out, value);
+        }
+    }
+    fn table(name: &str) -> embedded::Record {
+        let symbols = ["sil", "pau", "br", "k", "a", "e", "m"];
+        let mut bytes = PHONE_SET_TYPE_ID.to_vec();
+        string(&mut bytes, name);
+        strings(&mut bytes, &symbols);
+        strings(&mut bytes, &["silence", "silence", "breath", "stop", "vowel", "vowel", "nasal"]);
+        strings(&mut bytes, &symbols);
+        strings(&mut bytes, &["silence", "breath", "stop", "vowel", "nasal"]);
+        embedded::Record { bytes, children: Vec::new() }
+    }
+    PreparedTree::prepare_embedded_records(vec![
+        table("japanese-romaji"),
+        table("multiphone"),
+        embedded::Record { bytes: vec![0;16], children: vec![0,1] },
+    ].into())
+}
