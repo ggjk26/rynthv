@@ -7,6 +7,8 @@
 #include "pluginterfaces/base/fstrdefs.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "timeline.h"
+#include "render_session.h"
+#include <memory>
 #ifdef RYNTHV_WITH_ARA
 #include "ara_bridge.h"
 #endif
@@ -130,7 +132,8 @@ std::vector<float> readWav(const fs::path& path) {
     }
     throw std::runtime_error("No PCM data");
 }
-struct Job { std::wstring project,voice; uint64_t generation=0; };
+using rynthv::daw::Job;
+using rynthv::daw::RenderSession;
 std::vector<float> render(const Job& job,const std::atomic<uint64_t>& current) {
     TempDir temp;
     auto exe=rendererPath(), wav=temp.path/L"vocal.wav", report=temp.path/L"render.txt";
@@ -198,59 +201,40 @@ class Instrument final : public SingleComponentEffect
 #ifdef RYNTHV_WITH_ARA
     ARA::PlugIn::PlugInExtension araExtension;
 #endif
-    std::mutex jobMutex, pcmMutex;
-    std::condition_variable cv;
-    Job job;
-    std::atomic<uint64_t> generation{0};
-    bool stopping=false, pending=false;
-    std::thread worker;
-    std::vector<float> pcm;
-    std::wstring status=L"Select an RVP/SVP project. Rendering happens outside the DAW.";
+    std::shared_ptr<RenderSession> session=std::make_shared<RenderSession>(render);
     std::atomic<double> rate{48000.0};
-    void work() {
-        while(true) {
-            Job next;
-            { std::unique_lock<std::mutex> lock(jobMutex);
-              cv.wait(lock,[&]{return stopping||pending;});
-              if(stopping)return;
-              next=job;pending=false; }
-            if(next.project.empty())continue;
-            try {
-                auto result=render(next,generation);
-                std::lock_guard<std::mutex> jobs(jobMutex);
-                if(next.generation==generation.load()){
-                    {std::lock_guard<std::mutex> audio(pcmMutex); pcm.swap(result);}
-                    status=L"Ready. Play the DAW timeline from the corresponding project position.";
-                }
-            } catch(const std::exception& e) {
-                std::lock_guard<std::mutex> jobs(jobMutex);
-                if(next.generation==generation.load()) {
-                    std::string message=e.what();
-                    int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,message.data(),static_cast<int>(message.size()),nullptr,0);
-                    if(count>0) {
-                        status.resize(count);
-                        MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,message.data(),static_cast<int>(message.size()),status.data(),count);
-                    } else status.assign(message.begin(),message.end());
-                }
+#ifdef RYNTHV_WITH_ARA
+    bool editorIsOpen=false;
+    std::string selectedSource() {
+        auto* doc=araExtension.getDocumentController<rynthv::ara::Controller>();
+        if(!doc)return {};
+        std::lock_guard<std::recursive_mutex> lock(doc->graph);
+        if(!doc->getDocument())return {};
+        const ARA::PlugIn::AudioSource* source=nullptr;
+        if(editorIsOpen)if(auto* view=araExtension.getEditorView()) {
+            for(auto* region:view->getViewSelection().getEffectivePlaybackRegions()) {
+                auto* candidate=region->getAudioModification()->getAudioSource();
+                if(source&&candidate!=source)return {};
+                source=candidate;
             }
         }
+        if(!source) {
+            for(auto* candidate:doc->getDocument()->getAudioSources()) {
+                if(candidate->isDeactivatedForUndoHistory())continue;
+                if(source&&candidate!=source)return {};
+                source=candidate;
+            }
+        }
+        return source?source->getPersistentID():std::string{};
     }
-    void stop() {
-        {std::lock_guard<std::mutex> lock(jobMutex);stopping=true;++generation;}
-        cv.notify_all(); if(worker.joinable())worker.join();
-    }
-    void submit(std::wstring project,std::wstring voice) {
-        std::lock_guard<std::mutex> lock(jobMutex);
-        if(stopping)return;
-        job={std::move(project),std::move(voice),++generation};
-        {std::lock_guard<std::mutex> audio(pcmMutex);pcm.clear();}
-        pending=!job.project.empty();
-        status=pending?L"Rendering project in the background...":L"Select a project.";
-        cv.notify_one();
+#endif
+    void submit(Job next,bool force=true) {
+        try {session->submit(std::move(next),force);}
+        catch(const std::exception&) {session->setMessage(L"Cannot start background render worker.");}
     }
 public:
     static FUnknown* create(void*) { return static_cast<IComponent*>(new Instrument); }
-    ~Instrument() override {stop();}
+    ~Instrument() override = default;
     tresult PLUGIN_API initialize(FUnknown* ctx) override {
         if(SingleComponentEffect::initialize(ctx)!=kResultOk)return kResultFalse;
         addAudioOutput(STR16("Stereo Output"),SpeakerArr::kStereo);
@@ -261,10 +245,14 @@ public:
 #endif
         processContextRequirements.needProjectTimeMusic();
         processContextRequirements.needTransportState();
-        try {worker=std::thread([this]{work();});} catch(...){return kResultFalse;}
         return kResultOk;
     }
-    tresult PLUGIN_API terminate() override {stop();return SingleComponentEffect::terminate();}
+    tresult PLUGIN_API terminate() override {
+#ifndef RYNTHV_WITH_ARA
+        session->cancel();
+#endif
+        return SingleComponentEffect::terminate();
+    }
     tresult PLUGIN_API setBusArrangements(SpeakerArrangement* in,int32 ni,SpeakerArrangement* out,int32 no) override {
 #ifdef RYNTHV_WITH_ARA
         if(ni!=1||!in||in[0]!=SpeakerArr::kStereo)return kResultFalse;
@@ -287,7 +275,14 @@ public:
     const ARA::ARAPlugInExtensionInstance* PLUGIN_API bindToDocumentController(ARA::ARADocumentControllerRef) override {return nullptr;}
     const ARA::ARAPlugInExtensionInstance* PLUGIN_API bindToDocumentControllerWithRoles(
         ARA::ARADocumentControllerRef doc, ARA::ARAPlugInInstanceRoleFlags known, ARA::ARAPlugInInstanceRoleFlags assigned) override {
-        return araExtension.bindToARA(doc,known,assigned);
+        auto* instance=araExtension.bindToARA(doc,known,assigned);
+        if(instance) {
+            auto* controller=araExtension.getDocumentController<rynthv::ara::Controller>();
+            std::lock_guard<std::recursive_mutex> lock(controller->graph);
+            if(!controller->session)controller->session=session;
+            else session=controller->session;
+        }
+        return instance;
     }
     OBJ_METHODS(Instrument, SingleComponentEffect)
     DEFINE_INTERFACES
@@ -296,6 +291,7 @@ public:
     END_DEFINE_INTERFACES(SingleComponentEffect)
     REFCOUNT_METHODS(SingleComponentEffect)
     void editorOpen(bool open) noexcept {
+        editorIsOpen=open;
         if(auto* view=araExtension.getEditorView())view->setEditorOpen(open);
     }
 #endif
@@ -329,15 +325,18 @@ public:
             if(bus.channelBuffers32[c])std::fill_n(bus.channelBuffers32[c],data.numSamples,0.f);
         if(!data.processContext||!(data.processContext->state&ProcessContext::kPlaying))return kResultOk;
         // Never wait for model loading, file IO or cache publication.
-        std::unique_lock<std::mutex> lock(pcmMutex,std::try_to_lock);
+        std::unique_lock<std::mutex> lock(session->pcmMutex,std::try_to_lock);
 #ifdef RYNTHV_WITH_ARA
+        static const std::string emptySource;
         const bool audible=renderer->render(bus.channelBuffers32,bus.numChannels,data.numSamples,
             rate.load(),data.processContext->projectTimeSamples,
-            lock&&!pcm.empty()?pcm.data():nullptr,lock?pcm.size():0);
+            lock&&!session->pcm.empty()?session->pcm.data():nullptr,lock?session->pcm.size():0,
+            lock?session->pcmSource:emptySource);
         if(audible)bus.silenceFlags=0;
         return kResultOk;
 #else
-        if(!lock||pcm.empty())return kResultOk;
+        if(!lock||session->pcm.empty())return kResultOk;
+        const auto& pcm=session->pcm;
         const double duration=static_cast<double>(pcm.size())/48000.0;
         const rynthv::daw::Region region{0.0,duration,0.0,duration};
         bool audible=rynthv::daw::mixRegion(region,pcm.data(),pcm.size(),48000.0,
@@ -350,14 +349,21 @@ public:
     IPlugView* PLUGIN_API createView(FIDString name) override {
         return name&&!std::strcmp(name,ViewType::kEditor)?new View(this):nullptr;
     }
-    std::wstring message(){std::lock_guard<std::mutex> lock(jobMutex);return status;}
+    std::wstring message(){return session->message();}
+    void cancelRender(){session->cancel();}
     void chooseProject(HWND window) {
         wchar_t path[32768]={};
         OPENFILENAMEW ofn{};ofn.lStructSize=sizeof(ofn);ofn.hwndOwner=window;
         ofn.lpstrFilter=L"RynthV / SVP projects\0*.rvp;*.svp\0\0";ofn.lpstrFile=path;ofn.nMaxFile=32768;
         ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
-        if(GetOpenFileNameW(&ofn)){std::wstring voice;{std::lock_guard<std::mutex> lock(jobMutex);voice=job.voice;}
-            submit(path,voice);setDirty(true);}
+        if(GetOpenFileNameW(&ofn)){
+            Job next=session->snapshot();next.project=path;
+#ifdef RYNTHV_WITH_ARA
+            next.sourceId=selectedSource();
+            if(next.sourceId.empty()){session->setMessage(L"Select regions from one ARA audio source before opening a project.");return;}
+#endif
+            submit(std::move(next));setDirty(true);
+        }
     }
     void chooseVoice(HWND window,bool folder) {
         std::wstring voice;
@@ -379,20 +385,20 @@ public:
             ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
             if(GetOpenFileNameW(&ofn))voice=path;
         }
-        if(!voice.empty()){std::wstring project;{std::lock_guard<std::mutex> lock(jobMutex);project=job.project;}
-            submit(project,voice);setDirty(true);}
+        if(!voice.empty()){auto next=session->snapshot();next.voice=voice;submit(std::move(next));setDirty(true);}
     }
-    void refresh(){Job copy;{std::lock_guard<std::mutex> lock(jobMutex);copy=job;}submit(copy.project,copy.voice);}
+    void refresh(){submit(session->snapshot());}
     tresult PLUGIN_API getState(IBStream* stream) override {
-        if(!stream)return kResultFalse;Job copy;
-        {std::lock_guard<std::mutex> lock(jobMutex);copy=job;}
+        if(!stream)return kResultFalse;Job copy=session->snapshot();
         auto bytes=[&](void* p,int32 n){int32 written=0;return stream->write(p,n,&written)==kResultOk&&written==n;};
         auto write=[&](const std::wstring& s){
             uint32 n=static_cast<uint32>(s.size());if(n>maxPath)return false;
             return bytes(&n,4)&&(!n||bytes(const_cast<wchar_t*>(s.data()),n*2));
         };
-        uint32 magic=0x31564E52;
-        return bytes(&magic,4)&&write(copy.project)&&write(copy.voice)?kResultOk:kResultFalse;
+        uint32 magic=0x32564E52;
+        uint32 size=static_cast<uint32>(copy.sourceId.size());
+        return size<=65536&&bytes(&magic,4)&&write(copy.project)&&write(copy.voice)&&bytes(&size,4)
+            &&(!size||bytes(copy.sourceId.data(),size))?kResultOk:kResultFalse;
     }
     tresult PLUGIN_API setState(IBStream* stream) override {
         if(!stream)return kResultFalse;
@@ -400,10 +406,22 @@ public:
         auto str=[&](std::wstring& s){uint32 n=0;if(!read(&n,4)||n>maxPath)return false;s.resize(n);
             return (!n||read(s.data(),n*2))&&s.find(L'\0')==std::wstring::npos;};
         uint32 magic=0;std::wstring project,voice;
-        if(!read(&magic,4)||magic!=0x31564E52||!str(project)||!str(voice))return kResultFalse;
+        if(!read(&magic,4)||(magic!=0x31564E52&&magic!=0x32564E52)||!str(project)||!str(voice))return kResultFalse;
+        std::string source;
+        if(magic==0x32564E52) {
+            uint32 size=0;if(!read(&size,4)||size>65536)return kResultFalse;
+            source.resize(size);
+            if(size&&!read(source.data(),size))return kResultFalse;
+            if(source.find('\0')!=std::string::npos)return kResultFalse;
+        }
         // DAW projects may store relative paths; accept absolute paths only.
         if((!project.empty()&&!fs::path(project).is_absolute())||(!voice.empty()&&!fs::path(voice).is_absolute()))return kResultFalse;
-        submit(project,voice);return kResultOk;
+#ifdef RYNTHV_WITH_ARA
+        // Empty role state must not erase a document's populated session.
+        if(project.empty())return kResultOk;
+        if(source.empty()){session->setMessage(L"Legacy ARA state: select a source and reopen the project.");return kResultOk;}
+#endif
+        submit(Job{std::move(project),std::move(voice),std::move(source),0},false);return kResultOk;
     }
 };
 
