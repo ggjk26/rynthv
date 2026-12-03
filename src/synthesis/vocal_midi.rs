@@ -224,7 +224,7 @@ fn align_with_boundaries(notes: &mut Vec<MidiNote>, time: &TimeAxis, labels: &[L
             let boundary = right.start;
             if boundary-last < min || end-boundary < min { continue; }
             // Large gaps are not evidence of a sung syllable transition.
-            if right.start-left.end > 0.12 || left.end.max(last)-left.start.max(last) < min*0.5
+            if right.start-left.end > 0.12 || left.end.min(boundary)-left.start.max(last) < min*0.5
                 || right.end.min(end)-right.start < min*0.5 { continue; }
             let tick = time.position_at(boundary);
             if tick <= last_tick || tick >= note.onset+note.duration { continue; }

@@ -197,6 +197,9 @@ def rmvpe_pitch(path, audio, output, device, threshold):
     if expected not in providers:
         raise RuntimeError("ONNX Runtime provider unavailable: " + expected)
     model = RMVPE(model_path=path, device=device)
+    actual = model.session.get_providers()[0]
+    if actual != expected and device != "cpu":
+        raise RuntimeError("ONNX Runtime fell back to " + actual + "; requested " + expected)
     samples, rate = sf.read(audio, dtype="float32", always_2d=True)
     # Bounded chunks avoid building one enormous salience tensor for a song.
     # Resample once and use aligned 10 ms chunks with 1 s context on either side.
@@ -216,7 +219,7 @@ def rmvpe_pitch(path, audio, output, device, threshold):
             if start <= index < end and np.isfinite(frequency) and frequency > 0 and confidence >= float(threshold):
                 frames[index] = float(frequency)
     pathlib.Path(output).write_text(json.dumps(frames, allow_nan=False), encoding="utf-8")
-    print("RMVPE provider requested:", device, "| Frames:", count)
+    print("RMVPE provider:", actual, "| Frames:", count)
 
 def probe_extra():
     import importlib.metadata as md

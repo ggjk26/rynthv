@@ -49,7 +49,9 @@ impl Config {
         self.demucs_path().is_ok_and(|p| {
             fs::read_to_string(p.join(format!("{}.ready",self.demucs_name()))).is_ok_and(|s| {
                 let snapshot = PathBuf::from(s.trim());
-                snapshot.is_dir() && fs::read_dir(snapshot).is_ok_and(|entries| entries.filter_map(Result::ok).any(|e| e.path().extension().is_some_and(|x| x == "safetensors") && e.path().metadata().is_ok_and(|m|m.len()>0)))
+                snapshot.is_dir() && snapshot.join(format!("{}.yaml",self.demucs_name())).is_file()
+                    && (if self.demucs_name()=="htdemucs_ft" { &["f7e0c4bc","d12395a8","92cfc3b6","04573f0d"][..] } else { &["955717e8"][..] }).iter()
+                        .all(|sig| snapshot.join(format!("{sig}.safetensors")).metadata().is_ok_and(|m| m.is_file() && m.len()>0))
             })
         })
     }
@@ -174,6 +176,7 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
 
 pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, options: super::Options, cancel: &AtomicBool) -> Result<crate::midi::MidiFile,String> {
     if !config.pipeline_ready(external_labels.is_some()) { return Err("Configure and download the enabled models first.".into()); }
+    if let Some(path) = external_labels { super::read_labels(path)?; }
     if !config.separation && !config.rmvpe && !config.rosvot && (!config.enabled || external_labels.is_some()) {
         return super::transcribe(path,external_labels,options,cancel);
     }
