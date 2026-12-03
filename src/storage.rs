@@ -267,6 +267,26 @@ mod legacy_compat_tests {
     use serde_json::json;
 
     #[test]
+    fn host_snapshot_contains_native_and_portable_score() {
+        let mut project = Project::default();
+        let mut note = Note::new(QUARTER, QUARTER, 67);
+        note.lyrics = "あ".into();
+        project.tracks[0].main_group.notes.push(note);
+        project.extra.insert("rynthvHostTest".into(), json!({"retained":true}));
+        let (native, compatible) = encode_host_project(&project).unwrap();
+        let restored = rvp::decode(&native).unwrap();
+        validate(&restored).unwrap();
+        assert_eq!(restored.extra["rynthvHostTest"], json!({"retained":true}));
+        assert_eq!(restored.tracks[0].main_group.notes[0].lyrics, "あ");
+        let portable = svp::decode(&compatible).unwrap();
+        validate(&portable).unwrap();
+        assert_eq!(portable.tracks[0].main_group.notes[0].pitch, 67);
+        assert_eq!(portable.tracks[0].main_group.notes[0].onset, QUARTER);
+        assert!(!portable.extra.contains_key("rynthvHostTest"));
+        assert_eq!(compatible.last(), Some(&0));
+    }
+
+    #[test]
     fn accepts_svp_113_and_missing_optional_fields() {
         let mut value = serde_json::to_value(Project::default()).unwrap();
         value["version"] = json!(113);
