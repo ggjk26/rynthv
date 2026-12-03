@@ -72,7 +72,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "VST3 configure failed" }
           cmake --build vst3-build --config Release --target RynthV --parallel 2
           if ($LASTEXITCODE -ne 0) { throw "VST3 build or validator failed" }
-          cmake --build vst3-build --config Release --target rynthv-timeline-tests
+          cmake --build vst3-build --config Release --target rynthv-timeline-tests rynthv-render-session-tests
           if ($LASTEXITCODE -ne 0) { throw "Timeline test build failed" }
           ctest --test-dir vst3-build -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw "Timeline tests failed" }
