@@ -87,7 +87,9 @@ impl<'a> ParameterStream<'a> {
         }
         physical.validate()?;
         let metadata = metadata::from_timbre(controls, physical.frames)?;
-        let normalized = self.stage.condition.normalize(physical)?;
+        let normalized = self.stage.condition.normalize_with_voicing(
+            physical, self.stage.binary_voicing_condition && !crate::synthesis::execution::reference_dsp(),
+        )?;
         if voice_controls.is_some_and(|values| values.len() != physical.frames) {
             return Err(VoiceError::new(
                 "Vocoder voice controls do not align with acoustic frames",
@@ -169,12 +171,20 @@ impl<'a> ParameterStream<'a> {
         };
         self.logits.push(logits)?;
         let source_frames = self.physical.frames().min(self.logits.frames());
-        let physical = self.physical.take(source_frames)?;
+        let mut physical = self.physical.take(source_frames)?;
+        // Use the same explicit model voicing override in LF excitation
+        // as in the neural conditions. Preserve the caller's acoustic rows.
+        if self.stage.condition.force_voiced {
+            for frame in physical.values.chunks_exact_mut(CHANNELS) {
+                frame[0] = 1.0;
+            }
+        }
         let logits = self.logits.take(source_frames)?;
         self.excitation.extend(source::excitation_frames(
             &physical,
             &logits,
-            &vec![0.0; source_frames],
+            self.stage.calibration.shape,
+            self.stage.calibration.voicing,
         )?);
         let output = self.take_ready(final_batch)?;
         self.finished = final_batch;
@@ -235,7 +245,16 @@ impl<'a> ParameterStream<'a> {
             .drain(..frames)
             .zip(&excitation)
             .map(|(voice, source)| SpectralControl {
-                voice,
+                voice: if self.stage.calibration.noise_db != 0.0 && source.voicing > 0.0 {
+                    VoiceControl {
+                        secondary_gain: voice.secondary_gain
+                            * 10.0_f32
+                                .powf(self.stage.calibration.noise_db * source.voicing / 20.0),
+                        ..voice
+                    }
+                } else {
+                    voice
+                },
                 f0_hz: source.f0_hz,
                 shape: source.shape,
             })

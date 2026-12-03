@@ -16,9 +16,13 @@
 
 ## GitHub Actions 预构建
 
-[Prebuild RynthV](https://github.com/ggjk26/rynthv/actions/workflows/prebuild.yml) 在 `master` 提交、Pull Request 和手动触发时构建 **Windows x64** 与 **Linux x64**。通过检查后，到对应工作流运行页面的 **Artifacts** 下载 `RynthV-Windows-x64` 或 `RynthV-Linux-x64`。压缩包包含图形编辑器、`rynthv-synth` 和 `rynthv-flat-inspect` 命令行工具及 README / LICENSE；不含商业声库或运行时模型。
+[Prebuild RynthV](https://github.com/ggjk26/rynthv/actions/workflows/prebuild.yml) 在 `master` 提交、Pull Request 和手动触发时构建 **Windows x64** 与 **Linux x64**。通过检查后，到对应工作流运行页面的 **Artifacts** 下载 `RynthV-Windows-x64` 或 `RynthV-Linux-x64`。Windows 构建生成基于 NSIS Modern UI 2 的 `RynthV-Setup.exe`（主程序及可选组件）；Linux 仍使用 TAR.GZ。不含商业声库或运行时模型。
 
-推送 `v*` Git 标签时，工作流在双平台构建成功后发布 GitHub Release，并附上 ZIP / TAR.GZ 预构建包。PR 分支的构建产物不是正式发布版。工作流基于托管 Windows / Ubuntu runner，执行可能产生 GitHub Actions 配额或账单消耗；如果仓库禁用付费 runner，Windows 构建会无法启动。注意 Linux 构建仍依赖系统图形和音频运行库，并非完全静态可移植包。
+推送 `v*` Git 标签时，工作流在双平台构建成功后发布 GitHub Release，并附上Windows NSIS Setup.exe 与 Linux TAR.GZ。Windows 安装器可配置 Authenticode 签名；未签名版本可能触发 SmartScreen。PR 分支的构建产物不是正式发布版。工作流基于托管 Windows / Ubuntu runner，执行可能产生 GitHub Actions 配额或账单消耗；如果仓库禁用付费 runner，Windows 构建会无法启动。注意 Linux 构建仍依赖系统图形和音频运行库，并非完全静态可移植包。
+
+## Windows 安装及 DAW 插件
+
+推荐通过 NSIS `RynthV-Setup.exe` 安装，支持三语言向导、目录选择、开始菜单、升级与卸载。可选 Python 3.14、CUDA PyTorch、DirectML 独立环境，以及实验性 VST3 工程乐器。ARA2 已有独立实验构建（真实 ARA SDK 接口与区域播放），尚未通过宿主验证，安装向导明确禁用该选项。详见 [Windows 安装与 DAW 集成](docs/windows-installation.md)。
 
 ## 构建与运行
 

@@ -79,6 +79,16 @@ impl RangeNormalizer {
         Ok(self.normalize_value(channel, value, clip))
     }
 
+    /// Legacy NHV/MinMax convention: floor the denominator and clip
+    /// the final value, rather than clipping a signed ratio before mapping.
+    pub(crate) fn normalize_minmax_scalar(&self, channel: usize, value: f32) -> Result<f32, RangeError> {
+        self.check_channel(channel)?;
+        let low = self.minimum[channel];
+        let span = (self.maximum[channel] - low).max(1.0e-5);
+        let mapped = self.output_minimum + (self.output_maximum - self.output_minimum) * (value - low) / span;
+        Ok(mapped.max(self.output_minimum).min(self.output_maximum))
+    }
+
     pub fn denormalize_scalar(&self, channel: usize, value: f32) -> Result<f32, RangeError> {
         self.check_channel(channel)?;
         Ok(self.denormalize_value(channel, value))
@@ -144,5 +154,19 @@ impl RangeNormalizer {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+    #[test]
+    fn minmax_and_sv2_range_have_distinct_out_of_range_contracts() {
+        let n = RangeNormalizer::new(vec![1.0, 1.0].into(), vec![3.0, 1.0].into(), &[-1.0, 1.0]).unwrap();
+        assert_eq!(n.normalize_minmax_scalar(0, 0.0).unwrap(), -1.0);
+        assert_eq!(n.normalize_minmax_scalar(0, 4.0).unwrap(), 1.0);
+        assert_eq!(n.normalize_minmax_scalar(0, 2.0).unwrap(), 0.0);
+        assert_eq!(n.normalize_minmax_scalar(1, 1.0).unwrap(), -1.0);
+        assert!(n.normalize_scalar(0, 0.0, true).unwrap() < -1.0);
     }
 }

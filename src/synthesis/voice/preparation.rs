@@ -104,7 +104,7 @@ impl PreparedVoice {
     fn prepare_stages(&self) -> Result<()> {
         use crate::synthesis::stages::{
             compatible_duration::CompatibleDurationStage, f0::F0Stage,
-            timbre::TimbreNetwork, vocoder::VocoderStage,
+            timbre::{LegacyTimbreNetwork, TimbreNetwork}, vocoder::VocoderStage,
         };
         let duration = self.model("duration")?;
         match self.family {
@@ -127,7 +127,12 @@ impl PreparedVoice {
                     &duration.resource_bytes(duration.root_index())?,
                 )?;
                 F0Stage::prepare(self.model("f0")?)?;
-                TimbreNetwork::prepare(self.model("timbre")?)?;
+                let timbre = self.model("timbre")?;
+                if LegacyTimbreNetwork::matches(timbre)? {
+                    LegacyTimbreNetwork::prepare(timbre)?;
+                } else {
+                    TimbreNetwork::prepare(timbre)?;
+                }
             }
         }
         VocoderStage::prepare(self.model("vocoder")?)?;

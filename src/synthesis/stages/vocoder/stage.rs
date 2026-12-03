@@ -1,5 +1,6 @@
 //! Voice-specific vocoder programs over shared prepared model weights.
 
+use crate::synthesis::tuning::Calibration;
 use crate::synthesis::{
     inference::Sequence,
     voice::{PreparedModule, PreparedTree, Result, VoiceError},
@@ -17,6 +18,8 @@ use super::{
 
 #[derive(Clone)]
 pub struct VocoderStage<'a> {
+    pub(super) calibration: Calibration,
+    pub(super) binary_voicing_condition: bool,
     pub(crate) tree: &'a PreparedTree,
     pub(crate) config: Configuration,
     pub(crate) modules: Modules,
@@ -36,13 +39,20 @@ pub struct VocoderParameters {
 }
 
 impl<'a> VocoderStage<'a> {
+    /// Apply the process calibration and the voice family's conditioning contract.
+    pub fn calibrated(mut self, family: crate::synthesis::voice::VoiceFamily) -> Self {
+        self.calibration = Calibration::for_family(family);
+        self.binary_voicing_condition = family != crate::synthesis::voice::VoiceFamily::Sv2;
+        self
+    }
+
     pub fn prepare(tree: &'a PreparedTree) -> Result<Self> {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("vocoder.prepare");
         let root = tree.root_index();
         let config = Configuration::parse(&tree.payload(root)?)?;
         let modules = Modules::prepare(tree, root, config)?;
-        let condition = VocoderCondition::prepare(tree, modules.conditions)?;
+        let mut condition = VocoderCondition::prepare(tree, modules.conditions)?;
         if config.bands != 8 || modules.input_projection.is_none() {
             return Err(VoiceError::new("Unsupported vocoder source variant"));
         }
@@ -77,7 +87,12 @@ impl<'a> VocoderStage<'a> {
         {
             return Err(VoiceError::new("Unexpected vocoder condition dimensions"));
         }
+        // Both supplied TrainSV versions select MinMax for the 13-child
+        // NHV graph and RangeNormalizer for the positional SV2 graph.
+        condition.legacy_minmax = positional.is_none();
         Ok(Self {
+            calibration: Default::default(),
+            binary_voicing_condition: positional.is_none(),
             tree,
             config,
             modules,

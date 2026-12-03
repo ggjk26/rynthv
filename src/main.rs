@@ -13,8 +13,15 @@ fn main() -> eframe::Result {
     // path can still be supplied as the first positional argument.
     let mut path = None;
     let mut override_backend = None;
+    let mut daw_root: Option<std::path::PathBuf> = None;
+    let mut daw_mode = String::from("VST3i");
     for arg in std::env::args_os().skip(1) {
-        if let Some(value) = arg.to_str().and_then(|text| text.strip_prefix("--graphics=")) {
+        if let Some(value)=arg.to_str().and_then(|text| text.strip_prefix("--daw-session=")) {
+            let root=std::path::PathBuf::from(value);
+            if root.is_absolute() && root.is_dir() { daw_root=Some(root); }
+        } else if let Some(value)=arg.to_str().and_then(|text| text.strip_prefix("--daw-mode=")) {
+            if value=="ARA2" {daw_mode=value.into();}
+        } else if let Some(value) = arg.to_str().and_then(|text| text.strip_prefix("--graphics=")) {
             match GraphicsBackend::parse_flag(value) {
                 Some(value) if value.supported() => override_backend = Some(value),
                 _ => eprintln!("Unsupported graphics backend {value:?}; try --graphics=auto"),
@@ -22,6 +29,10 @@ fn main() -> eframe::Result {
         } else if path.is_none() {
             path = Some(std::path::PathBuf::from(arg));
         }
+    }
+    if let Some(root)=daw_root.as_ref() {
+        let snapshot=root.join("project.rvp");
+        if snapshot.is_file() {path=Some(snapshot);}
     }
     let (preferences, preferences_error) = rynthv::platform::config_directory()
         .map(|directory| Preferences::startup(&directory.join("preferences.json")))
@@ -46,6 +57,7 @@ fn main() -> eframe::Result {
                 ))
                 .expect("embedded app icon must be a valid PNG"),
             )
+            .with_decorations(daw_root.is_none())
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([820.0, 560.0]),
         renderer: eframe::Renderer::Wgpu,
@@ -59,13 +71,15 @@ fn main() -> eframe::Result {
         "RynthV",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(app::App::new(
+            let mut app=app::App::new(
                 cc,
                 path,
                 selected,
                 preferences,
                 preferences_error,
-            )))
+            );
+            if let Some(root)=daw_root { app.enable_daw(root,daw_mode); }
+            Ok(Box::new(app))
         }),
     )
 }

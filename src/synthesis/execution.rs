@@ -58,6 +58,31 @@ pub(crate) fn with_kernel<T>(kernel: Kernel, run: impl FnOnce() -> T) -> T {
     run()
 }
 
+/// Diagnostic-only arithmetic scope; ordinary editor rendering keeps its chosen kernel.
+pub fn with_native_fixedpoint<T>(run: impl FnOnce() -> T) -> T {
+    with_kernel(Kernel::NativeFixed, run)
+}
+
+thread_local! {
+    static REFERENCE_DSP: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Explicit DSP override is separate from the neural arithmetic mode.
+/// By default native fixed-point diagnostics also use the reference DSP.
+pub(crate) fn reference_dsp() -> bool {
+    REFERENCE_DSP.get().unwrap_or_else(|| kernel() == Kernel::NativeFixed)
+}
+
+/// Scope only the source/filter strategy. Restore it even after unwinding.
+pub fn with_reference_dsp<T>(reference: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) { REFERENCE_DSP.set(self.0); }
+    }
+    let _restore = Restore(REFERENCE_DSP.replace(Some(reference)));
+    run()
+}
+
 thread_local! {
     static CURRENT: RefCell<Option<Cancellation>> = const { RefCell::new(None) };
 }
@@ -93,4 +118,25 @@ pub fn scope<T>(cancellation: Cancellation, run: impl FnOnce() -> T) -> T {
     let previous = CURRENT.with(|current| current.replace(Some(cancellation)));
     let _restore = Restore(previous);
     run()
+}
+
+#[cfg(test)]
+mod reference_scope_tests {
+    use super::*;
+    #[test]
+    fn reference_dsp_override_is_independent_and_restored() {
+        assert!(!reference_dsp());
+        with_reference_dsp(true, || {
+            assert!(reference_dsp());
+            assert_eq!(kernel(), Kernel::Precise);
+            with_reference_dsp(false, || assert!(!reference_dsp()));
+            assert!(reference_dsp());
+        });
+        with_native_fixedpoint(|| {
+            assert!(reference_dsp());
+            with_reference_dsp(false, || assert!(!reference_dsp()));
+            assert!(reference_dsp());
+        });
+        assert!(!reference_dsp());
+    }
 }

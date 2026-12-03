@@ -30,11 +30,10 @@ pub(super) fn log_ratio(
         return Err(VoiceError::new("Invalid tension reference magnitude"));
     }
     let mut ratios = Vec::with_capacity(count);
-    ratios.push(fast_ln(1.0));
+    ratios.push(0.0); // The spectrum is normalized at the fundamental.
     for harmonic in 1..count {
         let multiple = (harmonic + 1) as f32;
-        let frequency =
-            (harmonic as f32 * (f0_hz * count as f32 - f0_hz)) / (count - 1) as f32 + f0_hz;
+        let frequency = multiple * f0_hz;
         let before = old.magnitude(frequency) / old_reference / multiple;
         let after = new.magnitude(frequency) / new_reference / multiple;
         let ratio = after / before;
@@ -43,17 +42,13 @@ pub(super) fn log_ratio(
         }
         ratios.push(fast_ln(ratio));
     }
-    let begin = count as f32;
-    let end = f0_hz * count as f32;
-    let scale = count as f32 / (end - begin);
+    // Entry zero is F0, entry one is 2*F0, and so on. Map FFT bins
+    // onto that harmonic grid and hold the end values outside it.
     let result: Vec<_> = frequencies
         .iter()
         .map(|frequency| {
-            if *frequency < begin {
-                return ratios[0];
-            }
-            let position = (*frequency - begin) * scale;
-            if position + 1.01 >= count as f32 {
+            let position = (*frequency / f0_hz - 1.0).max(0.0);
+            if position >= (count - 1) as f32 {
                 return ratios[count - 1];
             }
             let lower = position as usize;

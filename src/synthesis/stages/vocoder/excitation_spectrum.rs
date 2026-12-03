@@ -62,6 +62,7 @@ struct Pulse {
     sin_te_wp: f32,
     wp_cos_te_wp: f32,
     e0: f32,
+    open_magnitude: f32,
     ta_epsilon: f32,
     return_coefficient: f32,
 }
@@ -75,7 +76,8 @@ impl Pulse {
         let epsilon = coefficients[3].exp();
         let alpha = coefficients[4].exp();
         let wp = std::f32::consts::PI / tp;
-        let sin_te_wp = (te * wp).sin();
+        let (sin_te_wp, cos_te_wp) = (te * wp).sin_cos();
+        let open_magnitude = (te * alpha).exp();
         let ta_epsilon = ta * epsilon;
         Self {
             te,
@@ -85,8 +87,9 @@ impl Pulse {
             frequency_scale: reference_hz * PERIOD,
             wp,
             sin_te_wp,
-            wp_cos_te_wp: (te * wp).cos() * wp,
-            e0: -1.0 / ((te * alpha).exp() * sin_te_wp),
+            wp_cos_te_wp: cos_te_wp * wp,
+            e0: -1.0 / (open_magnitude * sin_te_wp),
+            open_magnitude,
             ta_epsilon,
             // This expression alone is evaluated in double precision after
             // the float32 Ta * epsilon product.
@@ -98,17 +101,19 @@ impl Pulse {
         let omega = (frequency.max(0.1) * std::f32::consts::TAU) / self.frequency_scale;
         let z = Complex::new(self.alpha, -omega);
         let square = z.mul(z);
+        // Integral of exp(z*t) * sin(wp*t) on the open interval.
         let open_scale =
-            Complex::new(self.e0, 0.0).div(Complex::new(square.re - self.wp * self.wp, square.im));
+            Complex::new(self.e0, 0.0).div(Complex::new(square.re + self.wp * self.wp, square.im));
         let open_shape = Complex::new(
             z.re * self.sin_te_wp - self.wp_cos_te_wp,
             z.im * self.sin_te_wp,
         );
-        let open_exp = Complex::polar((self.te * self.alpha).exp(), self.te * -omega);
+        let (sin, cos) = (self.te * -omega).sin_cos();
+        let open_exp = Complex::new(self.open_magnitude * cos, self.open_magnitude * sin);
         let open_product = open_exp.mul(open_shape);
         let open = open_scale.mul(Complex::new(self.wp + open_product.re, open_product.im));
 
-        let return_exp = Complex::polar(1.0, self.te * -omega);
+        let return_exp = Complex::new(cos, sin);
         let return_denominator =
             Complex::new(0.0, self.ta_epsilon * omega).mul(Complex::new(self.epsilon, omega));
         let return_scale = return_exp.div(return_denominator);
@@ -149,11 +154,6 @@ struct Complex {
 impl Complex {
     fn new(re: f32, im: f32) -> Self {
         Self { re, im }
-    }
-
-    fn polar(magnitude: f32, phase: f32) -> Self {
-        let (sin, cos) = phase.sin_cos();
-        Self::new(magnitude * cos, magnitude * sin)
     }
 
     fn mul(self, other: Self) -> Self {

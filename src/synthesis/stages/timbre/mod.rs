@@ -4,6 +4,7 @@ mod config;
 mod features;
 mod frames;
 mod frontend;
+mod legacy;
 mod pipeline;
 mod prepared;
 pub mod records;
@@ -14,6 +15,7 @@ mod styles;
 
 pub use config::{TIMBRE_ROOT_TYPE_ID, TimbreLayout};
 pub use frames::PreparedTimbreFrames;
+pub use legacy::{LEGACY_TIMBRE_ROOT_TYPE_ID, LegacyTimbreConditions, LegacyTimbreNetwork};
 pub use frontend::TimbreRequest;
 pub use pipeline::{TimbreConditions, TimbreNetwork, TimbreOutput};
 pub use prepared::PreparedTimbreFeatures;

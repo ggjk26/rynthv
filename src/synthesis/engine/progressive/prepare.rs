@@ -1,3 +1,5 @@
+#[path = "curve_edit.rs"]
+mod curve_edit;
 use super::{PcmStore, PreparedRender};
 use crate::synthesis::{
     engine::{
@@ -23,10 +25,25 @@ pub fn prepare(
     mut checkpoint: impl FnMut(RenderStage) -> Result<()>,
 ) -> Result<PreparedRender> {
     let phrase = score::prepare_owner(input, lexicon, voice.model("duration")?, voice.family)?;
-    // Local invalidation currently uses the SV2 feature program. Compatible
-    // voices still retain progressive PCM, but prepare a fresh owner on edits.
+    // Precise rendering must not combine independently initialized neural
+    // states or reuse a PCM suffix whose upstream recurrent history changed.
+    // Exact completed-owner cache hits are still handled above this layer.
+    // Fixed14 remains the fast, approximate incremental preview path.
+    let legacy = voice.family == VoiceFamily::Sv2
+        && crate::synthesis::stages::timbre::LegacyTimbreNetwork::matches(voice.model("timbre")?)?;
+    // Acoustic A's U-Net and prior are computed for the complete owner.
+    // Never reuse B-specific local note or curve patches for this topology.
+    let base = base.filter(|_| !legacy && input.kernel != crate::synthesis::inference::quantized::Kernel::Precise);
+    let curves = base
+        .map(|base| curve_edit::reuse(base, input, &phrase))
+        .transpose()?
+        .flatten();
+    // Note edits require the SV2 feature program.
     let base = base.filter(|base| {
-        input.kernel == base.input.kernel && input.ensemble.is_none() && voice.family == VoiceFamily::Sv2
+        curves.is_none()
+            && input.kernel == base.input.kernel
+            && input.ensemble.is_none()
+            && voice.family == VoiceFamily::Sv2
             && matches!(
                 base.clip.state.prepared.features,
                 PreparedModelFeatures::Sv2 { .. }
@@ -51,7 +68,9 @@ pub fn prepare(
                 && ((pcm.start_seconds - phrase.start_seconds) * f64::from(SAMPLE_RATE)).abs()
                     < 0.0001
         });
-    let (acoustic, pcm) = if let Some((base, edit)) = base.zip(edit) {
+    let (acoustic, pcm) = if let Some(reused) = curves {
+        reused
+    } else if let Some((base, edit)) = base.zip(edit) {
         let updated = acoustics::recompute(
             voice,
             models::required_identity(identity)?,

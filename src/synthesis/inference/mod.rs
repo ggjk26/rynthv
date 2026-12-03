@@ -88,6 +88,14 @@ impl UnaryOperator {
                 output: output.len(),
             });
         }
+        if crate::synthesis::execution::kernel() == quantized::Kernel::NativeFixed
+            && matches!(self, Self::Sigmoid | Self::Silu | Self::Tanh) {
+            for (&value, target) in input.iter().zip(output.iter_mut()) {
+                let result = activation::native_activation(value, self != Self::Tanh);
+                *target = if self == Self::Silu { value * result } else { result };
+            }
+            return Ok(());
+        }
         match self {
             Self::Identity => output.copy_from_slice(input),
             Self::Sigmoid | Self::Silu => {

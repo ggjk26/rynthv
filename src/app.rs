@@ -1,4 +1,5 @@
 mod instrumental;
+mod daw;
 mod midi;
 mod phoneme_freeze;
 mod voice;
@@ -26,6 +27,7 @@ pub enum FileAction {
 }
 pub struct App {
     pub editor: Editor,
+    pub daw: Option<daw::DawEditor>,
     pub synthesis: synthesis::runtime::Runtime,
     pub view: ViewState,
     pub preferences: ui::settings::Preferences,
@@ -108,6 +110,12 @@ impl App {
         }
         error = preferences_error.or(error);
         preferences.apply(&cc.egui_ctx);
+        synthesis::tuning::configure(&preferences.tuning);
+        // Start device discovery while the editor loads, rather than blocking
+        // the first large acoustic projection on Python/Torch startup.
+        if synthesis::tuning::active().backend != synthesis::tuning::Backend::Cpu {
+            synthesis::inference::affine::device::probe();
+        }
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
         let last_preferences =
@@ -119,6 +127,7 @@ impl App {
         );
         let mut app = Self {
             editor: Editor::new(Self::blank_project(preferences.language)),
+            daw: None,
             synthesis: synthesis::runtime::Runtime::new(cc.egui_ctx.clone()),
             view,
             preferences,
@@ -222,6 +231,7 @@ impl App {
                 if let Some((_, pitch)) = first {
                     self.view.top_pitch = pitch.saturating_add(9).clamp(12, 127) as f32;
                 }
+                if let Some(daw)=self.daw.as_mut() { daw.blocked=false; self.path=None; self.publish_daw(true); }
             }
             Err(e) => self.error = Some(e),
         }
@@ -237,6 +247,12 @@ impl App {
 
     pub fn save_project(&mut self, save_as: bool) -> bool {
         self.finish_project_edits();
+        if self.daw.is_some() && !save_as {
+            if !self.publish_daw(true) { return false; }
+            self.editor.mark_saved();
+            self.status=self.preferences.language.text("已保存到宿主状态","Saved to host state","ホスト状態に保存しました").into();
+            return true;
+        }
         let lang = self.preferences.language;
         let path = if save_as || self.path.as_deref().is_none_or(|path| !storage::is_native_path(path)) {
             rfd::FileDialog::new()
@@ -341,6 +357,8 @@ impl App {
                 self.editor = Editor::new(Self::blank_project(self.preferences.language));
                 self.synthesis.reset_project();
                 self.path = None;
+                if let Some(daw)=self.daw.as_mut() {daw.blocked=false;}
+                self.publish_daw(true);
             }
             FileAction::Open => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -612,11 +630,13 @@ impl eframe::App for App {
             looped || self.editor.transport.position != transport_position
                 || was_scrubbing || self.scrubbing_playhead,
         );
+        self.poll_daw(&ctx);
         if self.last_persist.elapsed() > Duration::from_secs(3) {
             self.persist_layout();
         }
     }
     fn on_exit(&mut self) {
+        if self.daw.is_some() { self.finish_project_edits(); self.publish_daw(true); }
         ui::piano::cancel_audition(self);
         self.persist_layout();
     }

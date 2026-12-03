@@ -282,16 +282,21 @@ impl<'network, 'tree> Batch<'network, 'tree, '_> {
     ) -> voice::Result<Vec<RenderedAudio>> {
         execution::checkpoint()?;
         let needs = session.prepared.needs_audio(target);
+        let precise = session.job.request.input.kernel
+            == crate::synthesis::inference::quantized::Kernel::Precise;
         if session.seek_generation != self.seek_generation {
             session.seek_generation = self.seek_generation;
-            if needs {
+            if needs && !precise {
                 session.cursor = None;
             }
         }
+        // Seeking changes playback demand, not the numerical history of a
+        // precision-first render. Keep the same forward cursor alive.
         if session
             .cursor
             .as_ref()
-            .is_some_and(|cursor| cursor.is_finished() || (needs && !cursor.covers_demand(target)))
+            .is_some_and(|cursor| cursor.is_finished()
+                || (!precise && needs && !cursor.covers_demand(target)))
         {
             session.cursor = None;
         }

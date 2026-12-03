@@ -48,10 +48,15 @@ impl IncrementalEdit {
         {
             return Ok(None);
         }
-        let Some(changed) = input::changed_notes(old, new) else {
+        let Some(mut changed) = input::changed_notes(old, new) else {
             return Ok(None);
         };
         let notes = &new.notes;
+        // Every following continuation may depend on the edited syllable,
+        // even when a long melisma exceeds the ordinary context window.
+        while changed.end < notes.len() && crate::model::is_sustain_lyric(&notes[changed.end].lyrics) {
+            changed.end += 1;
+        }
         let start = notes[changed.start].onset.0;
         let end = notes[changed.end - 1]
             .onset
@@ -78,7 +83,7 @@ impl IncrementalEdit {
         while input_first > 0 {
             input_first -= 1;
             let note = &notes[input_first];
-            if !matches!(note.lyrics.as_str(), "-" | "+")
+            if !crate::model::is_sustain_lyric(&note.lyrics) && note.lyrics.trim() != "+"
                 && note.onset.0.saturating_add(note.duration)
                     < core_begin.saturating_sub(2 * QUARTER)
             {
@@ -89,7 +94,7 @@ impl IncrementalEdit {
         while input_last + 1 < notes.len() {
             input_last += 1;
             let note = &notes[input_last];
-            if !matches!(note.lyrics.as_str(), "-" | "+")
+            if !crate::model::is_sustain_lyric(&note.lyrics) && note.lyrics.trim() != "+"
                 && note.onset.0 > core_end.saturating_add(2 * QUARTER)
             {
                 break;

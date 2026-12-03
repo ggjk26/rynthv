@@ -6,6 +6,7 @@ use super::context::ContextImport;
 pub const HELP: &str = r#"RynthV synthesis tools
 
   rynthv-synth render-score --input SCORE.json --wav OUTPUT.wav [OPTIONS]
+  rynthv-synth render-vocoder --input FRAMES.json --wav OUTPUT.wav [--chunk-frames N] [--dump-stages FILE] [--quantization float|native] [--dsp smooth|reference] [OPTIONS]
   rynthv-synth inspect-voice [OPTIONS]
   rynthv-synth prepare-voice [OPTIONS]
   rynthv-synth import-context --context-file CONTEXT.json [OPTIONS]
@@ -35,6 +36,7 @@ contexts.
 Only the matching voice and model generation are imported; raw session data and
 model-condition values are not printed in the report.
 render-score: --dump-duration FILE (write the predicted and applied phone timeline)
+              --dump-acoustic FILE (write physical 72-channel frames for render-vocoder)
               --profile FILE (requires a build with --features synth-profile)
               --duration-identity U64 (explicit research conditioning;
               otherwise uses the saved RynthV context;
@@ -42,6 +44,10 @@ render-score: --dump-duration FILE (write the predicted and applied phone timeli
 
 render-score takes explicit note/phone records and writes native float32 WAV.
 See examples/synthesis/mandarin-phrase.json for the score format.
+render-vocoder takes a flat frame-major array of physical 72-channel acoustics.
+It bypasses score, duration, F0 prediction and timbre; optional --chunk-frames
+checks the same model through a bounded streaming schedule. --dump-stages
+writes diagnostic tensors from an independent full parameter pass plus PCM.
 run-module takes a flat frame-major f32 JSON array and returns intermediate
 model values, not audio. Indices are zero-based.
 "#;
@@ -55,6 +61,7 @@ pub enum Command {
     RunModule,
     ResolvePhone,
     RenderScore,
+    RenderVocoder,
 }
 
 pub struct Args {
@@ -66,7 +73,17 @@ pub struct Args {
     pub module: Option<ModuleArgs>,
     pub phone: Option<PhoneArgs>,
     pub render: Option<RenderArgs>,
+    pub vocoder: Option<VocoderArgs>,
     pub context: Option<ContextImport>,
+}
+
+pub struct VocoderArgs {
+    pub input: PathBuf,
+    pub wav: PathBuf,
+    pub chunk_frames: Option<usize>,
+    pub dump_stages: Option<PathBuf>,
+    pub native_fixedpoint: bool,
+    pub reference_dsp: Option<bool>,
 }
 
 pub struct RenderArgs {
@@ -74,6 +91,7 @@ pub struct RenderArgs {
     pub wav: PathBuf,
     pub duration_identity: Option<u64>,
     pub dump_duration: Option<PathBuf>,
+    pub dump_acoustic: Option<PathBuf>,
     #[cfg(feature = "synth-profile")]
     pub profile: Option<PathBuf>,
 }
@@ -107,6 +125,7 @@ impl Args {
             Some("run-module") => Command::RunModule,
             Some("resolve-phone") => Command::ResolvePhone,
             Some("render-score") => Command::RenderScore,
+            Some("render-vocoder") => Command::RenderVocoder,
             _ => {
                 return Err(format!(
                     "Unknown command: {}\n{HELP}",
@@ -138,6 +157,11 @@ impl Args {
                         "--wav",
                         "--duration-identity",
                         "--dump-duration",
+                        "--dump-acoustic",
+                        "--chunk-frames",
+                        "--dump-stages",
+                        "--quantization",
+                        "--dsp",
                         "--profile",
                     ]
                     .contains(key)
@@ -239,20 +263,61 @@ impl Args {
                 ),
                 duration_identity,
                 dump_duration: values.remove("--dump-duration").map(PathBuf::from),
+                dump_acoustic: values.remove("--dump-acoustic").map(PathBuf::from),
                 #[cfg(feature = "synth-profile")]
                 profile,
             })
         } else {
             None
         };
+        let vocoder = if command == Command::RenderVocoder {
+            let chunk_frames = values.remove("--chunk-frames")
+                .map(|v| index(Some(v), "--chunk-frames"))
+                .transpose()?;
+            if chunk_frames.is_some_and(|n| n == 0 || n > 4096) {
+                return Err("--chunk-frames must be within 1..=4096".into());
+            }
+            let input = PathBuf::from(values.remove("--input")
+                .ok_or("render-vocoder requires --input JSON")?);
+            let wav = PathBuf::from(values.remove("--wav")
+                .ok_or("render-vocoder requires --wav FILE")?);
+            let dump_stages = values.remove("--dump-stages").map(PathBuf::from);
+            let native_fixedpoint = match values.remove("--quantization") {
+                None => false,
+                Some(value) => match value.to_str() {
+                    Some("float") => false,
+                    Some("native") => true,
+                    _ => return Err("--quantization must be float or native".into()),
+                },
+            };
+            let reference_dsp = match values.remove("--dsp") {
+                None => None,
+                Some(value) => match value.to_str() {
+                    Some("smooth") => Some(false),
+                    Some("reference") => Some(true),
+                    _ => return Err("--dsp must be smooth or reference".into()),
+                },
+            };
+            let mut paths = std::collections::BTreeSet::new();
+            for path in [Some(&input), Some(&wav), output.as_ref(), dump_stages.as_ref()].into_iter().flatten() {
+                let path = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))
+                    .map_err(|e| e.to_string())?;
+                if !paths.insert(path) {
+                    return Err("Input, WAV, and report must be different files".into());
+                }
+            }
+            Some(VocoderArgs { input, wav, chunk_frames, dump_stages, native_fixedpoint, reference_dsp })
+        } else {
+            None
+        };
         if let Some(render) = &render {
             let mut paths = std::collections::BTreeSet::new();
-            for path in [Some(&render.input), Some(&render.wav), render.dump_duration.as_ref(), output.as_ref()]
+            for path in [Some(&render.input), Some(&render.wav), render.dump_duration.as_ref(), render.dump_acoustic.as_ref(), output.as_ref()]
                 .into_iter().flatten()
             {
                 let path = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path))
                     .map_err(|error| error.to_string())?;
-                if !paths.insert(path) { return Err("Input, WAV, duration dump, and report must be different files".into()); }
+                if !paths.insert(path) { return Err("Input, WAV, diagnostic dumps, and report must be different files".into()); }
             }
         }
         if !values.is_empty() {
@@ -270,6 +335,7 @@ impl Args {
             module,
             phone,
             render,
+            vocoder,
             context,
         }))
     }

@@ -1,6 +1,8 @@
 //! Dense affine reference: y = W x, followed by an optional bias addition.
 
 mod batch;
+pub mod device;
+mod lanes;
 
 use std::sync::Arc;
 
@@ -20,6 +22,7 @@ pub const AFFINE_TYPE_ID: [u8; 16] = [
 /// adds; this is not a claim of bit identity with every SIMD or batch backend.
 #[derive(Clone)]
 pub struct Affine {
+    id: u64,
     matrix: DenseMatrix,
     bias: Option<Arc<[f32]>>,
 }
@@ -29,7 +32,9 @@ impl Affine {
         if let Some(bias) = &bias {
             check_length("affine bias", matrix.rows(), bias.len())?;
         }
-        Ok(Self { matrix, bias })
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Self { id, matrix, bias })
     }
 
     pub fn input_channels(&self) -> usize {
@@ -71,20 +76,26 @@ impl Affine {
         kernel: Kernel,
         scratch: &'a mut FixedInput,
     ) -> Option<&'a FixedInput> {
-        if !self
-            .matrix
-            .quantization()
-            .is_some_and(|value| value.bits == 8)
-        {
-            return None;
+        let quant = self.matrix.quantization()?;
+        if kernel == Kernel::NativeFixed {
+            return FixedInput::prepare_native(scratch, input, quant.input_exponent);
         }
+        if quant.bits != 8 { return None; }
         FixedInput::prepare(scratch, input, kernel)
     }
 
     fn dot(&self, row: usize, input: &[f32], fixed: Option<&FixedInput>, initial: f32) -> f32 {
         if let Some((weights, scale)) = self.matrix.compact(row) {
+            if let Some(result) = fixed.and_then(|f| f.native_dot(weights.iter().map(|&w| i32::from(w)), 8, scale * 128.0, initial)) {
+                return result;
+            }
             quantized::dot(weights, scale, input, fixed, initial)
         } else {
+            if let Some((weights, scale)) = self.matrix.native_i16_row(row) {
+                if let Some(result) = fixed.and_then(|f| f.native_dot(weights.iter().map(|&w| i32::from(w)), 16, scale, initial)) {
+                    return result;
+                }
+            }
             baseline_dot_from(
                 self.matrix.float_row(row).expect("prepared float weights"),
                 input,
@@ -140,4 +151,23 @@ fn baseline_dot_from(weights: &[f32], input: &[f32], mut sum: f32) -> f32 {
         sum += weight * value;
     }
     sum
+}
+
+#[cfg(test)]
+mod native_integration_tests {
+    use super::*;
+
+    #[test]
+    fn native_i16_batch_does_not_fall_back_to_float_simd() {
+        let packed: Vec<u8> = (0..16).flat_map(|_| 16384_i16.to_le_bytes()).collect();
+        let matrix = DenseMatrix::from_quantized(8, 2, 16, 0, &[1.0;8], &packed).unwrap();
+        let affine = Affine::new(matrix, None).unwrap();
+        let input = [0.5;16];
+        let mut native = [0.0;64];
+        crate::synthesis::execution::with_native_fixedpoint(|| affine.execute_batch(&input, &mut native, 8)).unwrap();
+        assert_eq!(native, [0.0;64]);
+        let mut float = [0.0;64];
+        crate::synthesis::execution::with_kernel(Kernel::Precise, || affine.execute_batch(&input, &mut float, 8)).unwrap();
+        assert_eq!(float, [0.5;64]);
+    }
 }

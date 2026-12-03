@@ -277,6 +277,45 @@ fn reserved_name(name: &str) -> bool {
 }
 
 impl Runtime {
+    /// Headless DAW bounce uses the same resolved singers, owner cache,
+    /// mixer and effects as the full editor, not the legacy one-voice CLI.
+    /// Called from the isolated renderer process, never from an audio callback.
+    pub fn write_daw_mix(&self, project: &Project, revision: u64, path: &Path) -> Result<bool, String> {
+        if self.last_revision != Some(revision) || self.is_busy() || !self.recordings.pending.is_empty() {
+            return Ok(false);
+        }
+        if let Some(error) = self.error.as_ref().or(self.recording_error.as_ref()) {
+            return Err(error.clone());
+        }
+        if !self.pending_voices.is_empty() {
+            return Err("DAW project contains unresolved singer assignments".into());
+        }
+        if let Some((_, error)) = self.failures.first() {
+            return Err(error.clone());
+        }
+        if self.audio_duration().is_some_and(|end| !end.is_finite() || end > 600.0) {
+            return Err("DAW bridge audio exceeds 600 seconds".into());
+        }
+        let processing = project.tracks.iter()
+            .filter(|track| !track.is_instrumental())
+            .filter_map(|track| (track.effects.active() || track.unison.members > 1)
+                .then_some((track.id, (track.effects, track.unison))))
+            .collect();
+        let mix = mixer::Mix::prepare(self.export_owners.iter(), &self.solo_tracks, self.recordings.layers.iter())?;
+        let rendered = mix.render_tracks(ExportPart::Full, &processing)?;
+        if let Some(rendered) = rendered {
+            if rendered.frames() > 48_000 * 600 {
+                return Err("DAW bridge audio exceeds 600 seconds after effects".into());
+            }
+            audio::save_wav(path, &rendered).map_err(|e| e.to_string())?;
+        } else {
+            let silence = audio::RenderedAudio::new(48_000, 0.0, audio::ChannelLayout::Stereo, vec![0.0; 2])
+                .map_err(|e| e.to_string())?;
+            audio::save_wav(path, &silence).map_err(|e| e.to_string())?;
+        }
+        Ok(true)
+    }
+
     pub fn export_ready(&self, revision: u64) -> bool {
         self.last_revision == Some(revision)
             && !self.is_exporting()

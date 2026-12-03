@@ -194,6 +194,8 @@ pub struct Preferences {
     pub graphics_backend: super::GraphicsBackend,
     #[serde(default)]
     pub quality_rendering: bool,
+    #[serde(default)]
+    pub tuning: crate::synthesis::tuning::Tuning,
     #[serde(default = "default_export_quality")]
     pub export_high_quality: bool,
 }
@@ -214,6 +216,7 @@ impl Default for Preferences {
             voice_illustration_opacity: default_voice_illustration_opacity(),
             graphics_backend: super::GraphicsBackend::default(),
             quality_rendering: false,
+            tuning: Default::default(),
             export_high_quality: true,
         }
     }

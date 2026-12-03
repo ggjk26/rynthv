@@ -13,16 +13,18 @@ use super::{condition::CHANNELS, excitation::ExcitationFrame};
 pub fn excitation_frames(
     physical: &Sequence,
     shape_logits: &Sequence,
-    shape_controls: &[f32],
+    control: f32,
+    voicing_bias: f32,
 ) -> Result<Vec<ExcitationFrame>> {
     #[cfg(feature = "synth-profile")]
     let _profile = crate::synthesis::profiling::span("vocoder.source.excitation_frames");
+    let reference = crate::synthesis::execution::reference_dsp();
     physical.validate()?;
     shape_logits.validate()?;
     if physical.channels != CHANNELS
         || shape_logits.channels != 1
         || shape_logits.frames != physical.frames
-        || shape_controls.len() != physical.frames
+        || !voicing_bias.is_finite()
     {
         return Err(VoiceError::new(
             "Vocoder LF source inputs have different frame shapes",
@@ -34,8 +36,7 @@ pub fn excitation_frames(
         .0
         .iter()
         .zip(&shape_logits.values)
-        .zip(shape_controls)
-        .map(|((frame, &logit), &control)| {
+        .map(|(frame, &logit)| {
             if !logit.is_finite()
                 || !control.is_finite()
                 || !frame[0].is_finite()
@@ -46,7 +47,8 @@ pub fn excitation_frames(
                     "Vocoder LF source inputs are not finite or F0 is nonpositive",
                 ));
             }
-            let mut shape = (0.1 + 2.9 / (1.0 + (-logit).exp())).clamp(0.1, 3.0);
+            let exponent = if reference { f64::from(-logit).exp() as f32 } else { (-logit).exp() };
+            let mut shape = (0.1 + 2.9 / (1.0 + exponent)).clamp(0.1, 3.0);
             shape += control
                 * if control > 0.0 {
                     3.0 - shape
@@ -55,8 +57,11 @@ pub fn excitation_frames(
                 };
             // Binary model flags retain their full range. Intermediate
             // acoustic predictions taper into one another through overlap-add.
-            let voicing = ((frame[0] - 0.25) * 2.0).clamp(0.0, 1.0);
-            let voicing = voicing * voicing * (3.0 - 2.0 * voicing);
+            let voicing = if reference {
+                if frame[0] >= 0.5 { 1.0 } else { 0.0 }
+            } else {
+                source_voicing(frame[0], voicing_bias)
+            };
             Ok(ExcitationFrame {
                 f0_hz: frame[1],
                 shape: shape.clamp(0.1, 3.0),
@@ -64,4 +69,60 @@ pub fn excitation_frames(
             })
         })
         .collect()
+}
+
+fn source_voicing(confidence: f32, bias: f32) -> f32 {
+    let v = ((confidence + bias - 0.25) * 2.0).clamp(0.0, 1.0);
+    v * v * (3.0 - 2.0 * v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuous_voicing_and_bias_preserve_binary_endpoints() {
+        for bias in [-0.2, 0.0, 0.2] {
+            assert_eq!(source_voicing(0.0, bias), 0.0);
+            assert_eq!(source_voicing(1.0, bias), 1.0);
+            let mut previous = 0.0;
+            for i in 0..=100 {
+                let value = source_voicing(i as f32 / 100.0, bias);
+                assert!(value >= previous && value <= 1.0);
+                previous = value;
+            }
+        }
+        assert!(source_voicing(0.5, -0.1) < source_voicing(0.5, 0.0));
+        assert!(source_voicing(0.5, 0.0) < source_voicing(0.5, 0.1));
+    }
+
+    #[test]
+    fn lf_source_preserves_partial_voicing() {
+        let mut physical = Sequence::zeros(3, CHANNELS).unwrap();
+        for (i, confidence) in [0.0, 0.5, 1.0].into_iter().enumerate() {
+            physical.values[i * CHANNELS] = confidence;
+            physical.values[i * CHANNELS + 1] = 220.0;
+        }
+        let logits = Sequence::zeros(3, 1).unwrap();
+        let frames = excitation_frames(&physical, &logits, 0.0, 0.0).unwrap();
+        assert_eq!(frames[0].voicing, 0.0);
+        assert_eq!(frames[1].voicing, 0.5);
+        assert_eq!(frames[2].voicing, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+    #[test]
+    fn reference_voicing_threshold_is_independent_of_smoothed_preview() {
+        let mut input = Sequence::zeros(4, CHANNELS).unwrap();
+        for (row, confidence) in input.values.chunks_exact_mut(CHANNELS).zip([0.49, 0.5, 0.51, 0.0]) {
+            row[0] = confidence;
+            row[1] = 220.0;
+        }
+        let logits = Sequence::zeros(4, 1).unwrap();
+        let frames = crate::synthesis::execution::with_native_fixedpoint(|| excitation_frames(&input, &logits, 0.0, 0.0)).unwrap();
+        assert_eq!(frames.iter().map(|f| f.voicing).collect::<Vec<_>>(), vec![0.0,1.0,1.0,0.0]);
+    }
 }

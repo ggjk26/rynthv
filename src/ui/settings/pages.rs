@@ -1,3 +1,5 @@
+#[path = "inference.rs"]
+mod inference;
 use super::widgets::*;
 use crate::{app::App, ui::state::Column};
 use eframe::egui::*;
@@ -178,6 +180,7 @@ pub(super) fn rendering(app: &mut App, ui: &mut Ui) {
     });
     toggle(ui, lang.text("导出 WAV 时始终最高音质", "Always use highest quality for WAV", "WAV 書き出しは常に最高音質"),
         &mut app.preferences.export_high_quality);
+    inference::show(app, ui);
     section(ui, lang.text("声库与模型", "Voices & models", "歌声とモデル"));
     row(ui, lang.text("SV1 / SV2 / Flat 路径", "SV1 / SV2 / Flat folders", "SV1 / SV2 / Flat のパス"), |ui| {
         if ui.button(lang.text("配置声库目录…", "Configure voice folders…", "歌声フォルダーを設定…")).clicked() {

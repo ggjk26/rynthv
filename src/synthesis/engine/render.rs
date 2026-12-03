@@ -23,14 +23,27 @@ pub fn synthesize(
     voice: &PreparedVoice,
     duration_identity: Option<u64>,
     phrase: &PreparedPhrase,
+    checkpoint: impl FnMut(RenderStage) -> Result<()>,
+) -> Result<RenderResult> {
+    synthesize_with_acoustic_observer(voice, duration_identity, phrase, checkpoint, |_| Ok(()))
+}
+
+/// Observe physical acoustic frames immediately before vocoder execution.
+/// This diagnostic hook does not change or repeat acoustic inference.
+pub fn synthesize_with_acoustic_observer(
+    voice: &PreparedVoice,
+    duration_identity: Option<u64>,
+    phrase: &PreparedPhrase,
     mut checkpoint: impl FnMut(RenderStage) -> Result<()>,
+    observe: impl FnOnce(&crate::synthesis::inference::Sequence) -> std::result::Result<(), String>,
 ) -> Result<RenderResult> {
     let acoustic = synthesize_acoustics(voice, duration_identity, phrase, &mut checkpoint)?;
+    observe(&acoustic.timbre.acoustics).map_err(crate::synthesis::voice::VoiceError::new)?;
     checkpoint(RenderStage::Vocoder)?;
     let started = Instant::now();
     #[cfg(feature = "synth-profile")]
     let profile = crate::synthesis::profiling::span("stage.vocoder");
-    let mut vocoder = VocoderStage::prepare(voice.model("vocoder")?)?;
+    let mut vocoder = VocoderStage::prepare(voice.model("vocoder")?)?.calibrated(voice.family);
     let voice_controls = phrase
         .voice_controls
         .as_ref()

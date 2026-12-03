@@ -78,6 +78,7 @@ pub fn activate_projected(
     // Capture cancellation before dispatch: worker thread locals do not carry
     // the active render's execution scope.
     let cancellation = execution::current();
+    let native = execution::kernel() == crate::synthesis::inference::quantized::Kernel::NativeFixed;
     parallel::for_frames(output, channels, |first, target| {
         let start = first * projected_channels;
         let end = start + target.len() * 2;
@@ -87,6 +88,7 @@ pub fn activate_projected(
             target,
             channels,
             cancellation.as_ref(),
+            native,
         )
     })
 }
@@ -97,6 +99,7 @@ fn activate_frames(
     output: &mut [f32],
     channels: usize,
     cancellation: Option<&Cancellation>,
+    native: bool,
 ) -> Result<(), MatrixError> {
     let projected_channels = channels * 2;
     // Each task reuses one condition workspace for its complete frames. The
@@ -129,6 +132,13 @@ fn activate_frames(
             projected
         };
         let (signal, gate_input) = projected.split_at(channels);
+        if native {
+            use crate::synthesis::inference::activation::native_activation;
+            for ((target, &signal), &gate) in output.iter_mut().zip(signal).zip(gate_input) {
+                *target = native_activation(signal, false) * native_activation(gate, true);
+            }
+            continue;
+        }
         #[cfg(target_arch = "x86_64")]
         let result = ActivationOperator::Sigmoid.execute_baseline(gate_input, output);
         #[cfg(not(target_arch = "x86_64"))]

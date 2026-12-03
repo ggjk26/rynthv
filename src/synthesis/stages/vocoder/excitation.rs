@@ -29,9 +29,13 @@ pub struct ExcitationBatch {
 
 pub struct Excitation {
     hop: usize,
+    reference: bool,
     frame_period: f32,
     sample_rate: f32,
     window: Vec<f32>,
+    envelope: Option<(f32, usize)>,
+    amplitudes: Vec<f32>,
+    phases: Vec<f32>,
     frequencies: Vec<f32>,
     real: Vec<f32>,
     imag: Vec<f32>,
@@ -39,6 +43,7 @@ pub struct Excitation {
     overlap: Vec<f32>,
     fourier: ChirpSynthesizer,
     phase: f64,
+    previous_hop_cycles: Option<f64>,
     priming: bool,
     finished: bool,
 }
@@ -74,9 +79,13 @@ impl Excitation {
             .collect();
         Ok(Self {
             hop,
+            reference: crate::synthesis::execution::reference_dsp(),
             frame_period,
             sample_rate,
             window,
+            envelope: None,
+            amplitudes: vec![0.0; length],
+            phases: vec![0.0; length],
             frequencies: (1..=length)
                 .map(|harmonic| (harmonic * 100) as f32)
                 .collect(),
@@ -86,6 +95,7 @@ impl Excitation {
             overlap: vec![0.0; length],
             fourier: ChirpSynthesizer::new(length)?,
             phase: 0.0,
+            previous_hop_cycles: None,
             priming: true,
             finished: false,
         })
@@ -95,6 +105,7 @@ impl Excitation {
     pub fn reset(&mut self) {
         self.overlap.fill(0.0);
         self.phase = 0.0;
+        self.previous_hop_cycles = None;
         self.priming = true;
         self.finished = false;
     }
@@ -120,9 +131,10 @@ impl Excitation {
                 return Err(VoiceError::new("Invalid vocoder excitation frame"));
             }
         }
+        let flush_tail = final_batch && (!self.priming || !frames.is_empty());
         let output_frames = frames
             .len()
-            .checked_add(usize::from(final_batch))
+            .checked_add(usize::from(flush_tail))
             .and_then(|count| count.checked_sub(usize::from(self.priming && !frames.is_empty())))
             .ok_or_else(|| VoiceError::new("Vocoder excitation frame count overflow"))?;
         let sample_count = output_frames
@@ -141,11 +153,24 @@ impl Excitation {
         // small overlap/phase state local until every frame has succeeded.
         let mut overlap = self.overlap.clone();
         let mut phase = self.phase;
+        let mut previous_hop_cycles = self.previous_hop_cycles;
         let mut priming = self.priming;
         for frame in frames {
             checkpoint()?;
-            // Multiply in f32 before promoting to the running f64 phase.
-            phase += f64::from(self.frame_period * frame.f0_hz);
+            // Phase is referenced to the center of each two-hop window.
+            // Integrate both F0 endpoints so the two oscillators meet in
+            // phase halfway through their overlap, where their weights match.
+            let hop_cycles = f64::from(self.frame_period) * f64::from(frame.f0_hz);
+            // Unvoiced acoustic frames can carry a placeholder F0. Do not
+            // interpolate that value into the first audible voiced window.
+            // Keep the phase clock running for the learned modulation path.
+            phase = if self.reference {
+                // Float32 hop increment, float64 cumulative sum; unvoiced
+                // frames still advance with their supplied physical F0.
+                phase + f64::from(self.frame_period * frame.f0_hz)
+            } else {
+                advance_phase(&mut previous_hop_cycles, phase, hop_cycles, frame.voicing)
+            };
             if !phase.is_finite() {
                 return Err(VoiceError::new("Vocoder excitation phase overflow"));
             }
@@ -165,7 +190,7 @@ impl Excitation {
             phase_cycles.push(phase);
             priming = false;
         }
-        if final_batch {
+        if flush_tail {
             samples.extend_from_slice(&overlap[self.hop..]);
         }
         if samples.iter().any(|sample| !sample.is_finite()) {
@@ -175,6 +200,7 @@ impl Excitation {
         }
         self.overlap = overlap;
         self.phase = phase;
+        self.previous_hop_cycles = previous_hop_cycles;
         self.priming = priming;
         self.finished = final_batch;
         Ok(ExcitationBatch {
@@ -187,39 +213,59 @@ impl Excitation {
         let limit = (self.sample_rate * 0.5) / frame.f0_hz;
         // An out-of-range harmonic count skips excitation. A saturating cast
         // would instead create the maximum allowed set of harmonics.
-        let count = if limit < i32::MAX as f32 {
-            limit as usize
+        let width = self.hop * 2;
+        let count = if self.reference {
+            // The reference normalizes by min(floor(Nyquist/F0), width),
+            // even though bin zero is DC and the final bin is not generated.
+            (limit as usize).min(width)
+        } else if limit < i32::MAX as f32 {
+            (limit as usize).min(width - 1)
         } else {
             0
         };
-        let count = count.min(self.hop * 2);
+        let normalization_count = count;
+        let count = count.min(width - 1);
         self.waveform.fill(0.0);
         if count == 0 {
             return Ok(());
         }
         self.real.fill(0.0);
         self.imag.fill(0.0);
-        excitation_spectrum::spectrum(
-            frame.shape,
-            100.0,
-            &self.frequencies[..count],
-            &mut self.real[1..=count],
-            &mut self.imag[1..=count],
-        )?;
-        let phase_reference = -self.imag[1];
+        let cached = self
+            .envelope
+            .filter(|(shape, _)| *shape == frame.shape)
+            .map_or(0, |(_, size)| size);
+        if count > cached {
+            self.envelope = None;
+            excitation_spectrum::spectrum(
+                frame.shape,
+                100.0,
+                &self.frequencies[cached..count],
+                &mut self.amplitudes[cached..count],
+                &mut self.phases[cached..count],
+            )?;
+            self.envelope = Some((frame.shape, count));
+        }
+        let phase_reference = -self.phases[0];
         let fraction = phase.fract() as f32;
-        let normalization = limit.min((self.hop * 2) as f32);
+        let normalization = limit.min((width - 1) as f32);
         for harmonic in 1..=count {
-            let edge = nyquist_gain(harmonic as f32 / limit);
-            let amplitude = (((self.real[harmonic] / normalization) / frame.f0_hz)
-                * self.sample_rate)
-                * 0.1
-                * edge;
-            let angle = (fraction - self.frame_period * frame.f0_hz)
-                * harmonic as f32
-                * std::f32::consts::TAU
-                + phase_reference * harmonic as f32
-                + self.imag[harmonic];
+            let (amplitude, angle) = if self.reference {
+                let magnitude = (((self.amplitudes[harmonic - 1] * (1.0 / normalization_count as f32))
+                    / frame.f0_hz) * self.sample_rate) * 0.1;
+                let aligned = self.phases[harmonic - 1] - harmonic as f32 * self.phases[0];
+                let angle = ((fraction - self.frame_period * frame.f0_hz) * harmonic as f32)
+                    * std::f32::consts::TAU + aligned;
+                (magnitude, angle)
+            } else {
+                let edge = nyquist_gain(harmonic as f32 / limit);
+                let amplitude = (((self.amplitudes[harmonic - 1] / normalization) / frame.f0_hz)
+                    * self.sample_rate) * 0.1 * edge;
+                let angle = (fraction - self.frame_period * frame.f0_hz)
+                    * harmonic as f32 * std::f32::consts::TAU
+                    + phase_reference * harmonic as f32 + self.phases[harmonic - 1];
+                (amplitude, angle)
+            };
             let (sine, cosine) = angle.sin_cos();
             self.real[harmonic] = cosine * amplitude;
             self.imag[harmonic] = sine * amplitude;
@@ -237,4 +283,94 @@ impl Excitation {
 pub(super) fn nyquist_gain(ratio: f32) -> f32 {
     let ramp = (20.0 * (1.0 - ratio)).clamp(0.0, 1.0);
     ramp * ramp * (3.0 - 2.0 * ramp)
+}
+
+fn advance_phase(previous: &mut Option<f64>, phase: f64, cycles: f64, voicing: f32) -> f64 {
+    let advance = if voicing > 0.0 {
+        0.5 * (previous.unwrap_or(cycles) + cycles)
+    } else {
+        previous.unwrap_or(cycles)
+    };
+    *previous = (voicing > 0.0).then_some(cycles);
+    phase + advance
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+
+    #[test]
+    fn empty_source_flush_does_not_invent_audio() {
+        let mut source = Excitation::new(240, 0.005, 1.0).unwrap();
+        let batch = source.process(&[], true).unwrap();
+        assert!(batch.samples.is_empty());
+        assert!(batch.phase_cycles.is_empty());
+        source.reset();
+        assert!(source.process(&[], false).unwrap().samples.is_empty());
+    }
+
+    #[test]
+    fn glides_and_voicing_transitions_are_chunk_invariant() {
+        let frames: Vec<_> = (0..37).map(|i| ExcitationFrame {
+            f0_hz: 180.0 + 5.0 * i as f32,
+            shape: 0.7 + 0.02 * i as f32,
+            voicing: if (12..17).contains(&i) { 0.0 } else if i == 17 { 0.4 } else { 1.0 },
+        }).collect();
+        let mut source = Excitation::new(240, 0.005, 1.0).unwrap();
+        let expected = source.process(&frames, true).unwrap();
+        assert_eq!(expected.samples.len(), frames.len() * 240);
+        source.reset();
+        let mut samples = Vec::new();
+        let mut phases = Vec::new();
+        for chunk in frames.chunks(7) {
+            let actual = source.process(chunk, false).unwrap();
+            samples.extend(actual.samples);
+            phases.extend(actual.phase_cycles);
+        }
+        samples.extend(source.process(&[], true).unwrap().samples);
+        assert_eq!(samples, expected.samples);
+        assert_eq!(phases, expected.phase_cycles);
+    }
+
+    #[test]
+    fn voiced_glide_integrates_both_frequency_endpoints() {
+        let mut previous = None;
+        let first = advance_phase(&mut previous, 0.0, 1.0, 1.0);
+        let second = advance_phase(&mut previous, first, 2.0, 1.0);
+        assert_eq!(second, 2.5);
+    }
+
+    #[test]
+    fn voicing_restart_does_not_interpolate_placeholder_pitch() {
+        let mut previous = Some(2.0);
+        let silent = advance_phase(&mut previous, 10.0, 0.1, 0.0);
+        assert_eq!(silent, 12.0);
+        assert_eq!(previous, None);
+        assert_eq!(advance_phase(&mut previous, silent, 3.0, 1.0), 15.0);
+    }
+}
+
+#[cfg(test)]
+mod native_clock_tests {
+    use super::*;
+    #[test]
+    fn native_clock_consumes_unvoiced_pitch_and_is_chunk_invariant() {
+        let frames = [ExcitationFrame { f0_hz: 220.0, shape: 1.2, voicing: 1.0 },
+            ExcitationFrame { f0_hz: 100.0, shape: 1.2, voicing: 0.0 },
+            ExcitationFrame { f0_hz: 330.0, shape: 1.2, voicing: 1.0 }];
+        let mut source = crate::synthesis::execution::with_native_fixedpoint(|| Excitation::new(240, 0.005, 1.0)).unwrap();
+        let full = source.process(&frames, true).unwrap();
+        let mut expected = 0.0;
+        for (frame, phase) in frames.iter().zip(&full.phase_cycles) {
+            expected += f64::from(0.005_f32 * frame.f0_hz);
+            assert_eq!(*phase, expected);
+        }
+        source.reset();
+        let mut split = Vec::new();
+        for frame in &frames {
+            split.extend(source.process(std::slice::from_ref(frame), false).unwrap().samples);
+        }
+        split.extend(source.process(&[], true).unwrap().samples);
+        assert_eq!(split, full.samples);
+    }
 }

@@ -28,10 +28,47 @@ impl Affine {
         if frames.saturating_mul(macs) < MIN_PARALLEL_MACS {
             return self.execute_block(input, output, cancellation.as_ref(), kernel);
         }
+        if cancellation
+            .as_ref()
+            .is_some_and(Cancellation::is_cancelled)
+        {
+            return Err(MatrixError::Cancelled);
+        }
+        if kernel == Kernel::Precise
+            && frames.saturating_mul(macs) >= 16 * 1024 * 1024
+            && macs <= 16 * 1024 * 1024
+            && crate::synthesis::tuning::active().backend != crate::synthesis::tuning::Backend::Cpu
+        {
+            // Bound temporary device tensors even for a full-song projection.
+            let width = self.input_channels().max(self.output_channels());
+            let chunk = (4 * 1024 * 1024 / width).max(1).min(frames);
+            let mut complete = true;
+            for (x, y) in input
+                .chunks(chunk * self.input_channels())
+                .zip(output.chunks_mut(chunk * self.output_channels()))
+            {
+                let success = super::device::run(self, x, y);
+                if cancellation
+                    .as_ref()
+                    .is_some_and(Cancellation::is_cancelled)
+                {
+                    return Err(MatrixError::Cancelled);
+                }
+                if !success {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                return Ok(());
+            }
+            // Recompute the whole layer on CPU after any failed chunk.
+        }
         let pool = parallel::pool().map_err(MatrixError::Parallel)?;
         let grain = frames
             .div_ceil(pool.current_num_threads() * 2)
             .max(MIN_TASK_MACS.div_ceil(macs))
+            .next_multiple_of(8)
             .min(frames);
         if pool.current_num_threads() == 1 || grain == frames {
             return self.execute_block(input, output, cancellation.as_ref(), kernel);
@@ -72,6 +109,37 @@ impl Affine {
         cancellation: Option<&Cancellation>,
         kernel: Kernel,
     ) -> Result<(), MatrixError> {
+        #[cfg(target_arch = "x86_64")]
+        let (input, output) = {
+            let frames = input.len() / self.input_channels();
+            let mut done = 0;
+            if frames >= 8
+                && self.output_channels() >= 8
+                && !(kernel == Kernel::NativeFixed && self.matrix.quantization().is_some())
+                && self.matrix.float_row(0).is_some()
+                && std::arch::is_x86_feature_detected!("avx2")
+            {
+                let mut packed = vec![[0.0; 8]; self.input_channels()];
+                while done + 8 <= frames {
+                    if cancellation.is_some_and(Cancellation::is_cancelled) {
+                        return Err(MatrixError::Cancelled);
+                    }
+                    unsafe {
+                        super::lanes::eight(
+                            self,
+                            &input[done * self.input_channels()..],
+                            &mut output[done * self.output_channels()..],
+                            &mut packed,
+                        )
+                    };
+                    done += 8;
+                }
+            }
+            (
+                &input[done * self.input_channels()..],
+                &mut output[done * self.output_channels()..],
+            )
+        };
         let mut scratch = FixedInput::default();
         for (input, output) in input
             .chunks_exact(self.input_channels())

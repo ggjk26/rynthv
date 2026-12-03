@@ -5,12 +5,15 @@ pub(crate) enum Kernel {
     #[default]
     Precise,
     Fixed14,
+    /// Reference fixed-point arithmetic, not the dynamic Fixed14 approximation.
+    NativeFixed,
 }
 
 #[derive(Default)]
 pub(super) struct FixedInput {
     values: SmallVec<[i16; 512]>,
     step: f32,
+    native_factor: Option<f32>,
 }
 
 impl FixedInput {
@@ -28,6 +31,7 @@ impl FixedInput {
         if maximum < f32::MIN_POSITIVE * 8192.0 {
             return None;
         }
+        buffer.native_factor = None;
         buffer.step = maximum / 8191.0;
         let scale = 1.0 / buffer.step;
         buffer.values.clear();
@@ -35,6 +39,31 @@ impl FixedInput {
             .values
             .extend(input.iter().map(|value| (*value * scale).round() as i16));
         Some(buffer)
+    }
+
+    pub(super) fn prepare_native<'a>(buffer: &'a mut Self, input: &[f32], exponent: i32) -> Option<&'a Self> {
+        if !(-32..=32).contains(&exponent) || input.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
+        let factor = 2.0_f32.powi(exponent);
+        buffer.native_factor = Some(factor);
+        buffer.values.clear();
+        buffer.values.extend(input.iter().map(|&x| (x * factor).round_ties_even().clamp(-32768.0, 32767.0) as i16));
+        Some(buffer)
+    }
+
+    pub(super) fn native_dot(&self, weights: impl Iterator<Item = i32>, bits: u32, scale: f32, initial: f32) -> Option<f32> {
+        let factor = self.native_factor?;
+        let shift = bits - 1;
+        let half = 1_i32 << (shift - 1);
+        let mut sum = 0_i32;
+        for (&x, weight) in self.values.iter().zip(weights) {
+            let product = (i32::from(x) * weight + half) >> shift;
+            let product = if product == 32768 { -32768 } else { product };
+            sum = (sum + product).clamp(-32768, 32767);
+        }
+        let gain = scale / factor;
+        Some((f64::from(sum) * f64::from(gain) + f64::from(initial)) as f32)
     }
 }
 
@@ -170,4 +199,22 @@ pub(crate) fn benchmark(kernel: Kernel, repetitions: usize) -> f64 {
         }
     }
     repetitions as f64 * 64.0 * 1024.0 / start.elapsed().as_secs_f64()
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+
+    #[test]
+    fn native_products_round_and_saturate_in_serial_order() {
+        let mut scratch = FixedInput::default();
+        let input = FixedInput::prepare_native(&mut scratch, &[32767.0, 32767.0, -32768.0], 0).unwrap();
+        // +32511, +32511 -> saturated 32767, then -32512 -> 255.
+        assert_eq!(input.native_dot([127,127,127].into_iter(), 8, 1.0, 0.0), Some(255.0));
+        let input = FixedInput::prepare_native(&mut scratch, &[-32768.0], 0).unwrap();
+        // PMULHRSW's exceptional (-32768)^2 wraps to -32768.
+        assert_eq!(input.native_dot([-32768].into_iter(), 16, 1.0, 0.0), Some(-32768.0));
+        let input = FixedInput::prepare_native(&mut scratch, &[0.5, 1.5, 2.5, -1.5], 0).unwrap();
+        assert_eq!(&input.values[..], &[0,2,2,-2]);
+    }
 }

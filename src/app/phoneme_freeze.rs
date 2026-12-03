@@ -53,7 +53,7 @@ impl App {
         let updates: BTreeMap<EntityId, String> = group
             .notes
             .iter()
-            .filter(|note| note.phonemes.trim().is_empty())
+            .filter(|note| note.phonemes.trim().is_empty() && !crate::model::is_sustain_lyric(&note.lyrics))
             // Literal lyric spans already fix the pronunciation and may mark
             // syllable boundaries that a flat phone label cannot retain.
             .filter(|note| {

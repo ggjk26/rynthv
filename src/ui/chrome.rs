@@ -127,7 +127,7 @@ pub fn menus(app: &mut App, ui: &mut Ui) {
                 app.request_file(FileAction::Open, &ctx);
             }
             ui.separator();
-            if item(ui, lang.text("保存", "Save", "保存"), "Ctrl+S", true) {
+            if item(ui, if app.daw.is_some() { lang.text("保存到宿主内部", "Save Inside Host", "ホスト内に保存") } else { lang.text("保存", "Save", "保存") }, "Ctrl+S", true) {
                 app.save_project(false);
             }
             if item(ui, lang.text("另存为…", "Save as…", "名前を付けて保存…"), "Ctrl+Shift+S", true) {

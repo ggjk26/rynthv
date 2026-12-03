@@ -50,18 +50,28 @@ impl SignalStream {
                 component,
             )
         };
+        let postfilter = Postfilter::prepare(
+            stage.tree,
+            &stage.modules,
+            hop,
+            stage.config.gate_postfilter_noise,
+        )?;
+        // TrainSV2 2.1 shares the 65-tap analysis/synthesis boundary
+        // implementation between the 13- and 14-child vocoders. Apply
+        // it in the SV2 reference diagnostic too; leave ordinary native
+        // SV2 rendering unchanged pending matching-model capture validation.
+        let postfilter = if stage.positional.is_none() || crate::synthesis::execution::reference_dsp() {
+            postfilter.with_native_boundaries()
+        } else {
+            postfilter
+        };
         Ok(Self {
             source: Excitation::new(hop, period, stage.config.excitation_log_gain.exp())?,
             gain: GainFilter::prepare(stage.tree, stage.modules.coefficients, hop, period)?,
             harmonic_filter: make_filter(stage.modules.harmonic_filter, Component::Primary)?,
             modulated_filter: make_filter(stage.modules.third_filter, Component::Primary)?,
             noise_filter: make_filter(stage.modules.noise_filter, Component::Secondary)?,
-            postfilter: Postfilter::prepare(
-                stage.tree,
-                &stage.modules,
-                hop,
-                stage.config.gate_postfilter_noise,
-            )?,
+            postfilter,
             hop,
             trailing_scalar: stage.config.trailing_scalar,
             spectra: std::array::from_fn(|_| FrameQueue::new(512)),

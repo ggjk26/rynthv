@@ -107,3 +107,19 @@ impl TailHold {
         Ok(rows)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn acoustic_upsampler_trims_or_holds_at_true_timeline_end() {
+        let mut hold = TailHold::default();
+        let first = Sequence::from_values(1,vec![1.0,2.0,3.0]).unwrap();
+        assert_eq!(hold.extend(first,5,false,true).unwrap().values,vec![1.0,2.0,3.0]);
+        let tail = Sequence::from_values(1,vec![4.0,5.0,6.0]).unwrap();
+        assert_eq!(hold.extend(tail,5,true,true).unwrap().values,vec![4.0,5.0]);
+        let mut hold = TailHold::default();
+        let rows = Sequence::from_values(1,vec![1.0,2.0]).unwrap();
+        assert_eq!(hold.extend(rows,5,true,true).unwrap().values,vec![1.0,2.0,2.0,2.0,2.0]);
+    }
+}

@@ -6,7 +6,7 @@ use crate::synthesis::{
         compatible_duration::CompatibleDurationStage,
         duration::DurationStage,
         f0::{F0Stage, PitchInputControls, TimedPhone},
-        timbre::TimbreNetwork,
+        timbre::{LegacyTimbreNetwork, TimbreNetwork},
     },
     voice::{PreparedVoice, Result, VoiceError, VoiceFamily},
 };
@@ -212,8 +212,14 @@ pub fn prepare_acoustics(
     let features = match pitch_features {
         Some(pitch) => PreparedModelFeatures::Sv2 {
             pitch,
-            timbre: TimbreNetwork::prepare(voice.model("timbre")?)?
-                .prepare_features(&phrase.notes, &phones)?,
+            timbre: {
+                let tree = voice.model("timbre")?;
+                if LegacyTimbreNetwork::matches(tree)? {
+                    LegacyTimbreNetwork::prepare(tree)?.prepare_features(&phrase.notes, &phones)?
+                } else {
+                    TimbreNetwork::prepare(tree)?.prepare_features(&phrase.notes, &phones)?
+                }
+            },
         },
         None => PreparedModelFeatures::Sv1Local,
     };
