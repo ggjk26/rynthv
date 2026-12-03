@@ -170,7 +170,7 @@ inline const ARAFactory* factory() noexcept {
 class MainFactory final : public ARA::IMainFactory {
 public:
     MainFactory(){FUNKNOWN_CTOR}
-    ~MainFactory() override {FUNKNOWN_DTOR}
+    virtual ~MainFactory() {FUNKNOWN_DTOR}
     static Steinberg::FUnknown* create(void*) { return static_cast<ARA::IMainFactory*>(new MainFactory); }
     const ARAFactory* PLUGIN_API getFactory() override {return factory();}
     DECLARE_FUNKNOWN_METHODS
