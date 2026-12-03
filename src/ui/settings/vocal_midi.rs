@@ -81,7 +81,9 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             if ui.add(TextEdit::multiline(&mut tool.known_text).desired_rows(4).desired_width(f32::INFINITY)).changed(){tool.result=None;}
         });
         let known=qwen.enabled && tool.labels.is_none() && !tool.known_text.trim().is_empty();
-        let mut changed = ui.checkbox(&mut tool.options.stabilize,t("稳定音高与歌词边界（推荐）","Stabilize pitch and lyric boundaries (recommended)","音高と歌詞境界を安定化（推奨）")).changed();
+        if qwen.language!="English"{tool.options.english_syllables=false;}
+        let syllables_changed=ui.add_enabled(qwen.language=="English",Checkbox::new(&mut tool.options.english_syllables,t("英文音节分配（显式音素）","English syllable allocation (literal phones)","英語音節配分（音素表記）"))).on_hover_text(t("仅有足够音符或发音起点证据时拆分；部分歌词将显示为显式音素。","Split only with sufficient note or reattack evidence; some lyrics become literal phones.","ノート・再発音の根拠が十分な場合のみ分割。歌詞は音素表記になります。")).changed();
+        let mut changed = syllables_changed | ui.checkbox(&mut tool.options.stabilize,t("稳定音高与歌词边界（推荐）","Stabilize pitch and lyric boundaries (recommended)","音高と歌詞境界を安定化（推奨）")).changed();
         changed |= ui.add(Slider::new(&mut tool.options.bpm,30.0..=300.0).step_by(1.0).text("BPM")).changed();
         changed |= ui.add(Slider::new(&mut tool.options.min_ms,30..=500).suffix(" ms").text(t("最短音符","Minimum note","最短ノート"))).changed();
         changed |= ui.add(Slider::new(&mut tool.options.confidence,0.5..=0.99).step_by(0.01).text(t("周期性阈值","Periodicity threshold","周期性しきい値"))).changed();

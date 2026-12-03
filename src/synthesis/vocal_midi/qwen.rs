@@ -231,8 +231,10 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         let mut data = Vec::new();
         fs::File::open(&f0).map_err(|e|e.to_string())?.take(8*1024*1024+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
         if data.len()>8*1024*1024 { return Err("RMVPE F0 output exceeds 8 MiB".into()); }
-        let hz: Vec<Option<f32>> = serde_json::from_slice(&data).map_err(|e|e.to_string())?;
-        super::from_f0(path,hz,duration,labels,options,cancel)?
+        #[derive(Deserialize)]
+        struct PitchOutput { hz:Vec<Option<f32>>,onsets:Vec<f32> }
+        let pitch:PitchOutput=serde_json::from_slice(&data).map_err(|e|e.to_string())?;
+        super::from_f0_with_onsets(path,pitch.hz,duration,labels,options,cancel,Some(&pitch.onsets))?
     } else { super::transcribe(&source,labels,options,cancel)? };
     if config.mixed_vocals {file.warnings.push("Mixed-vocal conditioning enabled; centered harmonies may remain. Review the extracted melody.".into());}
     if let Some(track) = file.tracks.first_mut() {

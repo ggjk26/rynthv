@@ -5,7 +5,7 @@ import pathlib
 import tempfile
 import unittest
 import zipfile
-from qwen import word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch
+from qwen import word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch, onset_evidence
 from types import SimpleNamespace
 
 class WorkerTests(unittest.TestCase):
@@ -80,6 +80,14 @@ class WorkerTests(unittest.TestCase):
         f=np.full(40,hz[base]);f[10:30]=hz[other]
         a=np.zeros((40,360));a[:,base]=.75;a[10:30,other]=.9
         np.testing.assert_array_equal(resolve_ambiguous_pitch(f,np.full(40,.9),a,.03),f)
+
+    def test_reattack_evidence_distinguishes_sustained_tone(self):
+        import numpy as np
+        t=np.arange(16000)/16000
+        x=(.4*np.sin(2*np.pi*440*t)).astype(np.float32)
+        self.assertLess(float(onset_evidence(x,100).max()),.5)
+        x[7520:8000]*=.02
+        self.assertGreater(float(onset_evidence(x,100)[44:55].max()),.6)
 
     def test_archive_rejects_traversal(self):
         with tempfile.TemporaryDirectory() as d:

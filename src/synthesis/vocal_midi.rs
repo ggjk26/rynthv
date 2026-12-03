@@ -3,6 +3,7 @@ use crate::{midi::{MidiFile, MidiNote, MidiTrack}, model::TimeAxis};
 use std::{path::Path, sync::atomic::{AtomicBool, Ordering}};
 use serde::Deserialize;
 pub mod qwen;
+mod syllables;
 
 const RATE: usize = 12_000;
 const HOP: usize = 120;
@@ -15,9 +16,10 @@ pub struct Options {
     pub min_ms: u32,
     pub confidence: f32,
     pub stabilize: bool,
+    pub english_syllables: bool,
 }
 impl Default for Options {
-    fn default() -> Self { Self { bpm: 120.0, min_ms: 80, confidence: 0.8, stabilize: true } }
+    fn default() -> Self { Self { bpm: 120.0, min_ms: 80, confidence: 0.8, stabilize: true, english_syllables: false } }
 }
 
 #[derive(Deserialize)]
@@ -50,19 +52,23 @@ pub fn transcribe(path: &Path, labels: Option<&Path>, options: Options, cancel: 
         let frame = &padded[offset..offset + WINDOW + MAX_LAG];
         frames.push(pitch(frame, peak, options.confidence));
     }
-    finish(path,frames,mono.len() as f64 / RATE as f64,labels,options,cancel)
+    finish(path,frames,mono.len() as f64 / RATE as f64,labels,options,cancel,None)
 }
 
 pub(super) fn from_f0(path: &Path, hz: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool) -> Result<MidiFile,String> {
+    from_f0_with_onsets(path,hz,duration,labels,options,cancel,None)
+}
+pub(super) fn from_f0_with_onsets(path: &Path, hz: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool, onsets: Option<&[f32]>) -> Result<MidiFile,String> {
     if !duration.is_finite() || duration <= 0.0 || duration > 900.0 || hz.len() > 90_002
         || !options.bpm.is_finite() || !(30.0..=300.0).contains(&options.bpm)
         || !(30..=500).contains(&options.min_ms) { return Err("Invalid neural F0 output or options".into()); }
+    if onsets.is_some_and(|o|o.len()!=hz.len() || o.iter().any(|x|!x.is_finite() || !(0.0..=1.0).contains(x))) {return Err("Invalid RMVPE onset evidence".into());}
     let frames = hz.into_iter().map(|v| v.and_then(|f| {
         if !f.is_finite() || f <= 0.0 { return None; }
         let key = 69.0 + 12.0 * (f / 440.0).log2();
         (0.0..=127.0).contains(&key).then_some(key)
     })).collect();
-    finish(path,frames,duration,labels,options,cancel)
+    finish(path,frames,duration,labels,options,cancel,onsets)
 }
 
 // ROSVOT's tempo is only a representation of absolute note timing.
@@ -93,7 +99,7 @@ pub(super) fn from_external_midi(path: &Path, midi: &Path, labels: Option<&Path>
     Ok(MidiFile { time, warnings, tracks:vec![MidiTrack { name, source_index:0, channel:Some(0), instrument:"Voice".into(), notes }] })
 }
 
-fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool) -> Result<MidiFile,String> {
+fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool, onsets: Option<&[f32]>) -> Result<MidiFile,String> {
     if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
     let mut frames = frames;
     if options.stabilize { repair_octaves(&mut frames); }
@@ -135,6 +141,12 @@ fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&
             // Extend a labeled onset into nearby unvoiced consonants, but never
             // cross another note or generate a note from text alone.
             refine_labeled_notes(&mut notes,&smooth,&time,&labels,duration);
+            if let Some(onsets)=onsets { syllables::snap(&mut notes,&time,&labels,onsets,options.min_ms); }
+        }
+        if options.english_syllables {
+            let (split,unresolved)=syllables::distribute(&mut notes,&time,&labels,&smooth,onsets,options.min_ms);
+            if split>0 {warnings.push(format!("{split} English words assigned literal phonetic syllables; review voice compatibility."));}
+            if unresolved>0 {warnings.push(format!("{unresolved} multi-syllable English words retained as text: insufficient note/onset evidence."));}
         }
         if matched < labels.len() { warnings.push(format!("{} timed lyric entries could not be assigned to distinct notes", labels.len()-matched)); }
     }

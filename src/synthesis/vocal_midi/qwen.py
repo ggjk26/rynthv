@@ -307,6 +307,38 @@ def resolve_ambiguous_pitch(frequency, confidence, activation, threshold):
         i = end
     return f
 
+def onset_evidence(mono, count):
+    """10 ms acoustic reattack evidence, not phoneme timestamps."""
+    import numpy as np
+    if not count:
+        return np.zeros(0,dtype=np.float32)
+    padded=np.pad(np.asarray(mono,dtype=np.float32),(320,320))
+    window=np.hanning(320)
+    rms=np.empty(count)
+    flux=np.zeros(count)
+    prev=None
+    for i in range(count):
+        x=padded[160+i*160:480+i*160]
+        rms[i]=np.sqrt(np.mean(x*x))
+        spec=np.abs(np.fft.rfft(x*window))
+        spec=spec/(spec.sum()+1e-9)
+        if prev is not None:
+            flux[i]=np.maximum(spec-prev,0).sum()
+        prev=spec
+    score=np.zeros(count,dtype=np.float32)
+    floor=max(1e-6,float(np.percentile(rms,95))*.008)
+    for i in range(4,count-4):
+        before=float(np.max(rms[i-4:i-1]))
+        valley=float(np.min(rms[i-2:i+1]))
+        after=float(np.max(rms[i+1:i+5]))
+        if min(before,after)<floor:
+            continue
+        dip=1-valley/max(1e-9,min(before,after))
+        rise=max(0.0,1-valley/max(after,1e-9))
+        if dip>=.35 and rise>=.45:
+            score[i]=min(1.0,.75*dip+.25*min(1.0,flux[i:i+3].max()*4))
+    return score
+
 def rmvpe_pitch(path, audio, output, device, threshold, mixed="0"):
     import numpy as np
     import soundfile as sf
@@ -363,7 +395,8 @@ def rmvpe_pitch(path, audio, output, device, threshold, mixed="0"):
             if local_peak is not None and energy[index] < local_peak[index]*0.025 and confidence < max(0.12,threshold):
                 continue
             frames[index] = float(frequency)
-    pathlib.Path(output).write_text(json.dumps(frames, allow_nan=False), encoding="utf-8")
+    onsets=onset_evidence(mono,count)
+    pathlib.Path(output).write_text(json.dumps({"hz":frames,"onsets":onsets.tolist()}, allow_nan=False), encoding="utf-8")
     print("RMVPE provider:", actual, "| Frames:", count)
 
 def probe_extra():
