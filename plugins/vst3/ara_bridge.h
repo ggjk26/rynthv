@@ -4,6 +4,8 @@
 #include "ARA_API/ARAVST3.h"
 #include "ARA_Library/PlugIn/ARAPlug.h"
 #include "timeline.h"
+#include "render_session.h"
+#include <memory>
 #include <mutex>
 #include <vector>
 #include <algorithm>
@@ -60,6 +62,8 @@ public:
     // try-lock and skip a block rather than waiting during an edit.
     std::recursive_mutex graph;
     bool editing=false;
+    // All companion instances bound to this document share one worker/cache.
+    std::shared_ptr<daw::RenderSession> session;
 protected:
     void willBeginEditing() noexcept override { graph.lock();editing=true; }
     void didEndEditing() noexcept override { editing=false;graph.unlock(); }
@@ -117,19 +121,10 @@ class RegionRenderer final : public PlaybackRenderer {
 public:
     using PlaybackRenderer::PlaybackRenderer;
     bool render(float* const* out,int channels,int frames,double hostRate,std::int64_t position,
-                const float* replacement,std::size_t replacementCount) noexcept {
+                const float* replacement,std::size_t replacementCount,const std::string& replacementSource) noexcept {
         auto* doc=getDocumentController<Controller>();
         std::unique_lock<std::recursive_mutex> lock(doc->graph,std::try_to_lock);
         if(!lock||doc->editing||!doc->getDocument())return false;
-        // First experiment only permits replacing a single unique audio
-        // source attached to this playback renderer. Unrelated sources
-        // always keep their original cached signal.
-        const Source* unique=nullptr;bool multiple=false;
-        for(auto* region:getPlaybackRegions()) {
-            auto* source=region->getAudioModification()->getAudioSource<Source>();
-            if(unique&&unique!=source)multiple=true;
-            unique=source;
-        }
         bool audible=false;
         for(auto* region:getPlaybackRegions()) {
             auto* mod=region->getAudioModification();
@@ -137,7 +132,7 @@ public:
             if(mod->isDeactivatedForUndoHistory()||source->isDeactivatedForUndoHistory())continue;
             const daw::Region range{region->getStartInPlaybackTime(),region->getDurationInPlaybackTime(),
                 region->getStartInAudioModificationTime(),region->getDurationInAudioModificationTime()};
-            if(!multiple&&replacement&&replacementCount) {
+            if(replacement&&replacementCount&&!replacementSource.empty()&&source->getPersistentID()==replacementSource) {
                 audible|=daw::mixRegion(range,replacement,replacementCount,48000.0,hostRate,position,frames,out,channels);
             } else if(!source->pcm.empty()) {
                 for(int c=0;c<channels;++c) {
