@@ -231,7 +231,7 @@ impl App {
                 if let Some((_, pitch)) = first {
                     self.view.top_pitch = pitch.saturating_add(9).clamp(12, 127) as f32;
                 }
-                if self.daw.is_some() { self.path=None; self.publish_daw(true); }
+                if let Some(daw)=self.daw.as_mut() { daw.blocked=false; self.path=None; self.publish_daw(true); }
             }
             Err(e) => self.error = Some(e),
         }
@@ -357,6 +357,7 @@ impl App {
                 self.editor = Editor::new(Self::blank_project(self.preferences.language));
                 self.synthesis.reset_project();
                 self.path = None;
+                if let Some(daw)=self.daw.as_mut() {daw.blocked=false;}
                 self.publish_daw(true);
             }
             FileAction::Open => {
