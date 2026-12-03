@@ -8,6 +8,8 @@
 #include <vector>
 #include <stdexcept>
 #include <utility>
+#include <filesystem>
+#include <memory>
 
 namespace rynthv::daw {
 struct Job {
@@ -24,7 +26,10 @@ struct Job {
 class RenderSession {
 public:
     using Render = std::vector<float>(*)(const Job&,const std::atomic<std::uint64_t>&);
-    std::mutex jobMutex,pcmMutex;
+    std::mutex jobMutex,pcmMutex,workspaceMutex;
+    std::filesystem::path workspace;
+    std::shared_ptr<void> workspaceOwner;
+    std::atomic<bool> editorActive{false};
     Job job;
     std::vector<float> pcm;
     std::string pcmSource;
