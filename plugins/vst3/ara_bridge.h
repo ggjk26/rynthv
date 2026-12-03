@@ -5,6 +5,7 @@
 #include "ARA_Library/PlugIn/ARAPlug.h"
 #include "timeline.h"
 #include "render_session.h"
+#include "editor_host.h"
 #include <memory>
 #include <filesystem>
 #include <optional>
@@ -68,11 +69,18 @@ public:
     std::shared_ptr<daw::RenderSession> session;
     bool archiveRestored=false;
     std::optional<daw::Job> pendingRestore;
+    std::vector<char> pendingEmbedded;
     void attachSession(std::shared_ptr<daw::RenderSession>& instance) {
         std::lock_guard<std::recursive_mutex> lock(graph);
         if(!session)session=instance;
         else instance=session;
         if(pendingRestore) {
+            if(!pendingEmbedded.empty()){
+                auto root=daw::ensureWorkspace(*session);
+                daw::restoreState(root,pendingEmbedded);
+                pendingRestore->project=(root/L"project.rvp").wstring();
+                pendingEmbedded.clear();
+            }
             session->submit(*pendingRestore,false);
             pendingRestore.reset();
         }
@@ -102,20 +110,22 @@ protected:
     void didUpdateAudioSourceProperties(AudioSource* source) noexcept override {
         if(source->isSampleAccessEnabled())refresh(static_cast<Source*>(source));
     }
-    // Full-document archive stores the external project binding, not PCM
-    // or commercial voice data. Partial source copies intentionally omit it.
+    // Full document archives contain score bytes, never a temporary workspace
+    // path or voice weights. Partial object copies omit the global binding.
     bool doStoreObjectsToArchive(HostArchiveWriter* writer,const StoreObjectsFilter* filter) noexcept override {
         try {
             std::lock_guard<std::recursive_mutex> lock(graph);
             const ARAByte legacy[]={0x52,0x56,0x41,0x01};
             if(!filter||!filter->shouldStoreDocumentData())return writer->writeBytesToArchive(0,sizeof(legacy),legacy);
-            const auto job=session?session->snapshot():pendingRestore.value_or(daw::Job{});
+            auto job=session?session->snapshot():pendingRestore.value_or(daw::Job{});
+            const auto embedded=session?daw::snapshot(*session,true):pendingEmbedded;
+            if(!embedded.empty())job.project.clear();
             bool included=false;
             for(const auto* source:filter->getAudioSourcesToStore())
                 if(source->getPersistentID()==job.sourceId)included=true;
-            if(!included||job.project.empty())return writer->writeBytesToArchive(0,sizeof(legacy),legacy);
+            if(!included||(job.project.empty()&&embedded.empty()))return writer->writeBytesToArchive(0,sizeof(legacy),legacy);
             if(job.project.size()>32767||job.voice.size()>32767||job.sourceId.size()>65536)return false;
-            std::vector<ARAByte> bytes{0x52,0x56,0x41,0x02};
+            std::vector<ARAByte> bytes{0x52,0x56,0x41,0x03};
             auto number=[&](std::uint32_t n){
                 for(unsigned shift=0;shift<32;shift+=8)bytes.push_back(static_cast<ARAByte>((n>>shift)&255));
             };
@@ -130,6 +140,8 @@ protected:
             wide(job.project);wide(job.voice);
             number(static_cast<std::uint32_t>(job.sourceId.size()));
             for(unsigned char ch:job.sourceId)bytes.push_back(static_cast<ARAByte>(ch));
+            number(static_cast<std::uint32_t>(embedded.size()));
+            for(unsigned char ch:embedded)bytes.push_back(static_cast<ARAByte>(ch));
             return writer->writeBytesToArchive(0,bytes.size(),bytes.data());
         } catch(...) {return false;}
     }
@@ -137,12 +149,12 @@ protected:
         try {
             std::lock_guard<std::recursive_mutex> lock(graph);
             const auto size=reader->getArchiveSize();
-            if(size<4||size>200000)return false;
+            if(size<4||size>daw::MaxState+200000)return false;
             std::vector<ARAByte> bytes(static_cast<std::size_t>(size));
             if(!reader->readBytesFromArchive(0,size,bytes.data()))return false;
             if(bytes[0]!=0x52||bytes[1]!=0x56||bytes[2]!=0x41)return false;
             if(bytes[3]==1)return size==4;
-            if(bytes[3]!=2)return false;
+            if(bytes[3]!=2&&bytes[3]!=3)return false;
             if(!filter||!filter->shouldRestoreDocumentData())return true;
             std::size_t pos=4;
             auto number=[&](std::uint32_t& value){
@@ -165,15 +177,35 @@ protected:
             };
             daw::Job job;
             std::uint32_t count=0;
-            if(!wide(job.project)||!wide(job.voice)||!number(count)||!count||count>65536||count!=bytes.size()-pos)return false;
+            if(!wide(job.project)||!wide(job.voice)||!number(count)||!count||count>65536||count>bytes.size()-pos)return false;
             job.sourceId.assign(reinterpret_cast<const char*>(bytes.data()+pos),count);
-            if(job.sourceId.find('\0')!=std::string::npos||!std::filesystem::path(job.project).is_absolute()
+            pos+=count;
+            std::vector<char> embedded;
+            if(bytes[3]==3){
+                std::uint32_t payload=0,native=0;
+                if(!number(payload)||payload>daw::MaxState||payload!=bytes.size()-pos)return false;
+                embedded.assign(reinterpret_cast<const char*>(bytes.data()+pos),reinterpret_cast<const char*>(bytes.data()+pos+payload));
+                if(payload&&!daw::validState(embedded,native))return false;
+                pos+=payload;
+            }
+            if(pos!=bytes.size())return false;
+            if(job.sourceId.find('\0')!=std::string::npos||(embedded.empty()&&!std::filesystem::path(job.project).is_absolute())
                 ||(!job.voice.empty()&&!std::filesystem::path(job.voice).is_absolute()))return false;
             auto* source=filter->getAudioSourceToRestoreStateWithID(job.sourceId.c_str());
             if(!source)return true; // source omitted by host restore filter
             job.sourceId=source->getPersistentID();
-            if(session)session->submit(job,false);
-            else pendingRestore=std::move(job);
+            if(session){
+                if(session->editorActive.load())return false;
+                if(!embedded.empty()){
+                    auto root=daw::ensureWorkspace(*session);
+                    daw::restoreState(root,embedded);
+                    job.project=(root/L"project.rvp").wstring();
+                }
+                session->submit(job,false);
+            } else {
+                pendingEmbedded=std::move(embedded);
+                pendingRestore=std::move(job);
+            }
             archiveRestored=true;
             return true;
         } catch(...) {return false;}
