@@ -2,6 +2,9 @@
 // Full RynthV UI in an isolated Windows process. HWND hosting keeps Rust,
 // wgpu, and Python out of the DAW address space.
 #include <windows.h>
+#include <objbase.h>
+#include <shlobj.h>
+#include "render_session.h"
 #include <filesystem>
 #include <fstream>
 #include <vector>
@@ -49,6 +52,39 @@ inline void restoreState(const fs::path& root,const std::vector<char>& state) {
     writeAtomic(root/L"host-state.bin",state.data(),state.size());
 }
 
+// A document workspace is shared across every host role. Its lifetime is
+// independent of the view, and no scratch path is persisted in DAW files.
+inline fs::path ensureWorkspace(RenderSession& session) {
+    std::lock_guard<std::mutex> lock(session.workspaceMutex);
+    if(session.workspace.empty()) {
+        GUID id;
+        if(CoCreateGuid(&id)!=S_OK)throw std::runtime_error("Cannot allocate workspace ID");
+        wchar_t name[40]{};StringFromGUID2(id,name,40);
+        PWSTR raw=nullptr;
+        if(FAILED(SHGetKnownFolderPath(FOLDERID_Profile,0,nullptr,&raw)))throw std::runtime_error("Cannot locate user profile");
+        fs::path root(raw);CoTaskMemFree(raw);
+        root/=L".rynthv-daw-cache";fs::create_directories(root);
+        auto folder=root/(std::wstring(L"Editor-")+name);
+        if(!fs::create_directory(folder))throw std::runtime_error("Cannot create editor workspace");
+        auto owner=std::shared_ptr<fs::path>(new fs::path(folder),[](fs::path* path){
+            std::error_code ec;fs::remove_all(*path,ec);delete path;
+        });
+        session.workspace=folder;session.workspaceOwner=std::move(owner);
+    }
+    return session.workspace;
+}
+inline std::vector<char> snapshot(RenderSession& session,bool flush) {
+    const auto root=ensureWorkspace(session);
+    if(flush&&session.editorActive.load()) {
+        std::ofstream(root/L"flush.request").put('1');
+        for(int i=0;i<75&&fs::exists(root/L"flush.request");++i)Sleep(10);
+        if(fs::exists(root/L"flush.request"))throw std::runtime_error("Editor snapshot timed out");
+    }
+    auto bytes=readState(root/L"host-state.bin");
+    std::uint32_t native=0;
+    if(!bytes.empty()&&!validState(bytes,native))throw std::runtime_error("Invalid editor snapshot");
+    return bytes;
+}
 class EditorHost {
     HANDLE process=nullptr;
     DWORD pid=0;
