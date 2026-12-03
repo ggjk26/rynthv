@@ -285,9 +285,8 @@ public:
         auto* instance=araExtension.bindToARA(doc,known,assigned);
         if(instance) {
             auto* controller=araExtension.getDocumentController<rynthv::ara::Controller>();
-            std::lock_guard<std::recursive_mutex> lock(controller->graph);
-            if(!controller->session)controller->session=session;
-            else session=controller->session;
+            try {controller->attachSession(session);}
+            catch(...) {session->setMessage(L"Cannot restore ARA render session.");}
         }
         return instance;
     }
@@ -330,7 +329,7 @@ public:
         bus.silenceFlags=flags;
         for(int32 c=0;c<bus.numChannels;++c)
             if(bus.channelBuffers32[c])std::fill_n(bus.channelBuffers32[c],data.numSamples,0.f);
-        if(!data.processContext||!(data.processContext->state&ProcessContext::kPlaying))return kResultOk;
+        if(!data.processContext||(!(data.processContext->state&ProcessContext::kPlaying)&&data.processMode!=kOffline))return kResultOk;
         // Never wait for model loading, file IO or cache publication.
         std::unique_lock<std::mutex> lock(session->pcmMutex,std::try_to_lock);
 #ifdef RYNTHV_WITH_ARA
@@ -380,7 +379,7 @@ public:
             next.sourceId=selectedSource();
             if(next.sourceId.empty()){session->setMessage(L"Select regions from one ARA audio source before opening a project.");return;}
 #endif
-            submit(std::move(next));setDirty(true);
+            submit(std::move(next));markProjectDirty();
         }
     }
     void chooseVoice(HWND window,bool folder) {
@@ -403,9 +402,16 @@ public:
             ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
             if(GetOpenFileNameW(&ofn))voice=path;
         }
-        if(!voice.empty()){auto next=session->snapshot();next.voice=voice;submit(std::move(next));setDirty(true);}
+        if(!voice.empty()){auto next=session->snapshot();next.voice=voice;submit(std::move(next));markProjectDirty();}
     }
     void refresh(){submit(session->snapshot());}
+    void markProjectDirty(){
+        setDirty(true);
+#ifdef RYNTHV_WITH_ARA
+        if(auto* doc=araExtension.getDocumentController<rynthv::ara::Controller>())
+            if(doc->getDocument())doc->notifyDocumentDataChanged();
+#endif
+    }
     tresult PLUGIN_API getState(IBStream* stream) override {
         if(!stream)return kResultFalse;Job copy=session->snapshot();
         auto bytes=[&](void* p,int32 n){int32 written=0;return stream->write(p,n,&written)==kResultOk&&written==n;};
@@ -438,6 +444,10 @@ public:
         // Empty role state must not erase a document's populated session.
         if(project.empty())return kResultOk;
         if(source.empty()){session->setMessage(L"Legacy ARA state: select a source and reopen the project.");return kResultOk;}
+        if(auto* doc=araExtension.getDocumentController<rynthv::ara::Controller>()){
+            std::lock_guard<std::recursive_mutex> lock(doc->graph);
+            if(doc->archiveRestored)return kResultOk; // archive uses host-remapped source identity
+        }
 #endif
         submit(Job{std::move(project),std::move(voice),std::move(source),0},false);return kResultOk;
     }
