@@ -36,7 +36,9 @@ inline float sampleAt(const float* pcm, std::size_t count, double sourceSample) 
 // Absolute host positions make seeks, loops, and split block delivery identical.
 inline bool mixRegion(const Region& r, const float* pcm, std::size_t count, double sourceRate,
                       double hostRate, std::int64_t hostStart, int frames,
-                      float* const* channels, int channelCount) noexcept {
+                      float* const* channels, int channelCount, int sourceChannels=1) noexcept {
+    if (sourceChannels<1||sourceChannels>2||count%static_cast<std::size_t>(sourceChannels)!=0)return false;
+    const auto sourceFrames=count/static_cast<std::size_t>(sourceChannels);
     if (!r.unstretched() || !std::isfinite(sourceRate) || sourceRate<=0.0
         || !std::isfinite(hostRate) || hostRate<=0.0 || frames<=0 || channelCount<=0 || !channels)
         return false;
@@ -47,9 +49,18 @@ inline bool mixRegion(const Region& r, const float* pcm, std::size_t count, doub
         if (relative<0.0 || relative>=r.playbackDuration) continue;
         const double sourceTime=r.sourceStart+relative;
         if (sourceTime>=r.sourceStart+r.sourceDuration) continue;
-        const float value=sampleAt(pcm,count,sourceTime*sourceRate);
-        audible|=value!=0.0f;
-        for(int c=0;c<channelCount;++c) if(channels[c]) channels[c][i]+=value;
+        const auto pos=sourceTime*sourceRate;
+        if(!pcm||!std::isfinite(pos)||pos<0.0||pos>=static_cast<double>(sourceFrames))continue;
+        const auto first=static_cast<std::size_t>(pos);
+        const auto fraction=static_cast<float>(pos-static_cast<double>(first));
+        for(int c=0;c<channelCount;++c) if(channels[c]){
+            const auto lane=static_cast<std::size_t>(std::min(c,sourceChannels-1));
+            const auto a=pcm[first*sourceChannels+lane];
+            const auto b=first+1<sourceFrames?pcm[(first+1)*sourceChannels+lane]:0.0f;
+            const auto value=a+(b-a)*fraction;
+            audible|=value!=0.0f;
+            channels[c][i]+=value;
+        }
     }
     return audible;
 }
