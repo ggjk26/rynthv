@@ -32,6 +32,22 @@ impl Editor {
         Ok(summary)
     }
 
+    /// Import a transcription and its expression in one undoable operation.
+    /// Validate and materialize everything before modifying the project.
+    pub fn import_vocal_transcription(&mut self,result:&crate::synthesis::vocal_midi::VocalTranscription,strength:f32)->Result<ImportSummary,String>{
+        let midi=crate::synthesis::vocal_midi::at_project_time(&result.midi,&self.project.time);
+        let mut plan=ImportPlan::prepare(&midi,&[0],&self.project)?;
+        if plan.lanes.len()!=1{return Err("Expected a monophonic vocal lane".into());}
+        let lane=&mut plan.lanes[0];
+        result.apply_lyrics(&mut lane.notes)?;
+        lane.pitch_controls=result.curves(&self.project.time,lane.start,strength)?;
+        self.finish();
+        self.begin("导入人声识别与音高曲线");
+        let summary=self.append_midi(plan);
+        self.finish();
+        Ok(summary)
+    }
+
     /// A full import starts a new unsaved project, including the MIDI time
     /// map. Undo returns to a valid blank project rather than zero tracks.
     pub fn from_midi(
@@ -59,6 +75,7 @@ impl Editor {
             track.disp_color = self.project.next_track_color();
             let mut group = Group::new(&track.name);
             group.notes = lane.notes;
+            group.pitch_controls = lane.pitch_controls;
             let mut reference = GroupRef::new(&group, lane.end);
             reference.blick_absolute_begin = lane.start;
             reference.blick_offset = lane.start;

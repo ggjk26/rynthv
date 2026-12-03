@@ -178,11 +178,13 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
     }
 }
 
-pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, known_text: Option<&str>, options: super::Options, cancel: &AtomicBool) -> Result<crate::midi::MidiFile,String> {
+pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, known_text: Option<&str>, options: super::Options, cancel: &AtomicBool) -> Result<super::VocalTranscription,String> {
     if !config.pipeline_ready(external_labels.is_some(),known_text.is_some()) { return Err("Configure and download the enabled models first.".into()); }
     if let Some(path) = external_labels { super::read_labels(path)?; }
     if !config.separation && !config.rmvpe && !config.rosvot && !config.mixed_vocals && (!config.enabled || external_labels.is_some()) {
-        return super::transcribe(path,external_labels,options,cancel);
+        let mut result=super::transcribe(path,external_labels,options,cancel)?;
+        result.set_language(&config.language);
+        return Ok(result);
     }
     let scratch = Scratch::new()?;
     // Decode once with the native decoder, then hand all Python backends WAV.
@@ -223,7 +225,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         run(&config.rosvot_config(),&[arg("rosvot"),config.rosvot_path()?.into_os_string(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&threshold.to_string()),labels.map(|p|p.as_os_str().to_owned()).unwrap_or_default()],cancel,Duration::from_secs(3600))?;
         let midi = output.join("midi").join("output.mid");
         if !midi.is_file() { return Err("ROSVOT produced no output MIDI. Check the upstream checkpoints and CUDA environment.".into()); }
-        super::from_external_midi(path,&midi,labels,options,duration)?
+        super::VocalTranscription::plain(super::from_external_midi(path,&midi,labels,options,duration)?)
     } else if config.rmvpe {
         let f0 = scratch.0.join("f0.json");
         let threshold = if config.rmvpe_threshold.is_finite() { config.rmvpe_threshold.clamp(0.01,0.99) } else { 0.03 };
@@ -236,8 +238,9 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         let pitch:PitchOutput=serde_json::from_slice(&data).map_err(|e|e.to_string())?;
         super::from_f0_with_onsets(path,pitch.hz,duration,labels,options,cancel,Some(&pitch.onsets))?
     } else { super::transcribe(&source,labels,options,cancel)? };
-    if config.mixed_vocals {file.warnings.push("Mixed-vocal conditioning enabled; centered harmonies may remain. Review the extracted melody.".into());}
-    if let Some(track) = file.tracks.first_mut() {
+    file.set_language(&config.language);
+    if config.mixed_vocals {file.midi.warnings.push("Mixed-vocal conditioning enabled; centered harmonies may remain. Review the extracted melody.".into());}
+    if let Some(track) = file.midi.tracks.first_mut() {
         track.name = path.file_stem().map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Vocal transcription".into());
     }
     Ok(file)

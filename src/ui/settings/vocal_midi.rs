@@ -1,6 +1,6 @@
 mod models;
-use crate::{app::{App, MidiImport, MidiImportMode, MidiImportPhase}, midi::MidiFile};
-use crate::synthesis::vocal_midi::{self, Options};
+use crate::{app::{App, MidiImport, MidiImportMode, MidiImportPhase}, };
+use crate::synthesis::vocal_midi::{self, Options,VocalTranscription};
 use eframe::egui::*;
 use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}};
 
@@ -11,8 +11,10 @@ pub struct Tool {
     labels: Option<PathBuf>,
     known_text: String,
     options: Options,
-    job: Option<(Receiver<Result<MidiFile,String>>, Arc<AtomicBool>)>,
-    result: Option<MidiFile>,
+    job: Option<(Receiver<Result<VocalTranscription,String>>, Arc<AtomicBool>)>,
+    result: Option<VocalTranscription>,
+    pitch_strength: Option<f32>,
+    midi_literal_phones: bool,
     error: Option<String>,
 }
 
@@ -125,7 +127,9 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     }
     if let Some(error) = &tool.error { ui.colored_label(Color32::LIGHT_RED,error); }
     let mut import = None;
-    if let Some(file) = &tool.result {
+    let mut native_import = None;
+    if let Some(result) = &tool.result {
+        let file=&result.midi;
         ui.separator();
         ui.label(format!("{}: {}",t("识别音符","Detected notes","検出ノート"),file.tracks[0].notes.len()));
         let notes=&file.tracks[0].notes;
@@ -143,18 +147,31 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             });
         });
         for warning in &file.warnings { ui.weak(warning); }
+        ui.label(format!("{}: {}",t("保留的有效 F0 帧","Retained voiced F0 frames","保持された有声 F0 フレーム"),result.voiced_frames()));
+        let strength=tool.pitch_strength.get_or_insert(0.75);
+        ui.add(Slider::new(strength,0.0..=1.0).step_by(0.05).text(t("原唱音高曲线强度","Original pitch contour strength","原歌唱音高の強度")));
+        ui.weak(t("0 仅导入音符，1 完整保留有效音高；曲线不会连接休止或失声区。","0 imports notes only; 1 retains valid F0. Curves do not bridge rests or unvoiced frames.","0 はノートのみ、1 は有効な F0 を保持。休符・無声区間は接続しません。"));
+        if result.has_syllables(){ui.checkbox(&mut tool.midi_literal_phones,t("MIDI 歌词使用显式音素（兼容旧方式）","Use literal phoneme lyrics in MIDI (legacy)","MIDI 歌詞に音素表記を使用（旧方式）"));}
+        if ui.add_enabled(app.midi_import.is_none(),Button::new(t("导入当前工程：音符、歌词与音高曲线","Import notes, lyrics and pitch curves","ノート・歌詞・音高曲線をインポート"))).clicked(){native_import=Some((result.clone(),*strength));}
         if ui.button(t("导出 MIDI…","Export MIDI…","MIDI を保存…")).clicked() {
             if let Some(mut path) = rfd::FileDialog::new().add_filter("MIDI",&["mid"]).set_file_name("vocal.mid").save_file() {
                 if path.extension().is_none() { path.set_extension("mid"); }
-                match vocal_midi::export(file,&path) {
+                match vocal_midi::export(&result.midi_for_export(tool.midi_literal_phones),&path) {
                     Ok(()) => { app.status = format!("MIDI: {}",path.display()); tool.error = None; },
                     Err(e) => tool.error = Some(e),
                 }
             }
         }
-        if ui.add_enabled(app.midi_import.is_none(),Button::new(t("导入当前工程为新歌声轨","Import as new vocal track","新規歌声トラックとして追加"))).clicked() {
+        if ui.add_enabled(app.midi_import.is_none(),Button::new(t("仅导入 MIDI 音符","Import MIDI notes only","MIDI ノートのみ追加"))).clicked() {
             let file = vocal_midi::at_project_time(file,&app.editor.project.time);
             import = Some(MidiImport { path: tool.audio.clone().unwrap_or_default(), mode: MidiImportMode::Tracks, phase: MidiImportPhase::Ready { file, selected:vec![true] }, validation_error: None });
+        }
+    }
+    if let Some((result,strength))=native_import {
+        app.commit_lyric();
+        match app.editor.import_vocal_transcription(&result,strength){
+            Ok(summary)=>{app.settings=false;app.piano_collapsed=false;app.view.arrangement_collapsed=false;app.status=format!("{}: {}",t("已导入人声识别音符","Imported vocal notes","歌声ノートをインポート"),summary.notes);},
+            Err(error)=>app.vocal_midi.error=Some(error),
         }
     }
     if let Some(import) = import {

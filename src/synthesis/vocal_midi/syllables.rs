@@ -1,6 +1,7 @@
 //! Optional English syllable allocation; use bundled CMU dictionary, not guessed spellings.
 use super::{Label, MidiNote, TimeAxis, median};
-use std::{collections::HashMap,sync::OnceLock};
+use std::{collections::{HashMap,BTreeMap},sync::OnceLock};
+use super::expression::Syllable;
 static LEXICON:OnceLock<HashMap<&'static str,Vec<Vec<&'static str>>>>=OnceLock::new();
 fn lexicon()->&'static HashMap<&'static str,Vec<Vec<&'static str>>>{
     LEXICON.get_or_init(||{
@@ -53,9 +54,10 @@ pub(super) fn snap(notes:&mut [MidiNote],time:&TimeAxis,labels:&[Label],onsets:&
 }
 // Never manufacture syllable boundaries from spelling alone. Existing pitch
 // transitions and/or a strong energy valley/recovery must support every split.
-pub(super) fn distribute(notes:&mut Vec<MidiNote>,time:&TimeAxis,labels:&[Label],frames:&[Option<f32>],onsets:Option<&[f32]>,min_ms:u32)->(usize,usize){
+pub(super) fn distribute(notes:&mut Vec<MidiNote>,time:&TimeAxis,labels:&[Label],frames:&[Option<f32>],onsets:Option<&[f32]>,min_ms:u32)->(usize,usize,BTreeMap<i64,Syllable>){
     let min=f64::from(min_ms)/1000.0;
     let (mut split,mut unresolved)=(0,0);
+    let mut metadata=BTreeMap::new();
     let mut cursor=0;
     for label in labels{
         let text=label.text.trim();
@@ -123,11 +125,15 @@ pub(super) fn distribute(notes:&mut Vec<MidiNote>,time:&TimeAxis,labels:&[Label]
         let mut starts=vec![0;n];
         for k in (1..n).rev(){starts[k]=j;j=back[k][j];}
         for note in &mut local{note.lyrics=Some("-".into());}
-        for (k,&j) in starts.iter().enumerate(){local[j].lyrics=Some(literal(&groups[k]));}
+        for (k,&j) in starts.iter().enumerate(){
+            let reading=literal(&groups[k]);
+            metadata.insert(local[j].onset,Syllable{word:text.to_owned(),phones:reading[1..].to_owned(),first:k==0});
+            local[j].lyrics=Some(reading);
+        }
         notes.splice(start..end,local);
         split+=1;cursor=start+m;
     }
-    (split,unresolved)
+    (split,unresolved,metadata)
 }
 #[cfg(test)]
 mod tests{
@@ -141,7 +147,7 @@ mod tests{
         let time=TimeAxis::default();
         let mut notes=vec![note(&time,0.0,0.3,"tonight"),note(&time,0.3,0.6,"-")];
         let labels=[Label{start:0.0,end:0.6,text:"tonight".into()}];
-        assert_eq!(distribute(&mut notes,&time,&labels,&[Some(60.0);60],None,80),(1,0));
+        let (split,unresolved,metadata)=distribute(&mut notes,&time,&labels,&[Some(60.0);60],None,80);assert_eq!((split,unresolved),(1,0));assert!(metadata.values().next().unwrap().first);
         assert!(notes[0].lyrics.as_deref().unwrap().starts_with('.'));
         assert!(notes[1].lyrics.as_deref().unwrap().contains("ay"));
     }
@@ -150,10 +156,10 @@ mod tests{
         let time=TimeAxis::default();
         let labels=[Label{start:0.0,end:0.6,text:"tonight".into()}];
         let mut notes=vec![note(&time,0.0,0.6,"tonight")];
-        assert_eq!(distribute(&mut notes,&time,&labels,&[Some(60.0);60],Some(&[0.0;60]),80),(0,1));
+        let (s,u,_)=distribute(&mut notes,&time,&labels,&[Some(60.0);60],Some(&[0.0;60]),80);assert_eq!((s,u),(0,1));
         assert_eq!(notes[0].lyrics.as_deref(),Some("tonight"));
         let mut onsets=[0.0;60];onsets[30]=0.9;
-        assert_eq!(distribute(&mut notes,&time,&labels,&[Some(60.0);60],Some(&onsets),80),(1,0));
+        let (s,u,_)=distribute(&mut notes,&time,&labels,&[Some(60.0);60],Some(&onsets),80);assert_eq!((s,u),(1,0));
         assert_eq!(notes.len(),2);
         assert_eq!(notes[0].onset+notes[0].duration,notes[1].onset);
     }
@@ -162,7 +168,7 @@ mod tests{
         let time=TimeAxis::default();
         let mut notes=vec![note(&time,0.0,0.3,"love"),note(&time,0.3,0.6,"-")];
         let labels=[Label{start:0.0,end:0.6,text:"love".into()}];
-        assert_eq!(distribute(&mut notes,&time,&labels,&[],None,80),(0,0));
+        let (s,u,_)=distribute(&mut notes,&time,&labels,&[],None,80);assert_eq!((s,u),(0,0));
         assert_eq!(notes[1].lyrics.as_deref(),Some("-"));
     }
 }

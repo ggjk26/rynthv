@@ -4,6 +4,8 @@ use std::{path::Path, sync::atomic::{AtomicBool, Ordering}};
 use serde::Deserialize;
 pub mod qwen;
 mod syllables;
+mod expression;
+pub use expression::VocalTranscription;
 
 const RATE: usize = 12_000;
 const HOP: usize = 120;
@@ -25,7 +27,7 @@ impl Default for Options {
 #[derive(Deserialize)]
 struct Label { start: f64, end: f64, text: String }
 
-pub fn transcribe(path: &Path, labels: Option<&Path>, options: Options, cancel: &AtomicBool) -> Result<MidiFile, String> {
+pub fn transcribe(path: &Path, labels: Option<&Path>, options: Options, cancel: &AtomicBool) -> Result<VocalTranscription, String> {
     if !options.bpm.is_finite() || !(30.0..=300.0).contains(&options.bpm)
         || !(30..=500).contains(&options.min_ms)
         || !options.confidence.is_finite() || !(0.5..=0.99).contains(&options.confidence) {
@@ -56,9 +58,9 @@ pub fn transcribe(path: &Path, labels: Option<&Path>, options: Options, cancel: 
 }
 
 pub(super) fn from_f0(path: &Path, hz: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool) -> Result<MidiFile,String> {
-    from_f0_with_onsets(path,hz,duration,labels,options,cancel,None)
+    from_f0_with_onsets(path,hz,duration,labels,options,cancel,None).map(|r|r.midi)
 }
-pub(super) fn from_f0_with_onsets(path: &Path, hz: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool, onsets: Option<&[f32]>) -> Result<MidiFile,String> {
+pub(super) fn from_f0_with_onsets(path: &Path, hz: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool, onsets: Option<&[f32]>) -> Result<VocalTranscription,String> {
     if !duration.is_finite() || duration <= 0.0 || duration > 900.0 || hz.len() > 90_002
         || !options.bpm.is_finite() || !(30.0..=300.0).contains(&options.bpm)
         || !(30..=500).contains(&options.min_ms) { return Err("Invalid neural F0 output or options".into()); }
@@ -99,7 +101,7 @@ pub(super) fn from_external_midi(path: &Path, midi: &Path, labels: Option<&Path>
     Ok(MidiFile { time, warnings, tracks:vec![MidiTrack { name, source_index:0, channel:Some(0), instrument:"Voice".into(), notes }] })
 }
 
-fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool, onsets: Option<&[f32]>) -> Result<MidiFile,String> {
+fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool, onsets: Option<&[f32]>) -> Result<VocalTranscription,String> {
     if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
     let mut frames = frames;
     // The neural path already uses observed salience candidates; do not
@@ -135,6 +137,7 @@ fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&
     } else { segment(&smooth,min_frames,&time,duration) };
     if notes.is_empty() { return Err("No stable pitched notes detected; try a lower confidence or minimum duration".into()); }
     let mut warnings = Vec::new();
+    let mut syllable_metadata = std::collections::BTreeMap::new();
     if let Some(path) = labels {
         let labels = read_labels(path)?;
         let matched = align_with_boundaries(&mut notes, &time, &labels, options.min_ms);
@@ -146,14 +149,16 @@ fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&
             if let Some(onsets)=onsets { syllables::snap(&mut notes,&time,&labels,onsets,options.min_ms); }
         }
         if options.english_syllables {
-            let (split,unresolved)=syllables::distribute(&mut notes,&time,&labels,&smooth,onsets,options.min_ms);
+            let (split,unresolved,metadata)=syllables::distribute(&mut notes,&time,&labels,&smooth,onsets,options.min_ms);
+            syllable_metadata=metadata;
             if split>0 {warnings.push(format!("{split} English words assigned literal phonetic syllables; review voice compatibility."));}
             if unresolved>0 {warnings.push(format!("{unresolved} multi-syllable English words retained as text: insufficient note/onset evidence."));}
         }
         if matched < labels.len() { warnings.push(format!("{} timed lyric entries could not be assigned to distinct notes", labels.len()-matched)); }
     }
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Vocal transcription".into());
-    Ok(MidiFile { time, warnings, tracks: vec![MidiTrack { name, source_index: 0, channel: Some(0), instrument: "Voice".into(), notes }] })
+    // Preserve the measured contour before segmentation smoothing and gap filling.
+    Ok(VocalTranscription { midi:MidiFile { time, warnings, tracks: vec![MidiTrack { name, source_index: 0, channel: Some(0), instrument: "Voice".into(), notes }] }, pitch_frames:frames, syllables:syllable_metadata, language:None })
 }
 
 fn pitch(frame: &[f32], peak: f32, confidence: f32) -> Option<f32> {
