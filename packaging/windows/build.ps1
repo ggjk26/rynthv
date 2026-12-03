@@ -68,6 +68,9 @@ try {
   }
   & $csc @compilerArgs $setupSource
   Check SetupCompiler
+  # GUI subsystem applications require Start-Process -Wait to capture exit code.
+  $verify = Start-Process -FilePath "$OutDir/RynthV-Setup.exe" -ArgumentList '--verify-payload' -PassThru -Wait
+  if ($verify.ExitCode -ne 0) { throw "Setup payload self-test failed ($($verify.ExitCode))" }
   & "$($sdk.FullName)/x64/signtool.exe" sign /fd SHA256 @sign "$OutDir/RynthV-Setup.exe"
   Check SignTool
 } finally {
