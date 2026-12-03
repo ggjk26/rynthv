@@ -1,6 +1,8 @@
 param([string]$BinDir = "target/release", [string]$OutDir = "dist/windows", [string]$PluginDir = "")
 $ErrorActionPreference = "Stop"
-$root = (Resolve-Path "$PSScriptRoot/../..").Path
+$scriptDir = Split-Path -Parent $PSCommandPath
+$root = (Resolve-Path (Join-Path $scriptDir "../..")).Path
+$setupSource = (Resolve-Path (Join-Path $scriptDir "Setup.cs")).Path
 $BinDir = (Resolve-Path $BinDir).Path
 $OutDir = [IO.Path]::GetFullPath($OutDir)
 New-Item -ItemType Directory -Force $OutDir | Out-Null
@@ -13,7 +15,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $BinDir $name) -Destination $stage
   }
   foreach ($name in @("README.md","LICENSE","MOZC-DICTIONARY-LICENSE.txt")) { Copy-Item "$root/$name" $stage }
-  [xml]$manifest = Get-Content -Raw "$PSScriptRoot/AppxManifest.xml"
+  [xml]$manifest = Get-Content -Raw (Join-Path $scriptDir "AppxManifest.xml")
   $cargo = Get-Content -Raw "$root/Cargo.toml"
   if ($cargo -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { throw "No Cargo version" }
   $version = $Matches[1]
@@ -56,15 +58,15 @@ try {
   & "$($sdk.FullName)/x64/signtool.exe" sign /fd SHA256 @sign $msix
   Check SignTool
   $csc = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-  $args = @("/nologo","/target:winexe","/platform:x64","/reference:System.Windows.Forms.dll","/reference:System.Drawing.dll",
+  $compilerArgs = @("/nologo","/target:winexe","/platform:x64","/reference:System.Windows.Forms.dll","/reference:System.Drawing.dll",
     "/reference:System.IO.Compression.dll","/reference:System.IO.Compression.FileSystem.dll",
     "/resource:$msix,RynthV.msix","/out:$OutDir/RynthV-Setup.exe")
   if ($PluginDir -and (Test-Path "$PluginDir/RynthV.vst3")) {
     $zip = "$stage/plugin.zip"
     Compress-Archive -Path "$PluginDir/RynthV.vst3" -DestinationPath $zip
-    $args += "/resource:$zip,RynthV.vst3.zip"
+    $compilerArgs += "/resource:$zip,RynthV.vst3.zip"
   }
-  & $csc @args "$PSScriptRoot/Setup.cs"
+  & $csc @compilerArgs $setupSource
   Check SetupCompiler
   & "$($sdk.FullName)/x64/signtool.exe" sign /fd SHA256 @sign "$OutDir/RynthV-Setup.exe"
   Check SignTool
