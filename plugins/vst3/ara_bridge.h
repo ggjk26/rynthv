@@ -63,6 +63,13 @@ public:
 protected:
     void willBeginEditing() noexcept override { graph.lock();editing=true; }
     void didEndEditing() noexcept override { editing=false;graph.unlock(); }
+    // The current project renderer uses seconds from the saved score rather
+    // than host tempo content. Record invalidation without claiming tempo
+    // conversion or time stretching support.
+    std::uint64_t musicalContextRevision=0;
+    void doUpdateMusicalContextContent(MusicalContext*,const ARAContentTimeRange*,ContentUpdateScopes) noexcept override {
+        ++musicalContextRevision;
+    }
     AudioSource* doCreateAudioSource(Document* document,ARAAudioSourceHostRef ref) noexcept override {
         return new Source(document,ref);
     }
