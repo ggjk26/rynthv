@@ -195,12 +195,13 @@ fn median(mut values: Vec<f32>) -> Option<f32> {
 }
 
 // Segment each voiced island with a sustained, internally stable pitch change.
-// A 100 ms minimum evidence window suppresses oscillatory vibrato boundaries;
+// A 160 ms minimum evidence window suppresses oscillatory vibrato boundaries;
 // short notes are still kept when separated by a real unvoiced interval.
 fn stable_segment(frames:&[Option<f32>], min_frames:usize,time:&TimeAxis,duration:f64)->Vec<MidiNote>{
     let mut notes=Vec::new();
     let mut i=0;
-    let hold=min_frames.clamp(10,16);
+    let hold=min_frames.clamp(16,24);
+    let fast_hold=min_frames.clamp(3,16);
     while i<frames.len(){
         if frames[i].is_none(){i+=1;continue;}
         let island=i;
@@ -208,15 +209,25 @@ fn stable_segment(frames:&[Option<f32>], min_frames:usize,time:&TimeAxis,duratio
         let end=i;
         let mut start=island;
         while start<end {
-            let initial_end=(start+hold).min(end);
+            let initial_end=(start+fast_hold).min(end);
             let center=median(frames[start..initial_end].iter().flatten().copied().collect()).unwrap();
             let mut boundary=end;
             let mut j=(start+min_frames).min(end);
-            while j+hold<=end {
+            while j+fast_hold<=end {
+                // Abrupt, stable transitions are also allowed at the user's
+                // shorter note duration, without accepting smooth vibrato.
+                let before=frames[j-1].unwrap();
+                let after=frames[j].unwrap();
+                if (after-before).abs()>=0.8 && (after-center).abs()>=0.85
+                    && frames[j.saturating_sub(fast_hold).max(start)..j].iter().all(|v|v.is_some_and(|p|(p-before).abs()<=0.35))
+                    && frames[j..j+fast_hold].iter().all(|v|v.is_some_and(|p|(p-after).abs()<=0.35)) {
+                    boundary=j;break;
+                }
+                if j+hold>end { j+=1; continue; }
                 let window=&frames[j..j+hold];
                 let mut values:Vec<_>=window.iter().flatten().copied().collect();
                 values.sort_by(f32::total_cmp);
-                let candidate=values[values.len()/2];
+                let candidate=(values[(values.len()-1)/2]+values[values.len()/2])*0.5;
                 let spread=values[values.len()-1]-values[0];
                 let direction=(candidate-center).signum();
                 if (candidate-center).abs()>=0.85 && spread<=1.1 &&
@@ -354,6 +365,7 @@ fn align(notes: &mut [MidiNote], time: &TimeAxis, labels: &[Label]) -> usize {
     let mut cursor = 0;
     let mut seen = std::collections::BTreeSet::new();
     let mut previous = None;
+    let mut previous_end = 0.0;
     for note in notes {
         let start = time.seconds_at(note.onset);
         let end = time.seconds_at(note.onset + note.duration);
@@ -367,10 +379,11 @@ fn align(notes: &mut [MidiNote], time: &TimeAxis, labels: &[Label]) -> usize {
             if amount > overlap { overlap = amount; best = Some(j); }
         }
         if let Some(j) = best {
-            note.lyrics = Some(if previous == Some(j) { "-".into() } else { labels[j].text.trim().into() });
+            note.lyrics = Some(if previous == Some(j) && start-previous_end <= 0.12 { "-".into() } else { labels[j].text.trim().into() });
             seen.insert(j);
         }
         previous = best;
+        previous_end = end;
     }
     seen.len()
 }
@@ -430,10 +443,22 @@ mod tests {
     }
     #[test]
     fn vibrato_does_not_create_extra_notes() {
-        let frames:Vec<_>=(0..100).map(|i|Some(60.0+1.1*(i as f32*std::f32::consts::TAU/20.0).sin())).collect();
-        let notes=stable_segment(&frames,8,&TimeAxis::default(),1.0);
-        assert_eq!(notes.len(),1);
-        assert_eq!(notes[0].pitch,60);
+        for period in [14.0,18.0,20.0,24.0,26.0] {
+            for phase in [0.0,0.5,1.5,3.0] {
+                let frames:Vec<_>=(0..100).map(|i|Some(60.0+1.1*(i as f32*std::f32::consts::TAU/period+phase).sin())).collect();
+                let notes=stable_segment(&frames,8,&TimeAxis::default(),1.0);
+                assert_eq!(notes.len(),1,"period {period}, phase {phase}");
+                assert_eq!(notes[0].pitch,60);
+            }
+        }
+    }
+    #[test]
+    fn abrupt_short_notes_are_preserved() {
+        let mut frames=vec![Some(60.0);8];
+        frames.extend([Some(64.0);8]);
+        frames.extend([Some(62.0);8]);
+        let notes=stable_segment(&frames,8,&TimeAxis::default(),0.24);
+        assert_eq!(notes.iter().map(|n|n.pitch).collect::<Vec<_>>(),vec![60,64,62]);
     }
     #[test]
     fn stable_semitone_and_rest_are_preserved() {
