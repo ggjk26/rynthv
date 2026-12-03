@@ -449,10 +449,9 @@ public:
         if(source.empty()){session->setMessage(L"Legacy ARA state: select a source and reopen the project.");return kResultOk;}
         if(auto* doc=araExtension.getDocumentController<rynthv::ara::Controller>()){
             std::lock_guard<std::recursive_mutex> lock(doc->graph);
-            if(doc->archiveRestored){
-                if(embedded.empty())return kResultOk;
-                auto saved=session->snapshot();if(!saved.sourceId.empty())source=saved.sourceId;
-            }
+            // The full-document archive already restored the score and
+            // remapped source identity. Companion state is redundant.
+            if(doc->archiveRestored)return kResultOk;
         }
 #endif
         if(!embedded.empty()){
