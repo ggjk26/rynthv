@@ -29,6 +29,8 @@ target_compile_options(RynthV PRIVATE /utf-8)
 enable_testing()
 add_executable(rynthv-timeline-tests timeline_test.cpp)
 add_test(NAME rynthv-timeline-tests COMMAND rynthv-timeline-tests)
+add_executable(rynthv-render-session-tests render_session_test.cpp)
+add_test(NAME rynthv-render-session-tests COMMAND rynthv-render-session-tests)
 
 # ARA preview has a different component UID and binary. Keep it opt-in
 # until ARA host round-trip, shared-role state and archive tests pass.
