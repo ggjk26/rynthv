@@ -31,7 +31,8 @@ fn main() -> eframe::Result {
         }
     }
     if let Some(root)=daw_root.as_ref() {
-        path=Some(root.join("project.rvp")).filter(|path|path.is_file());
+        let snapshot=root.join("project.rvp");
+        if snapshot.is_file() {path=Some(snapshot);}
     }
     let (preferences, preferences_error) = rynthv::platform::config_directory()
         .map(|directory| Preferences::startup(&directory.join("preferences.json")))
