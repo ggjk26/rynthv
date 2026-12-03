@@ -30,6 +30,10 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual([x["text"] for x in labels], ["你", "好"])
         self.assertAlmostEqual(labels[1]["start"], 0.3)
 
+    def test_direct_aligner_result(self):
+        result = SimpleNamespace(items=[SimpleNamespace(text="歌",start_time=0.1,end_time=0.5)])
+        self.assertEqual(intervals(result),[dict(start=0.1,end=0.5,text="歌")])
+
     def test_archive_rejects_traversal(self):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d)

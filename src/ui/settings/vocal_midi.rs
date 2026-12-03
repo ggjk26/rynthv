@@ -9,6 +9,7 @@ pub struct Tool {
     models: models::Manager,
     audio: Option<PathBuf>,
     labels: Option<PathBuf>,
+    known_text: String,
     options: Options,
     job: Option<(Receiver<Result<MidiFile,String>>, Arc<AtomicBool>)>,
     result: Option<MidiFile>,
@@ -41,6 +42,8 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     }
     let busy = tool.job.is_some();
     let before = app.preferences.vocal_midi_qwen.clone();
+    // ROSVOT is retained on disk but intentionally paused.
+    app.preferences.vocal_midi_qwen.rosvot = false;
     models::show(&mut tool.models, &mut app.preferences.vocal_midi_qwen, lang, ui, busy);
     if before != app.preferences.vocal_midi_qwen { tool.result = None; }
     let qwen = app.preferences.vocal_midi_qwen.clone();
@@ -53,6 +56,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             if let Some(path) = rfd::FileDialog::new().add_filter("Audio", &["wav","mp3","flac","ogg","aiff","aif"]).pick_file() {
                 tool.audio = Some(path);
                 tool.labels = None;
+                tool.known_text.clear();
                 tool.result = None;
                 tool.error = None;
             }
@@ -71,15 +75,22 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         });
         if let Some(path) = &tool.labels { ui.label(path.display().to_string()); }
         ui.weak(r#"[{"start":0.12,"end":0.42,"text":"la"}]"#);
-        let mut changed = false;
+        ui.add_enabled_ui(qwen.enabled && tool.labels.is_none(),|ui|{
+            ui.label(t("已知歌词（可选，直接强制对齐）","Known lyrics (optional, force alignment)","既知の歌詞（任意、強制アラインメント）"));
+            ui.weak(t("填写正确歌词并指定语言，跳过 ASR；限 280 秒。","Enter correct lyrics and select a language to bypass ASR; up to 280 seconds.","正しい歌詞と言語を指定すると ASR を省略。最大280秒。"));
+            if ui.add(TextEdit::multiline(&mut tool.known_text).desired_rows(4).desired_width(f32::INFINITY)).changed(){tool.result=None;}
+        });
+        let known=qwen.enabled && tool.labels.is_none() && !tool.known_text.trim().is_empty();
+        let mut changed = ui.checkbox(&mut tool.options.stabilize,t("稳定音高与歌词边界（推荐）","Stabilize pitch and lyric boundaries (recommended)","音高と歌詞境界を安定化（推奨）")).changed();
         changed |= ui.add(Slider::new(&mut tool.options.bpm,30.0..=300.0).step_by(1.0).text("BPM")).changed();
         changed |= ui.add(Slider::new(&mut tool.options.min_ms,30..=500).suffix(" ms").text(t("最短音符","Minimum note","最短ノート"))).changed();
         changed |= ui.add(Slider::new(&mut tool.options.confidence,0.5..=0.99).step_by(0.01).text(t("周期性阈值","Periodicity threshold","周期性しきい値"))).changed();
         if changed { tool.result = None; }
-        if ui.add_enabled(tool.audio.is_some() && qwen.pipeline_ready(tool.labels.is_some()), Button::new(t("开始识别","Transcribe","解析開始"))).clicked() {
+        if ui.add_enabled(tool.audio.is_some() && qwen.pipeline_ready(tool.labels.is_some(),known), Button::new(t("开始识别","Transcribe","解析開始"))).clicked() {
             if let Some(path) = tool.audio.clone() {
                 let labels = tool.labels.clone();
                 let options = tool.options;
+                let known_text=known.then(||tool.known_text.clone());
                 let qwen = qwen.clone();
                 let (tx,rx) = mpsc::channel();
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -88,7 +99,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                 tool.result = None;
                 tool.error = None;
                 match std::thread::Builder::new().name("vocal-midi".into()).spawn(move || {
-                    let result = vocal_midi::qwen::transcribe(&qwen,&path,labels.as_deref(),options,&worker_cancel);
+                    let result = vocal_midi::qwen::transcribe(&qwen,&path,labels.as_deref(),known_text.as_deref(),options,&worker_cancel);
                     let result = if worker_cancel.load(Ordering::Relaxed) { Err("Cancelled".into()) } else { result };
                     let _ = tx.send(result);
                     ctx.request_repaint();
@@ -99,7 +110,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             }
         }
     });
-    if !qwen.pipeline_ready(tool.labels.is_some()) {
+    if !qwen.pipeline_ready(tool.labels.is_some(),qwen.enabled && tool.labels.is_none() && !tool.known_text.trim().is_empty()) {
         ui.weak(t("请先配置 Python 并下载已启用的模型，或关闭对应模型。","Configure Python and models first, or disable Qwen for pitch-only mode.","Python とモデルを設定するか、Qwen を無効にしてください。"));
     }
     if let Some((_, cancel)) = &tool.job {
@@ -115,6 +126,20 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     if let Some(file) = &tool.result {
         ui.separator();
         ui.label(format!("{}: {}",t("识别音符","Detected notes","検出ノート"),file.tracks[0].notes.len()));
+        let notes=&file.tracks[0].notes;
+        let labeled=notes.iter().filter(|n|n.lyrics.is_some()).count();
+        ui.label(format!("{}: {labeled}/{}",t("含歌词或延音的音符","Notes with lyrics or melisma","歌詞・メリスマ付きノート"),notes.len()));
+        CollapsingHeader::new(t("识别结果预览","Transcription preview","認識結果プレビュー")).show(ui,|ui|{
+            ScrollArea::vertical().id_salt("vocal-result-notes").max_height(220.0).show_rows(ui,20.0,notes.len(),|ui,range|{
+                for i in range{
+                    let n=&notes[i];
+                    ui.horizontal(|ui|{
+                        ui.monospace(format!("{:7.2}s  {:5.0}ms  MIDI {:3}",file.time.seconds_at(n.onset),(file.time.seconds_at(n.onset+n.duration)-file.time.seconds_at(n.onset))*1000.0,n.pitch));
+                        ui.label(n.lyrics.as_deref().unwrap_or("—"));
+                    });
+                }
+            });
+        });
         for warning in &file.warnings { ui.weak(warning); }
         if ui.button(t("导出 MIDI…","Export MIDI…","MIDI を保存…")).clicked() {
             if let Some(mut path) = rfd::FileDialog::new().add_filter("MIDI",&["mid"]).set_file_name("vocal.mid").save_file() {

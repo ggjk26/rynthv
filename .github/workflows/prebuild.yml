@@ -57,6 +57,11 @@ jobs:
         run: cargo build --release --locked --bins
       - name: Run tests
         run: cargo test --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test vocal transcription worker helpers
+        run: python -m unittest discover -s src/synthesis/vocal_midi -p test_worker.py
       - name: Build and validate VST3 instrument
         if: runner.os == 'Windows'
         shell: pwsh

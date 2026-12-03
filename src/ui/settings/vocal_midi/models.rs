@@ -47,6 +47,10 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
     ui.separator();
     ui.heading(t("模型与运行环境","Models and runtime","モデルと実行環境"));
     ui.add_enabled_ui(!busy && !transcription_busy,|ui| {
+        if ui.button(t("精度优先：Qwen 1.7B + RMVPE","Accuracy preset: Qwen 1.7B + RMVPE","精度優先：Qwen 1.7B + RMVPE")).clicked(){
+            config.enabled=true;config.asr=0;config.rmvpe=true;config.rosvot=false;
+            config.rmvpe_threshold=0.03;
+        }
         ui.checkbox(&mut config.enabled,t("使用 Qwen 自动识别歌词","Automatically recognize lyrics with Qwen","Qwen で歌詞を自動認識"));
         ui.weak(t("建议使用独立 Python 3.12 环境，预装对应 CPU/CUDA 版 PyTorch。不会修改歌声合成环境。","Use a dedicated Python 3.12 environment with CPU/CUDA PyTorch installed. Keep it separate from synthesis.","合成環境とは別の Python 3.12 環境に CPU/CUDA PyTorch を導入してください。"));
         ui.horizontal(|ui| {
@@ -65,7 +69,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
             for (id,label) in [("auto",t("自动","Auto","自動")),("cuda","CUDA"),("cpu","CPU")] { ui.selectable_value(&mut config.device,id.into(),label); }
         });
         ComboBox::from_id_salt("qwen-language").selected_text(&config.language).show_ui(ui,|ui| {
-            for id in ["auto","Chinese","English","Japanese","Korean","Spanish","French","German","Russian","Italian","Portuguese"] { ui.selectable_value(&mut config.language,id.into(),id); }
+            for id in ["auto","Chinese","Cantonese","English","Japanese","Korean","Spanish","French","German","Russian","Italian","Portuguese"] { ui.selectable_value(&mut config.language,id.into(),id); }
         });
         ui.separator();
         ui.label(t("模型保存目录（Hugging Face 官方仓库）","Model storage (official Hugging Face repositories)","モデル保存先（公式 Hugging Face リポジトリ）"));
@@ -119,33 +123,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
             });
         });
         if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("检测分离及音高环境","Check separation and pitch environment","分離・音高環境の確認"))).clicked() { manager.start(config,Action::ProbeExtra,ui.ctx()); }
-        ui.group(|ui| {
-            ui.strong("ROSVOT (experimental / 実験的)");
-            ui.checkbox(&mut config.rosvot,t("使用 ROSVOT 音符识别（替代 YIN / RMVPE）","Use ROSVOT note transcription (replaces YIN / RMVPE)","ROSVOT ノート解析（YIN / RMVPE の代替）"));
-            ui.weak(t("可下载官方源码和权重；需自行准备独立 Python 3.9 + CUDA 环境。","Source and weights can be downloaded; prepare a separate Python 3.9 + CUDA environment.","ソースと重みは取得可能。独立した Python 3.9 + CUDA 環境が必要です。"));
-            ui.hyperlink_to(t("官方安装与权重下载说明","Upstream setup and checkpoint download","公式導入・重み取得手順"),"https://github.com/RickyL-2000/ROSVOT#model-weights");
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(t("选择 ROSVOT 目录…","Choose ROSVOT folder…","ROSVOT フォルダー…")).clicked() {
-                    if let Some(p)=rfd::FileDialog::new().pick_folder(){config.rosvot_root=p;}
-                }
-                if ui.button(t("选择独立 Python…","Choose separate Python…","別の Python を選択…")).clicked(){
-                    if let Some(p)=rfd::FileDialog::new().pick_file(){config.rosvot_python=p;}
-                }
-            });
-            if let Ok(path)=config.rosvot_path(){ui.weak(path.display().to_string());}
-            let rosvot_python_ok=config.rosvot_config().python_path().is_ok();
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(rosvot_python_ok && !manager.busy(),Button::new(t("下载官方源码","Download upstream source","公式ソース取得"))).clicked(){manager.start(config,Action::RosvotSource,ui.ctx());}
-                if ui.add_enabled(rosvot_python_ok && !manager.busy(),Button::new(t("安装下载助手","Install download helper","取得ツール導入"))).clicked(){manager.start(config,Action::RosvotHelper,ui.ctx());}
-                if ui.add_enabled(rosvot_python_ok && !manager.busy(),Button::new(t("下载官方权重","Download official weights","公式重み取得"))).clicked(){manager.start(config,Action::RosvotWeights,ui.ctx());}
-                if ui.add_enabled(rosvot_python_ok && !manager.busy(),Button::new(t("检测 ROSVOT 环境","Check ROSVOT environment","ROSVOT 環境確認"))).clicked(){manager.start(config,Action::RosvotProbe,ui.ctx());}
-                if ui.button(t("默认路径","Default path","既定パス")).clicked(){config.rosvot_root=PathBuf::new();}
-            });
-            ui.weak(t("ROSVOT 单次最多 150 秒；更长音频请选择 RMVPE 或分段。","ROSVOT: up to 150 seconds per file; use RMVPE or split longer audio.","ROSVOT は最大150秒。長い音声は RMVPE または分割を使用してください。"));
-            ui.weak(config.rosvot_python.display().to_string());
-            ui.label(if config.rosvot_present(){t("基础文件存在","Basic files present","基本ファイルあり")}else{t("未配置 / 缺少文件","Not configured / missing files","未設定・ファイル不足")});
-            ui.add(Slider::new(&mut config.rosvot_threshold,0.1..=0.99).step_by(0.01).text(t("音符边界阈值","Note boundary threshold","ノート境界しきい値")));
-        });
+        ui.weak(t("ROSVOT 暂停开发；当前专注 Qwen + RMVPE。","ROSVOT paused; focus on Qwen + RMVPE.","ROSVOT は休止中。Qwen + RMVPE を優先。"));
         ui.separator();
         config.asr = config.selected();
         ui.radio_value(&mut config.asr,0,"Qwen3-ASR-1.7B");

@@ -14,9 +14,10 @@ pub struct Options {
     pub bpm: f64,
     pub min_ms: u32,
     pub confidence: f32,
+    pub stabilize: bool,
 }
 impl Default for Options {
-    fn default() -> Self { Self { bpm: 120.0, min_ms: 80, confidence: 0.8 } }
+    fn default() -> Self { Self { bpm: 120.0, min_ms: 80, confidence: 0.8, stabilize: true } }
 }
 
 #[derive(Deserialize)]
@@ -94,6 +95,8 @@ pub(super) fn from_external_midi(path: &Path, midi: &Path, labels: Option<&Path>
 
 fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool) -> Result<MidiFile,String> {
     if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
+    let mut frames = frames;
+    if options.stabilize { repair_octaves(&mut frames); }
     // Ignore isolated octave/pitch spikes but preserve unvoiced frames.
     let mut smooth = frames.clone();
     for i in 2..frames.len().saturating_sub(2) {
@@ -118,12 +121,21 @@ fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&
     }
     let mut time = TimeAxis::default();
     time.tempo[0].bpm = options.bpm;
-    let mut notes = segment(&smooth, options.min_ms.div_ceil(10) as usize, &time, duration);
+    let min_frames = options.min_ms.div_ceil(10) as usize;
+    let mut notes = if options.stabilize {
+        stable_segment(&smooth,min_frames,&time,duration)
+    } else { segment(&smooth,min_frames,&time,duration) };
     if notes.is_empty() { return Err("No stable pitched notes detected; try a lower confidence or minimum duration".into()); }
     let mut warnings = Vec::new();
     if let Some(path) = labels {
         let labels = read_labels(path)?;
         let matched = align_with_boundaries(&mut notes, &time, &labels, options.min_ms);
+        if options.stabilize {
+            // Recover a local pitch after a lyric boundary splits a long note.
+            // Extend a labeled onset into nearby unvoiced consonants, but never
+            // cross another note or generate a note from text alone.
+            refine_labeled_notes(&mut notes,&smooth,&time,&labels,duration);
+        }
         if matched < labels.len() { warnings.push(format!("{} timed lyric entries could not be assigned to distinct notes", labels.len()-matched)); }
     }
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Vocal transcription".into());
@@ -154,6 +166,104 @@ fn pitch(frame: &[f32], peak: f32, confidence: f32) -> Option<f32> {
     } else { lag as f32 };
     let key = 69.0 + 12.0 * (RATE as f32 / refined / 440.0).log2();
     (0.0..=127.0).contains(&key).then_some(key)
+}
+
+// Repair only brief, octave-sized excursions enclosed by matching pitches.
+// A sustained octave change or a new phrase is never folded into another octave.
+fn repair_octaves(frames: &mut [Option<f32>]) {
+    let source=frames.to_vec();
+    let mut i=1;
+    while i+1<source.len() {
+        let (Some(left),Some(v))=(source[i-1],source[i]) else {i+=1;continue};
+        let jump=v-left;
+        let octave=(jump/12.0).round()*12.0;
+        if octave.abs()<12.0 || (jump-octave).abs()>1.0 {i+=1;continue}
+        let mut end=i;
+        while end<source.len() && end-i<12 && source[end].is_some_and(|x|(x-left-octave).abs()<1.5) {end+=1;}
+        if end>i && end-i<=10 && end<source.len() && source[end].is_some_and(|x|(x-left).abs()<1.0)
+            && i>=3 && source[i-3..i].iter().all(|x|x.is_some_and(|p|(p-left).abs()<1.2))
+            && end+3<=source.len() && source[end..end+3].iter().all(|x|x.is_some_and(|p|(p-left).abs()<1.2)) {
+            for p in frames[i..end].iter_mut().flatten(){*p-=octave;}
+        }
+        i=end.max(i+1);
+    }
+}
+fn median(mut values: Vec<f32>) -> Option<f32> {
+    if values.is_empty(){return None;}
+    values.sort_by(f32::total_cmp);
+    Some((values[(values.len()-1)/2]+values[values.len()/2])*0.5)
+}
+
+// Segment each voiced island with a sustained, internally stable pitch change.
+// A 100 ms minimum evidence window suppresses oscillatory vibrato boundaries;
+// short notes are still kept when separated by a real unvoiced interval.
+fn stable_segment(frames:&[Option<f32>], min_frames:usize,time:&TimeAxis,duration:f64)->Vec<MidiNote>{
+    let mut notes=Vec::new();
+    let mut i=0;
+    let hold=min_frames.clamp(10,16);
+    while i<frames.len(){
+        if frames[i].is_none(){i+=1;continue;}
+        let island=i;
+        while i<frames.len() && frames[i].is_some(){i+=1;}
+        let end=i;
+        let mut start=island;
+        while start<end {
+            let initial_end=(start+hold).min(end);
+            let center=median(frames[start..initial_end].iter().flatten().copied().collect()).unwrap();
+            let mut boundary=end;
+            let mut j=(start+min_frames).min(end);
+            while j+hold<=end {
+                let window=&frames[j..j+hold];
+                let mut values:Vec<_>=window.iter().flatten().copied().collect();
+                values.sort_by(f32::total_cmp);
+                let candidate=values[values.len()/2];
+                let spread=values[values.len()-1]-values[0];
+                let direction=(candidate-center).signum();
+                if (candidate-center).abs()>=0.85 && spread<=1.1 &&
+                    values.iter().filter(|&&p|(p-center)*direction>=0.55).count()*5>=hold*4 {
+                    // Refine a slow transition to its halfway crossing without
+                    // stealing the previous note's minimum duration.
+                    let halfway=(candidate+center)*0.5;
+                    let lo=j.saturating_sub(hold/2).max(start+min_frames);
+                    boundary=(lo..=j).find(|&k|frames[k].is_some_and(|p|(p-halfway)*direction>=0.0)).unwrap_or(j);
+                    break;
+                }
+                j+=1;
+            }
+            if boundary-start<min_frames{break;}
+            let pitch=median(frames[start..boundary].iter().flatten().copied().collect()).unwrap().round() as i32;
+            let onset=time.position_at(start as f64*0.01);
+            let finish=time.position_at((boundary as f64*0.01).min(duration));
+            if finish>onset{notes.push(MidiNote{onset,duration:finish-onset,pitch,lyrics:None});}
+            start=boundary;
+        }
+    }
+    notes
+}
+
+fn refine_labeled_notes(notes:&mut [MidiNote], frames:&[Option<f32>], time:&TimeAxis, labels:&[Label], duration:f64){
+    let mut cursor=0;
+    let mut previous_end=0;
+    for note in notes{
+        let start=time.seconds_at(note.onset);
+        let end=time.seconds_at(note.onset+note.duration);
+        let a=((start*100.0).round() as usize).min(frames.len());
+        let b=((end*100.0).round() as usize).min(frames.len());
+        if b>a {
+            if let Some(p)=median(frames[a..b].iter().flatten().copied().collect()){note.pitch=p.round().clamp(0.0,127.0) as i32;}
+        }
+        while cursor<labels.len() && labels[cursor].end<=start{cursor+=1;}
+        if let Some(lyric)=note.lyrics.as_deref().filter(|s|*s!="-"){
+            if let Some(label)=labels[cursor..].iter().take_while(|l|l.start<end).filter(|l|l.text.trim()==lyric)
+                .max_by(|a,b|(a.end.min(end)-a.start.max(start)).total_cmp(&(b.end.min(end)-b.start.max(start)))) {
+                if label.start<start && start-label.start<=0.08 {
+                    let new=time.position_at(label.start.max(0.0).min(duration)).max(previous_end);
+                    if new<note.onset{note.duration+=note.onset-new;note.onset=new;}
+                }
+            }
+        }
+        previous_end=note.onset+note.duration;
+    }
 }
 
 fn segment(frames: &[Option<f32>], min_frames: usize, time: &TimeAxis, duration: f64) -> Vec<MidiNote> {
@@ -309,6 +419,28 @@ pub fn export(file: &MidiFile, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn octave_repair_preserves_real_leaps() {
+        let mut frames=vec![Some(60.0);20];
+        frames.extend([Some(72.0);6]);frames.extend([Some(60.0);20]);
+        frames.extend([Some(72.0);25]);
+        repair_octaves(&mut frames);
+        assert!(frames[20..26].iter().all(|p|*p==Some(60.0)));
+        assert!(frames[46..].iter().all(|p|*p==Some(72.0)));
+    }
+    #[test]
+    fn vibrato_does_not_create_extra_notes() {
+        let frames:Vec<_>=(0..100).map(|i|Some(60.0+1.1*(i as f32*std::f32::consts::TAU/20.0).sin())).collect();
+        let notes=stable_segment(&frames,8,&TimeAxis::default(),1.0);
+        assert_eq!(notes.len(),1);
+        assert_eq!(notes[0].pitch,60);
+    }
+    #[test]
+    fn stable_semitone_and_rest_are_preserved() {
+        let mut frames=vec![Some(60.0);24];frames.extend([Some(61.0);24]);frames.extend([None;10]);frames.extend([Some(64.0);8]);
+        let notes=stable_segment(&frames,8,&TimeAxis::default(),0.66);
+        assert_eq!(notes.iter().map(|n|n.pitch).collect::<Vec<_>>(),vec![60,61,64]);
+    }
     #[test]
     fn repeated_pitch_is_split_by_distinct_lyrics() {
         let time=TimeAxis::default();

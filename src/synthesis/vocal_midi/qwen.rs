@@ -69,8 +69,9 @@ impl Config {
             && self.rosvot_config().python_path().is_ok()
     }
     pub fn rosvot_config(&self) -> Self { let mut c = self.clone(); c.python = self.rosvot_python.clone(); c }
-    pub fn pipeline_ready(&self, external_labels: bool) -> bool {
-        (!self.enabled || external_labels || self.ready())
+    pub fn pipeline_ready(&self, external_labels: bool, known_text: bool) -> bool {
+        (!known_text || (self.enabled && self.python_path().is_ok() && self.language != "auto" && self.model(2).is_ok_and(|p| model_files_present(&p))))
+            && (!self.enabled || external_labels || known_text || self.ready())
             && (!self.separation || (self.python_path().is_ok() && self.demucs_present()))
             && (if self.rosvot { self.rosvot_present() } else { !self.rmvpe || (self.python_path().is_ok() && self.rmvpe_present()) })
     }
@@ -174,8 +175,8 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
     }
 }
 
-pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, options: super::Options, cancel: &AtomicBool) -> Result<crate::midi::MidiFile,String> {
-    if !config.pipeline_ready(external_labels.is_some()) { return Err("Configure and download the enabled models first.".into()); }
+pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, known_text: Option<&str>, options: super::Options, cancel: &AtomicBool) -> Result<crate::midi::MidiFile,String> {
+    if !config.pipeline_ready(external_labels.is_some(),known_text.is_some()) { return Err("Configure and download the enabled models first.".into()); }
     if let Some(path) = external_labels { super::read_labels(path)?; }
     if !config.separation && !config.rmvpe && !config.rosvot && (!config.enabled || external_labels.is_some()) {
         return super::transcribe(path,external_labels,options,cancel);
@@ -195,7 +196,14 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         vocals
     } else { source };
     let output = scratch.0.join("labels.json");
-    let labels = if config.enabled && external_labels.is_none() {
+    let labels = if let Some(text)=known_text.filter(|_|external_labels.is_none()) {
+        if duration>280.0 {return Err("Known-lyrics alignment supports up to 280 seconds; split longer recordings.".into());}
+        if text.trim().is_empty() || text.len()>65536 {return Err("Known lyrics must contain 1–65536 UTF-8 bytes.".into());}
+        let transcript=scratch.0.join("lyrics.txt");
+        fs::write(&transcript,text).map_err(|e|e.to_string())?;
+        run(config,&[arg("align_text"),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),transcript.into_os_string(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language)],cancel,Duration::from_secs(3600))?;
+        Some(output.as_path())
+    } else if config.enabled && external_labels.is_none() {
         run(config,&[arg("transcribe"),config.model(config.selected())?.into_os_string(),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language)],cancel,Duration::from_secs(3600))?;
         Some(output.as_path())
     } else { external_labels };

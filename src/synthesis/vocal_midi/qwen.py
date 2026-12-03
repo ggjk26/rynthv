@@ -50,7 +50,7 @@ def download(name, destination):
     print("Downloaded:", path)
 
 def intervals(result):
-    stamps = result.time_stamps
+    stamps = getattr(result, "time_stamps", result)
     if stamps is None:
         raise RuntimeError("Qwen returned no timestamps")
     items = getattr(stamps, "items", stamps)
@@ -98,6 +98,30 @@ def transcribe(asr, aligner, audio, output, device, language):
         raise RuntimeError("No timed lyrics detected. Use pitch-only mode or external JSON.")
     pathlib.Path(output).write_text(json.dumps(labels, ensure_ascii=False), encoding="utf-8")
     print("Language:", result.language, "| Timed entries:", len(labels))
+
+def align_text(aligner, audio, transcript, output, device, language):
+    if language == "auto":
+        raise ValueError("Select the lyrics language for known-text alignment")
+    if not pathlib.Path(aligner).is_dir():
+        raise FileNotFoundError(aligner)
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    from qwen_asr import Qwen3ForcedAligner
+    import soundfile as sf
+    if sf.info(audio).duration > 280:
+        raise ValueError("Known-text alignment supports up to 280 seconds per file")
+    text = pathlib.Path(transcript).read_text(encoding="utf-8").strip()
+    if not text:
+        raise ValueError("Empty lyrics")
+    torch, target, dtype = device_info(device)
+    model = Qwen3ForcedAligner.from_pretrained(aligner, dtype=dtype, device_map=target)
+    with torch.inference_mode():
+        result = model.align(audio=audio, text=text, language=language)[0]
+    labels = intervals(result)
+    if not labels:
+        raise RuntimeError("No timed lyrics returned")
+    pathlib.Path(output).write_text(json.dumps(labels, ensure_ascii=False), encoding="utf-8")
+    print("Aligned entries:", len(labels))
 
 def install_extra(name):
     import subprocess
@@ -210,13 +234,18 @@ def rmvpe_pitch(path, audio, output, device, threshold):
     mono = resample_poly(mono, 16000 // g, rate // g).astype(np.float32)
     count = (len(mono) + 159) // 160
     frames = [None] * count
+    # An energy floor rejects silence/near-silence even if the neural model
+    # produces spurious high-confidence F0. Do not gate normal quiet singing.
+    padded = np.pad(mono, (160, 160))
+    energy = np.array([np.sqrt(np.mean(padded[i*160:i*160+320]**2)) for i in range(count)])
+    floor = max(1e-6, float(np.percentile(energy, 95)) * 0.002) if count else 1e-6
     for start in range(0, count, 3000):
         end = min(count, start + 3000)
         left, right = max(0, start - 100), min(count, end + 100)
         t, f, c, _ = model.predict(audio=mono[left*160:right*160], sr=16000)
         for time, frequency, confidence in zip(t, f, c):
             index = left + round(float(time) * 100)
-            if start <= index < end and np.isfinite(frequency) and frequency > 0 and confidence >= float(threshold):
+            if start <= index < end and energy[index] >= floor and np.isfinite(frequency) and 40 <= frequency <= 2000 and np.isfinite(confidence) and confidence >= float(threshold):
                 frames[index] = float(frequency)
     pathlib.Path(output).write_text(json.dumps(frames, allow_nan=False), encoding="utf-8")
     print("RMVPE provider:", actual, "| Frames:", count)
@@ -395,6 +424,8 @@ def main():
         download(*args)
     elif action == "transcribe":
         transcribe(*args)
+    elif action == "align_text":
+        align_text(*args)
     elif action == "install_extra":
         install_extra(*args)
     elif action == "download_demucs":
