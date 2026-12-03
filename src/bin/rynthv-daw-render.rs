@@ -4,7 +4,7 @@
 use rynthv::{storage, synthesis::{
     audio::{ChannelLayout, RenderedAudio, save_wav},
     engine, plan::Planner, score::{LyricFrontend, SAMPLE_RATE, prepare_owner, validate_voice},
-    settings::SynthesisSettings, voice::{VoiceInventory, session_identity},
+    settings::SynthesisSettings, tuning::{self, Tuning}, voice::{VoiceInventory, session_identity},
 }};
 use std::{path::PathBuf, process::ExitCode};
 
@@ -34,6 +34,18 @@ fn run() -> Result<(), String> {
     if !output.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) {
         return Err("Output must be WAV".into());
     }
+    // Share the editor's saved inference selection; environment overrides still win.
+    if let Some(root) = std::env::var_os("LOCALAPPDATA") {
+        if let Ok(data) = std::fs::read(PathBuf::from(root).join("RynthV").join("preferences.json")) {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) {
+                if let Some(tuning_value) = value.get("tuning") {
+                    if let Ok(config) = serde_json::from_value::<Tuning>(tuning_value.clone()) {
+                        tuning::configure(&config);
+                    }
+                }
+            }
+        }
+    }
     let settings = SynthesisSettings::load()?.0;
     let resources = settings.voice_resources();
     let voice_path = match voice { Some(path) => path, None => settings.selected_directory(&resources)? };
@@ -55,11 +67,15 @@ fn run() -> Result<(), String> {
     for request in plan.requests.values() {
         if plan.output_controls.get(&request.owner).is_some_and(|x| x.reference_muted) { continue; }
         validate_voice(&request.input,&config.name,&config.version,&inventory.database_id).map_err(|e| e.to_string())?;
+        for n in &request.input.notes {
+            let end = request.input.tempo.seconds_at(rynthv::synthesis::plan::GlobalBlick(n.onset.0.saturating_add(n.duration).saturating_add(request.input.content_offset.0)));
+            if !end.is_finite() || end > 600.0 {
+                return Err("DAW bridge supports up to 600 seconds of rendered timeline".into());
+            }
+        }
         let phrase = prepare_owner(&request.input,&frontend,voice.model("duration").map_err(|e| e.to_string())?,voice.family)
             .map_err(|e| e.to_string())?;
-        if phrase.visible_end_seconds.unwrap_or_else(|| request.input.tempo.seconds_at(request.input.notes.last().map(|n|
-            rynthv::synthesis::plan::GlobalBlick(n.onset.0.saturating_add(n.duration).saturating_add(request.input.content_offset.0)))
-            .unwrap_or(request.input.visible_begin))) > 600.0 {
+        if phrase.visible_end_seconds.is_some_and(|end| !end.is_finite() || end > 600.0) {
             return Err("DAW bridge supports up to 600 seconds of rendered timeline".into());
         }
         let rendered = engine::synthesize(&voice,identity,&phrase, |_| Ok(())).map_err(|e| e.to_string())?.audio;
