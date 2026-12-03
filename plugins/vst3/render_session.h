@@ -30,7 +30,8 @@ public:
     std::string pcmSource;
     std::wstring status=L"Select an RVP/SVP project.";
     std::atomic<std::uint64_t> generation{0};
-    explicit RenderSession(Render fn):render(fn){}
+    using ErrorText = std::wstring(*)(const char*);
+    explicit RenderSession(Render fn,ErrorText convert=nullptr):render(fn),errorText(convert){}
     ~RenderSession(){stop();}
     RenderSession(const RenderSession&)=delete;
     RenderSession& operator=(const RenderSession&)=delete;
@@ -63,6 +64,7 @@ public:
     void setMessage(std::wstring text){std::lock_guard<std::mutex> lock(jobMutex);status=std::move(text);}
 private:
     Render render;
+    ErrorText errorText;
     std::condition_variable cv;
     bool stopping=false,pending=false;
     std::thread worker;
@@ -89,7 +91,8 @@ private:
                 // UTF-8 conversion is supplied by the Windows bridge; this
                 // generic session also works in the portable regression test.
                 const std::string message=error.what();
-                status.assign(message.begin(),message.end());
+                if(errorText)status=errorText(message.c_str());
+                else status.assign(message.begin(),message.end());
             } catch(...) {
                 std::lock_guard<std::mutex> lock(jobMutex);
                 if(next.generation==generation.load())status=L"Unknown rendering error.";
