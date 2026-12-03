@@ -58,7 +58,14 @@ struct TempDir {
     TempDir() {
         GUID id; if(CoCreateGuid(&id)!=S_OK) throw std::runtime_error("Cannot allocate job ID");
         wchar_t name[40]; StringFromGUID2(id,name,40);
-        path=fs::temp_directory_path()/(std::wstring(L"RynthV-")+name);
+        // Use an ordinary user-owned directory outside AppData virtualization
+        // so the packaged renderer and unpackaged host see the same WAV.
+        PWSTR raw=nullptr;
+        if(FAILED(SHGetKnownFolderPath(FOLDERID_Profile,0,nullptr,&raw))) throw std::runtime_error("Cannot locate user profile");
+        fs::path root(raw);CoTaskMemFree(raw);
+        root/=L".rynthv-daw-cache";
+        fs::create_directories(root);
+        path=root/(std::wstring(L"RynthV-")+name);
         if(!fs::create_directory(path)) throw std::runtime_error("Cannot create render directory");
     }
     ~TempDir(){std::error_code e; fs::remove_all(path,e);}
@@ -278,12 +285,13 @@ public:
     tresult PLUGIN_API getState(IBStream* stream) override {
         if(!stream)return kResultFalse;Job copy;
         {std::lock_guard<std::mutex> lock(jobMutex);copy=job;}
+        auto bytes=[&](void* p,int32 n){int32 written=0;return stream->write(p,n,&written)==kResultOk&&written==n;};
         auto write=[&](const std::wstring& s){
             uint32 n=static_cast<uint32>(s.size());if(n>maxPath)return false;
-            return stream->write(&n,4)==kResultOk&&(!n||stream->write(const_cast<wchar_t*>(s.data()),n*2)==kResultOk);
+            return bytes(&n,4)&&(!n||bytes(const_cast<wchar_t*>(s.data()),n*2));
         };
         uint32 magic=0x31564E52;
-        return stream->write(&magic,4)==kResultOk&&write(copy.project)&&write(copy.voice)?kResultOk:kResultFalse;
+        return bytes(&magic,4)&&write(copy.project)&&write(copy.voice)?kResultOk:kResultFalse;
     }
     tresult PLUGIN_API setState(IBStream* stream) override {
         if(!stream)return kResultFalse;
