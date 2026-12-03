@@ -7,6 +7,9 @@
 #include "pluginterfaces/base/fstrdefs.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "timeline.h"
+#ifdef RYNTHV_WITH_ARA
+#include "ara_bridge.h"
+#endif
 #include <windows.h>
 #include <commdlg.h>
 #include <commctrl.h>
@@ -29,8 +32,23 @@
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 namespace fs = std::filesystem;
+#ifdef RYNTHV_WITH_ARA
+using ARA::IPlugInEntryPoint;
+using ARA::IPlugInEntryPoint2;
+DEF_CLASS_IID (ARA::IMainFactory)
+DEF_CLASS_IID (ARA::IPlugInEntryPoint)
+DEF_CLASS_IID (ARA::IPlugInEntryPoint2)
+namespace rynthv::ara {
+IMPLEMENT_FUNKNOWN_METHODS (MainFactory, ARA::IMainFactory, ARA::IMainFactory::iid)
+}
+#endif
 namespace {
+#ifdef RYNTHV_WITH_ARA
+const FUID kInstrumentId(0xCF5D6151,0x94004DFA,0x8935C31D,0x34031BBE);
+const FUID kAraFactoryId(0x46B91614,0x0B3D45F2,0x8E55A715,0x17BB7A22);
+#else
 const FUID kInstrumentId(0x42B911E7,0xEA3341AC,0xA28BFA01,0x716DBB83);
+#endif
 constexpr unsigned maxPath = 32767;
 constexpr std::size_t maxSamples = 48000ull*600;
 
@@ -161,7 +179,14 @@ public:
     tresult PLUGIN_API removed() override;
 };
 
-class Instrument final : public SingleComponentEffect {
+class Instrument final : public SingleComponentEffect
+#ifdef RYNTHV_WITH_ARA
+    , public IPlugInEntryPoint, public IPlugInEntryPoint2
+#endif
+{
+#ifdef RYNTHV_WITH_ARA
+    ARA::PlugIn::PlugInExtension araExtension;
+#endif
     std::mutex jobMutex, pcmMutex;
     std::condition_variable cv;
     Job job;
@@ -218,7 +243,11 @@ public:
     tresult PLUGIN_API initialize(FUnknown* ctx) override {
         if(SingleComponentEffect::initialize(ctx)!=kResultOk)return kResultFalse;
         addAudioOutput(STR16("Stereo Output"),SpeakerArr::kStereo);
+#ifdef RYNTHV_WITH_ARA
+        addAudioInput(STR16("Stereo Input"),SpeakerArr::kStereo);
+#else
         addEventInput(STR16("MIDI (timeline mode)"),16);
+#endif
         processContextRequirements.needProjectTimeMusic();
         processContextRequirements.needTransportState();
         try {worker=std::thread([this]{work();});} catch(...){return kResultFalse;}
@@ -226,7 +255,12 @@ public:
     }
     tresult PLUGIN_API terminate() override {stop();return SingleComponentEffect::terminate();}
     tresult PLUGIN_API setBusArrangements(SpeakerArrangement* in,int32 ni,SpeakerArrangement* out,int32 no) override {
-        if(ni!=0||no!=1||!out||out[0]!=SpeakerArr::kStereo)return kResultFalse;
+#ifdef RYNTHV_WITH_ARA
+        if(ni!=1||!in||in[0]!=SpeakerArr::kStereo)return kResultFalse;
+#else
+        if(ni!=0)return kResultFalse;
+#endif
+        if(no!=1||!out||out[0]!=SpeakerArr::kStereo)return kResultFalse;
         return SingleComponentEffect::setBusArrangements(in,ni,out,no);
     }
     tresult PLUGIN_API setupProcessing(ProcessSetup& setup) override {
@@ -237,18 +271,61 @@ public:
         return size==kSample32?kResultTrue:kResultFalse;
     }
     tresult PLUGIN_API setProcessing(TBool) override {return kResultOk;}
+#ifdef RYNTHV_WITH_ARA
+    const ARA::ARAFactory* PLUGIN_API getFactory() override {return rynthv::ara::factory();}
+    const ARA::ARAPlugInExtensionInstance* PLUGIN_API bindToDocumentController(ARA::ARADocumentControllerRef) override {return nullptr;}
+    const ARA::ARAPlugInExtensionInstance* PLUGIN_API bindToDocumentControllerWithRoles(
+        ARA::ARADocumentControllerRef doc, ARA::ARAPlugInInstanceRoleFlags known, ARA::ARAPlugInInstanceRoleFlags assigned) override {
+        return araExtension.bindToARA(doc,known,assigned);
+    }
+    OBJ_METHODS(Instrument, SingleComponentEffect)
+    DEFINE_INTERFACES
+        DEF_INTERFACE(IPlugInEntryPoint)
+        DEF_INTERFACE(IPlugInEntryPoint2)
+    END_DEFINE_INTERFACES(SingleComponentEffect)
+    REFCOUNT_METHODS(SingleComponentEffect)
+    void editorOpen(bool open) noexcept {
+        if(auto* view=araExtension.getEditorView())view->setEditorOpen(open);
+    }
+#endif
     tresult PLUGIN_API process(ProcessData& data) override {
         if(data.numOutputs<1||!data.outputs||data.numSamples<=0)return kResultOk;
         auto& bus=data.outputs[0];
         if(data.symbolicSampleSize!=kSample32||!bus.channelBuffers32)return kResultFalse;
         if(bus.numChannels<=0)return kResultOk;
         const auto flags=bus.numChannels>=64?~uint64_t(0):((uint64_t(1)<<bus.numChannels)-1);
+#ifdef RYNTHV_WITH_ARA
+        // Non-playback ARA roles and unbound instances must preserve input.
+        auto* renderer=araExtension.getPlaybackRenderer<rynthv::ara::RegionRenderer>();
+        if(!renderer) {
+            bus.silenceFlags=flags;
+            for(int32 c=0;c<bus.numChannels;++c) {
+                auto* output=bus.channelBuffers32[c];
+                if(!output)continue;
+                const float* input=nullptr;
+                if(data.numInputs>0&&data.inputs&&data.inputs[0].channelBuffers32&&c<data.inputs[0].numChannels)
+                    input=data.inputs[0].channelBuffers32[c];
+                if(input) {
+                    std::memmove(output,input,static_cast<size_t>(data.numSamples)*sizeof(float));
+                    if(!(data.inputs[0].silenceFlags&(uint64_t(1)<<c)))bus.silenceFlags&=~(uint64_t(1)<<c);
+                } else std::fill_n(output,data.numSamples,0.f);
+            }
+            return kResultOk;
+        }
+#endif
         bus.silenceFlags=flags;
         for(int32 c=0;c<bus.numChannels;++c)
             if(bus.channelBuffers32[c])std::fill_n(bus.channelBuffers32[c],data.numSamples,0.f);
         if(!data.processContext||!(data.processContext->state&ProcessContext::kPlaying))return kResultOk;
         // Never wait for model loading, file IO or cache publication.
         std::unique_lock<std::mutex> lock(pcmMutex,std::try_to_lock);
+#ifdef RYNTHV_WITH_ARA
+        const bool audible=renderer->render(bus.channelBuffers32,bus.numChannels,data.numSamples,
+            rate.load(),data.processContext->projectTimeSamples,
+            lock&&!pcm.empty()?pcm.data():nullptr,lock?pcm.size():0);
+        if(audible)bus.silenceFlags=0;
+        return kResultOk;
+#else
         if(!lock||pcm.empty())return kResultOk;
         const double duration=static_cast<double>(pcm.size())/48000.0;
         const rynthv::daw::Region region{0.0,duration,0.0,duration};
@@ -257,6 +334,7 @@ public:
             bus.channelBuffers32,bus.numChannels);
         if(audible)bus.silenceFlags=0;
         return kResultOk;
+#endif
     }
     IPlugView* PLUGIN_API createView(FIDString name) override {
         return name&&!std::strcmp(name,ViewType::kEditor)?new View(this):nullptr;
@@ -337,9 +415,16 @@ tresult View::attached(void* parent,FIDString type) {
     status=label(owner->message().c_str(),16,94,528,72);
     label(L"Timeline-synced cached vocals. Edit in RynthV, save, then Re-render.",16,174,528,32);
     SetTimer(panel,1,300,nullptr);
-    return CPluginView::attached(parent,type);
+    const auto result=CPluginView::attached(parent,type);
+#ifdef RYNTHV_WITH_ARA
+    if(result==kResultOk)owner->editorOpen(true);
+#endif
+    return result;
 }
 tresult View::removed() {
+#ifdef RYNTHV_WITH_ARA
+    if(panel)owner->editorOpen(false);
+#endif
     if(panel){KillTimer(panel,1);RemoveWindowSubclass(panel,callback,1);DestroyWindow(panel);panel=nullptr;status=nullptr;}
     return CPluginView::removed();
 }
@@ -355,6 +440,13 @@ LRESULT CALLBACK View::callback(HWND hwnd,UINT message,WPARAM w,LPARAM l,UINT_PT
 }
 }
 BEGIN_FACTORY("RynthV", "https://github.com/ggjk26/rynthv", "", PFactoryInfo::kUnicode)
+#ifdef RYNTHV_WITH_ARA
+DEF_CLASS2(INLINE_UID_FROM_FUID(kInstrumentId), PClassInfo::kManyInstances,
+    kVstAudioEffectClass, "RynthV ARA2 Preview", 0, "Fx|OnlyARA", "0.1.0", kVstVersionString, Instrument::create)
+DEF_CLASS2(INLINE_UID_FROM_FUID(kAraFactoryId), PClassInfo::kManyInstances,
+    kARAMainFactoryClass, "RynthV ARA2 Preview", 0, "", "0.1.0", kVstVersionString, rynthv::ara::MainFactory::create)
+#else
 DEF_CLASS2(INLINE_UID_FROM_FUID(kInstrumentId), PClassInfo::kManyInstances,
     kVstAudioEffectClass, "RynthV", 0, PlugType::kInstrument, "0.1.0", kVstVersionString, Instrument::create)
+#endif
 END_FACTORY
