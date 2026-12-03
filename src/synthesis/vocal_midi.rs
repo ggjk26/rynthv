@@ -7,6 +7,8 @@ mod syllables;
 mod expression;
 mod timing;
 mod evaluation;
+mod calibration;
+pub use calibration::{CalibrationReport,SegmentationSettings};
 pub use evaluation::{NoteMetrics,PitchMetrics};
 pub use expression::VocalTranscription;
 
@@ -15,19 +17,20 @@ const HOP: usize = 120;
 const WINDOW: usize = 480;
 const MAX_LAG: usize = 218;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug,PartialEq)]
 pub struct Options {
     pub bpm: f64,
     pub min_ms: u32,
     pub confidence: f32,
     pub stabilize: bool,
     pub english_syllables: bool,
+    pub gap_ms:u32,
 }
 impl Default for Options {
-    fn default() -> Self { Self { bpm: 120.0, min_ms: 80, confidence: 0.8, stabilize: true, english_syllables: false } }
+    fn default() -> Self { Self { bpm: 120.0, min_ms: 80, confidence: 0.8, stabilize: true, english_syllables: false, gap_ms:20 } }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone,Debug,Deserialize)]
 struct Label { start: f64, end: f64, text: String }
 
 pub fn transcribe(path: &Path, labels: Option<&Path>, options: Options, cancel: &AtomicBool) -> Result<VocalTranscription, String> {
@@ -105,6 +108,21 @@ pub(super) fn from_external_midi(path: &Path, midi: &Path, labels: Option<&Path>
 }
 
 fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool, onsets: Option<&[f32]>) -> Result<VocalTranscription,String> {
+    let labels=labels.map(read_labels).transpose()?;
+    let name=path.file_stem().map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Vocal transcription".into());
+    let evidence=std::sync::Arc::new(calibration::Evidence{frames,duration,labels,onsets:onsets.map(<[f32]>::to_vec),consonants:None});
+    let mut result=finish_cached(&name,&evidence,options,cancel)?;
+    result.analysis=Some(evidence);
+    Ok(result)
+}
+
+fn finish_cached(name:&str,evidence:&calibration::Evidence,options:Options,cancel:&AtomicBool)->Result<VocalTranscription,String>{
+    if !(30..=500).contains(&options.min_ms)||options.gap_ms>40||options.gap_ms%10!=0
+        ||!options.bpm.is_finite()||!(30.0..=300.0).contains(&options.bpm){return Err("Invalid segmentation options".into());}
+    let duration=evidence.duration;
+    let labels=evidence.labels.as_deref();
+    let onsets=evidence.onsets.as_deref();
+    let frames=evidence.frames.clone();
     if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
     let mut frames = frames;
     // The neural path already uses observed salience candidates; do not
@@ -113,6 +131,7 @@ fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&
     // Ignore isolated octave/pitch spikes but preserve unvoiced frames.
     let mut smooth = frames.clone();
     for i in 2..frames.len().saturating_sub(2) {
+        if i%1024==0 && cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
         if frames[i].is_none() { continue; }
         let mut values: Vec<f32> = frames[i-2..=i+2].iter().flatten().copied().collect();
         if values.len() >= 3 {
@@ -120,13 +139,13 @@ fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&
             smooth[i] = Some(values[values.len()/2]);
         }
     }
-    // Bridge at most 20 ms of missing voicing, and only at matching pitch.
+    // Bridge only the selected small gap, when surrounding pitches match.
     let mut i = 1;
     while i < smooth.len() {
         if smooth[i].is_some() { i += 1; continue; }
         let start = i;
         while i < smooth.len() && smooth[i].is_none() { i += 1; }
-        if i - start <= 2 && i < smooth.len() {
+        if i - start <= (options.gap_ms/10) as usize && i < smooth.len() {
             if let (Some(a), Some(b)) = (smooth[start-1], smooth[i]) {
                 if (a-b).abs() < 0.75 { smooth[start..i].fill(Some((a+b)*0.5)); }
             }
@@ -141,9 +160,8 @@ fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&
     if notes.is_empty() { return Err("No stable pitched notes detected; try a lower confidence or minimum duration".into()); }
     let mut warnings = Vec::new();
     let mut syllable_metadata = std::collections::BTreeMap::new();
-    if let Some(path) = labels {
-        let labels = read_labels(path)?;
-        let matched = align_with_boundaries(&mut notes, &time, &labels, options.min_ms);
+    if let Some(labels) = labels {
+        let matched = align_with_boundaries(&mut notes, &time, labels, options.min_ms);
         if options.stabilize {
             // Recover a local pitch after a lyric boundary splits a long note.
             // Extend a labeled onset into nearby unvoiced consonants, but never
@@ -159,9 +177,9 @@ fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&
         }
         if matched < labels.len() { warnings.push(format!("{} timed lyric entries could not be assigned to distinct notes", labels.len()-matched)); }
     }
-    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Vocal transcription".into());
+    let name=name.to_owned();
     // Preserve the measured contour before segmentation smoothing and gap filling.
-    Ok(VocalTranscription { midi:MidiFile { time, warnings, tracks: vec![MidiTrack { name, source_index: 0, channel: Some(0), instrument: "Voice".into(), notes }] }, pitch_frames:frames, syllables:syllable_metadata, language:None, vowel_offsets:Default::default() })
+    Ok(VocalTranscription { midi:MidiFile { time, warnings, tracks: vec![MidiTrack { name, source_index: 0, channel: Some(0), instrument: "Voice".into(), notes }] }, pitch_frames:frames, syllables:syllable_metadata, language:None, vowel_offsets:Default::default(), analysis:None, options })
 }
 
 fn pitch(frame: &[f32], peak: f32, confidence: f32) -> Option<f32> {

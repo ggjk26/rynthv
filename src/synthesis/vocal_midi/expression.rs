@@ -16,10 +16,12 @@ pub struct VocalTranscription {
     pub(super) syllables:BTreeMap<i64,Syllable>, // source note onset
     pub(super) language:Option<Language>,
     pub(super) vowel_offsets:BTreeMap<i64,super::timing::VowelOffset>,
+    pub(super) analysis:Option<std::sync::Arc<super::calibration::Evidence>>,
+    pub(super) options:super::Options,
 }
 impl VocalTranscription {
     pub(super) fn plain(midi:MidiFile)->Self {
-        Self{midi,pitch_frames:vec![],syllables:BTreeMap::new(),language:None,vowel_offsets:BTreeMap::new()}
+        Self{midi,pitch_frames:vec![],syllables:BTreeMap::new(),language:None,vowel_offsets:BTreeMap::new(),analysis:None,options:super::Options::default()}
     }
     pub(super) fn set_language(&mut self,name:&str){
         self.language=match name{
@@ -144,7 +146,7 @@ mod tests{
         let syllables=BTreeMap::from([(notes[0].onset,Syllable{word:"tonight".into(),phones:"t ah".into(),first:true}),(notes[1].onset,Syllable{word:"tonight".into(),phones:"n ay t".into(),first:false})]);
         let mut pitch_frames=vec![None;80];
         pitch_frames[10..50].fill(Some(60.4));pitch_frames[60..80].fill(Some(59.8));pitch_frames[20]=None;
-        VocalTranscription{midi:MidiFile{time,tracks:vec![MidiTrack{name:"vocal".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes}],warnings:vec![]},pitch_frames,syllables,language:Some(Language::English),vowel_offsets:BTreeMap::new()}
+        VocalTranscription{midi:MidiFile{time,tracks:vec![MidiTrack{name:"vocal".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes}],warnings:vec![]},pitch_frames,syllables,language:Some(Language::English),vowel_offsets:BTreeMap::new(),analysis:None,options:super::Options::default()}
     }
     #[test]
     fn curves_respect_unvoiced_gaps_rests_and_tempo(){

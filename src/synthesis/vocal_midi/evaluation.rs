@@ -48,7 +48,8 @@ fn token_error(reference:&[String],predicted:&[String])->Option<f64>{
 impl VocalTranscription{
     /// One-to-one earliest eligible onset match per pitch (50 ms window).
     /// Offset score is computed on those same pairs, not a second rematching.
-    pub fn compare_midi(&self,reference:&MidiFile)->Result<NoteMetrics,String>{
+    pub fn compare_midi(&self,reference:&MidiFile)->Result<NoteMetrics,String>{self.compare_notes(reference,true)}
+    pub(super) fn compare_notes(&self,reference:&MidiFile,lyrics:bool)->Result<NoteMetrics,String>{
         let plain=self.midi_for_export(false);
         let predicted=single_track(&plain)?;
         let expected=single_track(reference)?;
@@ -78,7 +79,7 @@ impl VocalTranscription{
         Ok(NoteMetrics{reference:expected.len(),predicted:predicted.len(),matched,matched_offsets:offsets,onset_f1:ratio(2*matched,count),onset_offset_f1:ratio(2*offsets,count),
             onset_mae_ms:(matched>0).then(||1000.0*onset_error/matched as f64),
             offset_mae_ms:(matched>0).then(||1000.0*offset_error/matched as f64),
-            lyric_token_error_rate:token_error(&tokens(&r),&tokens(&p))})
+            lyric_token_error_rate:if lyrics{token_error(&tokens(&r),&tokens(&p))}else{None}})
     }
     /// Reference CSV must be on the same zero-origin 10 ms grid as the
     /// exported F0 file. Missing rows are errors, not interpolated.

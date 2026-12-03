@@ -1,6 +1,6 @@
 mod models;
 use crate::app::{App, MidiImport, MidiImportMode, MidiImportPhase};
-use crate::synthesis::vocal_midi::{self, Options,VocalTranscription};
+use crate::synthesis::vocal_midi::{self, Options,VocalTranscription,CalibrationReport,SegmentationSettings};
 use eframe::egui::*;
 use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}};
 
@@ -19,12 +19,16 @@ pub struct Tool {
     reference_midi:Option<PathBuf>,
     reference_f0:Option<PathBuf>,
     evaluation:Option<String>,
+    calibration_job:Option<(Receiver<Result<CalibrationReport,String>>,Arc<AtomicBool>)>,
+    calibration:Option<CalibrationReport>,
+    quick_settings:Option<SegmentationSettings>,
     error: Option<String>,
 }
 
 impl Drop for Tool {
     fn drop(&mut self) {
         if let Some((_, cancel)) = &self.job { cancel.store(true, Ordering::Relaxed); }
+        if let Some((_,cancel))=&self.calibration_job{cancel.store(true,Ordering::Relaxed);}
     }
 }
 
@@ -41,17 +45,28 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if let Some(result) = result {
             tool.job = None;
             match result {
-                Ok(file) => {tool.result = Some(file);tool.evaluation=None;tool.estimated_timing=false;},
+                Ok(file) => {let settings=file.segmentation_settings();tool.options.min_ms=settings.min_ms;tool.options.gap_ms=settings.gap_ms;tool.options.stabilize=settings.stabilize;tool.quick_settings=Some(settings);tool.result = Some(file);tool.evaluation=None;tool.estimated_timing=false;tool.calibration=None;},
                 Err(error) => tool.error = Some(error),
             }
         }
     }
-    let busy = tool.job.is_some();
+    if let Some((rx,_))=&tool.calibration_job{
+        let outcome=match rx.try_recv(){
+            Ok(value)=>Some(value),
+            Err(TryRecvError::Empty)=>None,
+            Err(TryRecvError::Disconnected)=>Some(Err("Calibration worker stopped".into())),
+        };
+        if let Some(outcome)=outcome{
+            tool.calibration_job=None;
+            match outcome{Ok(report)=>tool.calibration=Some(report),Err(e)=>tool.error=Some(e)}
+        }
+    }
+    let busy = tool.job.is_some()||tool.calibration_job.is_some();
     let before = app.preferences.vocal_midi_qwen.clone();
     // ROSVOT is retained on disk but intentionally paused.
     app.preferences.vocal_midi_qwen.rosvot = false;
     models::show(&mut tool.models, &mut app.preferences.vocal_midi_qwen, lang, ui, busy);
-    if before != app.preferences.vocal_midi_qwen { tool.result = None; }
+    if before != app.preferences.vocal_midi_qwen { tool.result = None;tool.calibration=None; }
     let qwen = app.preferences.vocal_midi_qwen.clone();
     let model_busy = tool.models.busy();
     ui.separator();
@@ -93,6 +108,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         let mut changed = syllables_changed | ui.checkbox(&mut tool.options.stabilize,t("稳定音高与歌词边界（推荐）","Stabilize pitch and lyric boundaries (recommended)","音高と歌詞境界を安定化（推奨）")).changed();
         changed |= ui.add(Slider::new(&mut tool.options.bpm,30.0..=300.0).step_by(1.0).text("BPM")).changed();
         changed |= ui.add(Slider::new(&mut tool.options.min_ms,30..=500).suffix(" ms").text(t("最短音符","Minimum note","最短ノート"))).changed();
+        changed |= ui.add(Slider::new(&mut tool.options.gap_ms,0..=40).step_by(10.0).suffix(" ms").text(t("最大音高断续桥接","Maximum F0 gap bridge","最大 F0 欠落補間"))).changed();
         changed |= ui.add(Slider::new(&mut tool.options.confidence,0.5..=0.99).step_by(0.01).text(t("周期性阈值","Periodicity threshold","周期性しきい値"))).changed();
         if changed { tool.result = None; }
         if ui.add_enabled(tool.audio.is_some() && qwen.pipeline_ready(tool.labels.is_some(),known), Button::new(t("开始识别","Transcribe","解析開始"))).clicked() {
@@ -131,6 +147,12 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
     }
     if let Some(error) = &tool.error { ui.colored_label(Color32::LIGHT_RED,error); }
+    if tool.result.is_none(){tool.calibration=None;tool.quick_settings=None;}
+    if let Some((_,cancel))=&tool.calibration_job{
+        ui.horizontal(|ui|{ui.spinner();ui.label(t("正在比较分割参数…","Comparing segmentation parameters…","分割パラメータを比較中…"));if ui.button(t("取消","Cancel","キャンセル")).clicked(){cancel.store(true,Ordering::Relaxed);}});
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+    }
+    let mut apply_calibration=false;
     let mut import = None;
     let mut native_import = None;
     if let Some(result) = &tool.result {
@@ -169,17 +191,52 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if result.has_syllables(){ui.checkbox(&mut tool.midi_literal_phones,t("MIDI 歌词使用显式音素（兼容旧方式）","Use literal phoneme lyrics in MIDI (legacy)","MIDI 歌詞に音素表記を使用（旧方式）"));}
         if ui.add_enabled(app.midi_import.is_none(),Button::new(t("导入当前工程：音符、歌词与音高曲线","Import notes, lyrics and pitch curves","ノート・歌詞・音高曲線をインポート"))).clicked(){native_import=Some((result.clone(),*strength,tool.estimated_timing));}
         ui.separator();
+        if result.can_resegment(){
+            ui.label(t("快速重新分割（复用模型结果）","Quick resegmentation (reuse model output)","高速再分割（モデル結果を再利用）"));
+            let settings=tool.quick_settings.get_or_insert(result.segmentation_settings());
+            ui.add_enabled_ui(!busy&&!model_busy,|ui|{
+                ui.add(Slider::new(&mut settings.min_ms,30..=500).step_by(10.0).suffix(" ms").text(t("最短音符","Minimum note","最短ノート")));
+                ui.add(Slider::new(&mut settings.gap_ms,0..=40).step_by(10.0).suffix(" ms").text(t("最大桥接","Max gap bridge","最大補間")));
+                ui.checkbox(&mut settings.stabilize,t("稳定分割","Stable segmentation","安定分割"));
+                if ui.button(t("重新分割","Resegment","再分割")).clicked(){
+                    let source=result.clone();let settings=*settings;
+                    let (tx,rx)=mpsc::channel();let cancel=Arc::new(AtomicBool::new(false));let worker_cancel=cancel.clone();let ctx=ui.ctx().clone();
+                    match std::thread::Builder::new().name("vocal-resegment".into()).spawn(move||{let r=source.resegment(settings,&worker_cancel);let r=if worker_cancel.load(Ordering::Relaxed){Err("Cancelled".into())}else{r};let _=tx.send(r);ctx.request_repaint();}){
+                        Ok(_)=>{tool.job=Some((rx,cancel));tool.error=None;tool.calibration=None;},
+                        Err(e)=>tool.error=Some(e.to_string()),
+                    }
+                }
+            });
+        }
         ui.label(t("参考结果准确度评测","Reference-based evaluation","参照データによる評価"));
         ui.weak(t("必须使用同一音频的人工校对参考，时间零点一致。歌词指标仅在词元粒度一致时有意义。","Use a corrected reference for the same audio and time origin. Lyric error is meaningful only with matching token granularity.","同一音声・同一時刻原点の修正済み参照を使用。歌詞評価には同じ単語粒度が必要です。"));
-        if ui.button(t("选择参考 MIDI…","Select reference MIDI…","参照 MIDI を選択…")).clicked(){tool.reference_midi=rfd::FileDialog::new().add_filter("MIDI",&["mid","midi"]).pick_file();}
+        if ui.add_enabled(!busy,Button::new(t("选择参考 MIDI…","Select reference MIDI…","参照 MIDI を選択…"))).clicked(){tool.reference_midi=rfd::FileDialog::new().add_filter("MIDI",&["mid","midi"]).pick_file();tool.calibration=None;tool.evaluation=None;}
         if let Some(path)=&tool.reference_midi{
             ui.weak(path.display().to_string());
+            if ui.add_enabled(!busy&&!model_busy&&result.can_resegment(),Button::new(t("自动校准分割参数","Calibrate segmentation","分割パラメータを校正"))).clicked(){
+                let source=result.clone();let path=path.clone();let (tx,rx)=mpsc::channel();
+                let cancel=Arc::new(AtomicBool::new(false));let worker_cancel=cancel.clone();let ctx=ui.ctx().clone();
+                match std::thread::Builder::new().name("vocal-calibration".into()).spawn(move||{
+                    let r=crate::midi::load(&path).and_then(|reference|source.calibrate(&reference,&worker_cancel));
+                    let r=if worker_cancel.load(Ordering::Relaxed){Err("Cancelled".into())}else{r};
+                    let _=tx.send(r);ctx.request_repaint();
+                }){
+                    Ok(_)=>{tool.calibration_job=Some((rx,cancel));tool.calibration=None;tool.error=None;},
+                    Err(e)=>tool.error=Some(e.to_string()),
+                }
+            }
             if ui.button(t("评测音符与歌词","Evaluate notes and lyrics","ノート・歌詞を評価")).clicked(){
                 match crate::midi::load(path).and_then(|r|result.compare_midi(&r)){
                     Ok(m)=>tool.evaluation=Some(format!("Notes: {}/{} reference; predicted {}\nOnset F1: {:.2}% | Onset+offset F1: {:.2}%\nOnset MAE: {:?} ms | Offset MAE: {:?} ms\nLyric token error: {}",m.matched,m.reference,m.predicted,m.onset_f1*100.0,m.onset_offset_f1*100.0,m.onset_mae_ms,m.offset_mae_ms,m.lyric_token_error_rate.map(|v|format!("{:.2}%",v*100.0)).unwrap_or_else(||"N/A".into()))),
                     Err(e)=>{tool.evaluation=None;tool.error=Some(e);}
                 }
             }
+        }
+        if let Some(report)=&tool.calibration{
+            ui.label(format!("{}: {} | {}: {}",t("有效候选","Evaluated candidates","評価候補"),report.evaluated,t("无有效音符","No usable notes","有効ノートなし"),report.rejected));
+            ui.monospace(format!("Onset F1: {:.2}% → {:.2}%\nOnset+offset F1: {:.2}% → {:.2}%\nMinimum: {} → {} ms | Gap: {} → {} ms\nStable: {} → {}",report.baseline.onset_f1*100.0,report.best.onset_f1*100.0,report.baseline.onset_offset_f1*100.0,report.best.onset_offset_f1*100.0,report.baseline_settings.min_ms,report.best_settings.min_ms,report.baseline_settings.gap_ms,report.best_settings.gap_ms,report.baseline_settings.stabilize,report.best_settings.stabilize));
+            ui.weak(t("仅对当前参考样本校准，不代表其他歌曲的准确率。","Tuned on this reference only; not a general accuracy estimate.","この参照にのみ校正。一般精度の保証ではありません。"));
+            if ui.add_enabled(!busy,Button::new(t("应用最佳候选","Apply best candidate","最良候補を適用"))).clicked(){apply_calibration=true;}
         }
         if ui.button(t("选择参考 F0 CSV…","Select reference F0 CSV…","参照 F0 CSV を選択…")).clicked(){tool.reference_f0=rfd::FileDialog::new().add_filter("CSV",&["csv"]).pick_file();}
         if let Some(path)=&tool.reference_f0{
@@ -210,6 +267,13 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if ui.add_enabled(app.midi_import.is_none(),Button::new(t("仅导入 MIDI 音符","Import MIDI notes only","MIDI ノートのみ追加"))).clicked() {
             let file = vocal_midi::at_project_time(&result.midi_for_export(tool.midi_literal_phones),&app.editor.project.time);
             import = Some(MidiImport { path: tool.audio.clone().unwrap_or_default(), mode: MidiImportMode::Tracks, phase: MidiImportPhase::Ready { file, selected:vec![true] }, validation_error: None });
+        }
+    }
+    if apply_calibration{
+        if let Some(report)=tool.calibration.take(){
+            let settings=report.best_settings;
+            tool.options.min_ms=settings.min_ms;tool.options.gap_ms=settings.gap_ms;tool.options.stabilize=settings.stabilize;
+            tool.quick_settings=Some(settings);tool.result=Some(report.result);tool.evaluation=None;tool.estimated_timing=false;
         }
     }
     if let Some((result,strength,estimated_timing))=native_import {

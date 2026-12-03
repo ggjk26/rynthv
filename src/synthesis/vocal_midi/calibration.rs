@@ -1,0 +1,125 @@
+//! Reuse model outputs for bounded segmentation calibration, not model training.
+use super::{Label,Options,VocalTranscription,finish_cached,NoteMetrics};
+use crate::midi::MidiFile;
+use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+
+#[derive(Clone,Debug)]
+pub(super) struct Evidence{
+    pub frames:Vec<Option<f32>>,
+    pub duration:f64,
+    pub labels:Option<Vec<Label>>,
+    pub onsets:Option<Vec<f32>>,
+    pub consonants:Option<Vec<f32>>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct SegmentationSettings{
+    pub min_ms:u32,
+    pub gap_ms:u32,
+    pub stabilize:bool,
+}
+impl From<Options> for SegmentationSettings{
+    fn from(o:Options)->Self{Self{min_ms:o.min_ms,gap_ms:o.gap_ms,stabilize:o.stabilize}}
+}
+#[derive(Clone,Debug)]
+pub struct CalibrationReport{
+    pub baseline:NoteMetrics,
+    pub best:NoteMetrics,
+    pub baseline_settings:SegmentationSettings,
+    pub best_settings:SegmentationSettings,
+    pub evaluated:usize,
+    pub rejected:usize,
+    pub result:VocalTranscription,
+}
+fn score(m:&NoteMetrics)->f64{0.4*m.onset_f1+0.6*m.onset_offset_f1}
+impl VocalTranscription{
+    pub(super) fn attach_consonants(&mut self,evidence:Vec<f32>){
+        self.estimate_vowel_offsets(&evidence);
+        if let Some(cache)=&mut self.analysis{Arc::make_mut(cache).consonants=Some(evidence);}
+    }
+    pub fn can_resegment(&self)->bool{self.analysis.is_some()}
+    pub fn segmentation_settings(&self)->SegmentationSettings{self.options.into()}
+    pub fn resegment(&self,settings:SegmentationSettings,cancel:&AtomicBool)->Result<Self,String>{
+        let cache=self.analysis.as_ref().ok_or("No reusable analysis data; transcribe again")?;
+        let name=self.midi.tracks.first().ok_or("Missing vocal track")?.name.as_str();
+        let options=Options{min_ms:settings.min_ms,gap_ms:settings.gap_ms,stabilize:settings.stabilize,..self.options};
+        let mut out=finish_cached(name,cache,options,cancel)?;
+        out.language=self.language;
+        if let Some(noise)=&cache.consonants{out.estimate_vowel_offsets(noise);}
+        out.analysis=Some(Arc::clone(cache));
+        // Preserve the upstream mixed-stem warning, but regenerate segmentation
+        // diagnostics so they never refer to the previous candidate.
+        out.midi.warnings.extend(self.midi.warnings.iter().filter(|s|s.starts_with("Mixed-vocal conditioning")).cloned());
+        Ok(out)
+    }
+    pub fn calibrate(&self,reference:&MidiFile,cancel:&AtomicBool)->Result<CalibrationReport,String>{
+        let cache=self.analysis.as_ref().ok_or("No reusable analysis data")?;
+        let mut tracks=reference.tracks.iter().filter(|t|!t.notes.is_empty());
+        let track=tracks.next().ok_or("Reference has no notes")?;
+        if tracks.next().is_some()||track.notes.len()>20_000{return Err("Use one reference melody track with at most 20000 notes".into());}
+        let mut notes=track.notes.iter().collect::<Vec<_>>();
+        notes.sort_by_key(|n|n.onset);
+        if notes.windows(2).any(|w|w[0].onset.saturating_add(w[0].duration)>w[1].onset){return Err("Reference notes overlap; use a monophonic melody".into());}
+        let end=notes.last().map(|n|reference.time.seconds_at(n.onset.saturating_add(n.duration))-reference.time.start_time_seconds).unwrap_or(0.0);
+        if !end.is_finite()||end>cache.duration+0.25{return Err("Reference extends beyond the source audio; check time origin".into());}
+        let baseline=self.compare_notes(reference,false)?;
+        let mut best=baseline.clone();
+        let base=self.segmentation_settings();
+        let mut best_settings=base;
+        let mut result=self.clone();
+        let(mut evaluated,mut rejected)=(1,0);
+        // A small deterministic grid. No PyTorch/ONNX work, no reference
+        // pitch or timing enters segmentation. The baseline wins all ties.
+        for min_ms in [40,60,80,100,140]{
+            for gap_ms in [0,10,20]{
+                for stabilize in [true,false]{
+                    if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+                    let settings=SegmentationSettings{min_ms,gap_ms,stabilize};
+                    if settings==base{continue;}
+                    let candidate=match self.resegment(settings,cancel){
+                        Ok(c)=>c,
+                        Err(e) if e.starts_with("No stable pitched notes")=>{rejected+=1;continue;},
+                        Err(e)=>return Err(e),
+                    };
+                    let metrics=candidate.compare_notes(reference,false)?;
+                    evaluated+=1;
+                    if score(&metrics)>score(&best)+1e-9{
+                        best=metrics;best_settings=settings;result=candidate;
+                    }
+                }
+            }
+        }
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+        let baseline=self.compare_midi(reference)?;
+        let best=result.compare_midi(reference)?;
+        Ok(CalibrationReport{baseline,best,baseline_settings:base,best_settings,evaluated,rejected,result})
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::{midi::{MidiTrack,MidiNote},model::TimeAxis};
+    #[test]
+    fn calibration_recovers_short_notes_without_changing_f0(){
+        let cancel=AtomicBool::new(false);
+        let mut hz=vec![Some(440.0);20];
+        hz.extend([None;10]);hz.extend([Some(440.0);6]);hz.extend([None;10]);hz.extend([Some(440.0);6]);
+        let result=super::super::from_f0_with_onsets(std::path::Path::new("test.wav"),hz,0.52,None,Options{min_ms:120,..Options::default()},&cancel,None).unwrap();
+        let time=TimeAxis::default();
+        let notes=[(0.0,0.2),(0.3,0.36),(0.46,0.52)].into_iter().map(|(a,b)|{
+            let onset=time.position_at(a);MidiNote{onset,duration:time.position_at(b)-onset,pitch:69,lyrics:None}
+        }).collect();
+        let reference=MidiFile{time,tracks:vec![MidiTrack{name:"ref".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes}],warnings:vec![]};
+        let report=result.calibrate(&reference,&cancel).unwrap();
+        assert!(report.best.onset_f1>report.baseline.onset_f1);
+        assert_eq!(report.best.matched,3);
+        assert_eq!(report.result.pitch_frames,result.pitch_frames);
+        assert!(Arc::ptr_eq(report.result.analysis.as_ref().unwrap(),result.analysis.as_ref().unwrap()));
+        assert_eq!(result.midi.tracks[0].notes.len(),1);
+    }
+    #[test]
+    fn no_cache_and_cancel_are_rejected(){
+        let cancel=AtomicBool::new(true);
+        let r=VocalTranscription::plain(MidiFile{time:TimeAxis::default(),tracks:vec![],warnings:vec![]});
+        assert!(r.resegment(SegmentationSettings{min_ms:80,gap_ms:20,stabilize:true},&cancel).is_err());
+    }
+}

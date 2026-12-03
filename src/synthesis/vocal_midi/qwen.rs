@@ -242,7 +242,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         super::from_f0_with_onsets(path,pitch.hz,duration,labels,options,cancel,Some(&pitch.onsets))?
     } else { super::transcribe(&source,labels,options,cancel)? };
     file.set_language(&config.language);
-    if let Some(evidence)=consonant_evidence.as_deref(){file.estimate_vowel_offsets(evidence);}
+    if let Some(evidence)=consonant_evidence{file.attach_consonants(evidence);}
     if config.mixed_vocals {file.midi.warnings.push("Mixed-vocal conditioning enabled; centered harmonies may remain. Review the extracted melody.".into());}
     if let Some(track) = file.midi.tracks.first_mut() {
         track.name = path.file_stem().map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Vocal transcription".into());
