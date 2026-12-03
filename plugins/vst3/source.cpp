@@ -4,6 +4,8 @@
 #include "public.sdk/source/main/pluginfactory.h"
 #include "pluginterfaces/vst/ivstprocesscontext.h"
 #include "pluginterfaces/base/ibstream.h"
+#include "pluginterfaces/base/fstrdefs.h"
+#include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include <windows.h>
 #include <commdlg.h>
 #include <commctrl.h>
@@ -99,9 +101,8 @@ std::vector<float> render(const Job& job,const std::atomic<uint64_t>& current) {
     std::wstring cmd=quote(exe.wstring())+L" --project "+quote(job.project)+L" --wav "+quote(wav.wstring());
     if(!job.voice.empty())cmd+=L" --voice "+quote(job.voice);
     STARTUPINFOW si{};si.cb=sizeof(si); PROCESS_INFORMATION pi{};
-    if(!CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,
+    if(!CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_SUSPENDED,nullptr,
                        temp.path.c_str(),&si,&pi))throw std::runtime_error("Cannot start render helper");
-    CloseHandle(pi.hThread);
     // A job object prevents orphan Python/Torch workers when the host closes
     // or the user selects another project. Never terminate unrelated tasks.
     HANDLE group=CreateJobObjectW(nullptr,nullptr);
@@ -111,6 +112,8 @@ std::vector<float> render(const Job& job,const std::atomic<uint64_t>& current) {
         if(!SetInformationJobObject(group,JobObjectExtendedLimitInformation,&limit,sizeof(limit))
            || !AssignProcessToJobObject(group,pi.hProcess)) { CloseHandle(group);group=nullptr; }
     }
+    if(ResumeThread(pi.hThread)==DWORD(-1)) { TerminateProcess(pi.hProcess,1); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); if(group)CloseHandle(group); throw std::runtime_error("Cannot start renderer thread"); }
+    CloseHandle(pi.hThread);
     DWORD exitCode=1;
     while(true) {
         auto result=WaitForSingleObject(pi.hProcess,100);
@@ -179,6 +182,7 @@ class Instrument final : public SingleComponentEffect {
     }
     void submit(std::wstring project,std::wstring voice) {
         std::lock_guard<std::mutex> lock(jobMutex);
+        if(stopping)return;
         job={std::move(project),std::move(voice),++generation};
         {std::lock_guard<std::mutex> audio(pcmMutex);pcm.clear();}
         pending=!job.project.empty();
@@ -211,9 +215,10 @@ public:
     }
     tresult PLUGIN_API setProcessing(TBool) override {return kResultOk;}
     tresult PLUGIN_API process(ProcessData& data) override {
-        if(data.numOutputs<1||data.numSamples<=0)return kResultOk;
+        if(data.numOutputs<1||!data.outputs||data.numSamples<=0)return kResultOk;
         auto& bus=data.outputs[0];
         if(data.symbolicSampleSize!=kSample32||!bus.channelBuffers32)return kResultFalse;
+        if(bus.numChannels<=0)return kResultOk;
         const auto flags=bus.numChannels>=64?~uint64_t(0):((uint64_t(1)<<bus.numChannels)-1);
         bus.silenceFlags=flags;
         for(int32 c=0;c<bus.numChannels;++c)
@@ -329,7 +334,7 @@ LRESULT CALLBACK View::callback(HWND hwnd,UINT message,WPARAM w,LPARAM l,UINT_PT
     return DefSubclassProc(hwnd,message,w,l);
 }
 }
-BEGIN_FACTORY_DEF("RynthV", "https://github.com/ggjk26/rynthv", "")
+BEGIN_FACTORY("RynthV", "https://github.com/ggjk26/rynthv", "", PFactoryInfo::kUnicode)
 DEF_CLASS2(INLINE_UID_FROM_FUID(kInstrumentId), PClassInfo::kManyInstances,
     kVstAudioEffectClass, "RynthV", 0, PlugType::kInstrument, "0.1.0", kVstVersionString, Instrument::create)
 END_FACTORY
