@@ -67,6 +67,19 @@ fn project_for_write(path: &Path, project: &Project) -> Result<Project, String> 
     Ok(ordered)
 }
 
+/// Encode self-contained score state for a DAW. External audio/voice resources
+/// remain references; RVP retains editor-specific controls stripped by SVP.
+pub fn encode_host_project(project: &Project) -> Result<(Vec<u8>, Vec<u8>), String> {
+    validate(project)?;
+    let native = rvp::encode(project)?;
+    let compatible = svp::encode(project.clone())?;
+    const MAX: usize = 32 * 1024 * 1024;
+    if native.len() > MAX || compatible.len() > MAX {
+        return Err("DAW project state exceeds 32 MiB per format".into());
+    }
+    Ok((native, compatible))
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write_staged(path, bytes, |temp, path| fs::rename(temp, path))
 }
