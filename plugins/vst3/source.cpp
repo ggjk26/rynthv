@@ -367,15 +367,7 @@ public:
         return name&&!std::strcmp(name,ViewType::kEditor)?new View(this):nullptr;
     }
     std::wstring message(){return session->message();}
-    fs::path ensureWorkspace(){
-        std::lock_guard<std::mutex> lock(session->workspaceMutex);
-        if(session->workspace.empty()){
-            auto owner=std::make_shared<TempDir>();
-            session->workspace=owner->path;
-            session->workspaceOwner=owner;
-        }
-        return session->workspace;
-    }
+    fs::path ensureWorkspace(){return rynthv::daw::ensureWorkspace(*session);}
     void launchEditor(rynthv::daw::EditorHost& host){
         const auto root=ensureWorkspace();
         auto next=session->snapshot();
@@ -400,19 +392,7 @@ public:
         submit(std::move(next));
         markProjectDirty();
     }
-    std::vector<char> embeddedState(){
-        const auto root=ensureWorkspace();
-        if(session->editorActive.load()) {
-            std::ofstream(root/L"flush.request").put('1');
-            // State serialization is a host control operation, never process().
-            for(int i=0;i<75&&fs::exists(root/L"flush.request");++i)Sleep(10);
-            if(fs::exists(root/L"flush.request"))throw std::runtime_error("Editor snapshot timed out");
-        }
-        auto state=rynthv::daw::readState(root/L"host-state.bin");
-        std::uint32_t native=0;
-        if(!state.empty()&&!rynthv::daw::validState(state,native))throw std::runtime_error("Invalid editor snapshot");
-        return state;
-    }
+    std::vector<char> embeddedState(){return rynthv::daw::snapshot(*session,true);}
     void markProjectDirty(){
         setDirty(true);
 #ifdef RYNTHV_WITH_ARA
