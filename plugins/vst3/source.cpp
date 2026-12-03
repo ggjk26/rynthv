@@ -63,8 +63,19 @@ std::wstring quote(const std::wstring& s) {
     result.append(n*2,L'\\'); return result+L"\"";
 }
 fs::path rendererPath() {
-    // An MSIX execution alias launches with the same package identity as
-    // RynthV, so private settings and installed voice configuration agree.
+    // The installer owns this per-user registration, not the DAW project.
+    // Never accept a renderer executable path from saved plug-in state.
+    wchar_t registered[32768]{};
+    DWORD size=sizeof(registered);
+    if(RegGetValueW(HKEY_CURRENT_USER,L"Software\\RynthV\\Install",L"InstallDir",
+        RRF_RT_REG_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,registered,&size)==ERROR_SUCCESS) {
+        fs::path dir(registered);
+        if(dir.is_absolute()) {
+            auto renderer=dir/L"rynthv-daw-render.exe";
+            if(fs::is_regular_file(renderer))return renderer;
+        }
+    }
+    // Compatibility with previous MSIX development builds.
     PWSTR local=nullptr;
     if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&local)))
         throw std::runtime_error("Cannot locate user AppData");
@@ -123,7 +134,7 @@ struct Job { std::wstring project,voice; uint64_t generation=0; };
 std::vector<float> render(const Job& job,const std::atomic<uint64_t>& current) {
     TempDir temp;
     auto exe=rendererPath(), wav=temp.path/L"vocal.wav", report=temp.path/L"render.txt";
-    if(GetFileAttributesW(exe.c_str())==INVALID_FILE_ATTRIBUTES)throw std::runtime_error("RynthV MSIX render alias missing or disabled");
+    if(GetFileAttributesW(exe.c_str())==INVALID_FILE_ATTRIBUTES)throw std::runtime_error("RynthV renderer missing; repair the RynthV installation");
     std::wstring cmd=quote(exe.wstring())+L" --project "+quote(job.project)+L" --wav "+quote(wav.wstring());
     if(!job.voice.empty())cmd+=L" --voice "+quote(job.voice);
     cmd+=L" --report "+quote(report.wstring());
