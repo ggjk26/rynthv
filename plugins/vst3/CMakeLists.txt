@@ -24,3 +24,8 @@ target_compile_definitions(RynthV PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _
 target_compile_options(RynthV PRIVATE /utf-8)
 # Avoid copying executable code into the DAW package from a host state.
 # The installer packages the fixed renderer binary next to the plug-in.
+
+# Portable region tests do not require a DAW or model weights.
+enable_testing()
+add_executable(rynthv-timeline-tests timeline_test.cpp)
+add_test(NAME rynthv-timeline-tests COMMAND rynthv-timeline-tests)
