@@ -104,9 +104,9 @@ struct TempDir {
     }
     ~TempDir(){std::error_code e; fs::remove_all(path,e);}
 };
-// Only the bridge's IEEE float32 mono 48 kHz PCM is accepted.
+// Accept native float32 mono or stereo at 48 kHz; normalize to interleaved stereo.
 std::vector<float> readWav(const fs::path& path) {
-    if(fs::file_size(path)>maxSamples*4+65536) throw std::runtime_error("WAV too large");
+    if(fs::file_size(path)>maxSamples*8+65536) throw std::runtime_error("WAV too large");
     std::ifstream f(path,std::ios::binary);
     auto read=[&](void* data,std::streamsize size){
         if(!f.read(static_cast<char*>(data),size)) throw std::runtime_error("Invalid WAV");
@@ -115,6 +115,7 @@ std::vector<float> readWav(const fs::path& path) {
     char id[4];read(id,4); if(std::memcmp(id,"RIFF",4))throw std::runtime_error("Not RIFF");
     word();read(id,4);if(std::memcmp(id,"WAVE",4))throw std::runtime_error("Not WAVE");
     bool fmt=false;
+    uint16_t sourceChannels=0;
     while(f.peek()!=EOF) {
         read(id,4); uint32_t size=word();
         auto start=f.tellg();
@@ -122,11 +123,17 @@ std::vector<float> readWav(const fs::path& path) {
             uint16_t type,channels,bits,align; uint32_t rate,bytes;
             if(size<16)throw std::runtime_error("Short WAV format");
             read(&type,2);read(&channels,2);read(&rate,4);read(&bytes,4);read(&align,2);read(&bits,2);
-            fmt=type==3&&channels==1&&rate==48000&&bits==32&&align==4;
+            fmt=type==3&&(channels==1||channels==2)&&rate==48000&&bits==32&&align==channels*4;
+            sourceChannels=channels;
         } else if(!std::memcmp(id,"data",4)) {
-            if(!fmt||size%4||size/4>maxSamples||!size)throw std::runtime_error("Invalid float WAV data");
+            if(!fmt||!size||size%(4*sourceChannels)||size/(4*sourceChannels)>maxSamples)throw std::runtime_error("Invalid float WAV data");
             std::vector<float> result(size/4);read(result.data(),size);
             for(float v:result)if(!std::isfinite(v))throw std::runtime_error("Nonfinite PCM");
+            if(sourceChannels==1){
+                std::vector<float> stereo(result.size()*2);
+                for(std::size_t i=0;i<result.size();++i)stereo[i*2]=stereo[i*2+1]=result[i];
+                return stereo;
+            }
             return result;
         }
         f.seekg(start+std::streamoff(size)+std::streamoff(size%2));
@@ -354,11 +361,11 @@ public:
 #else
         if(!lock||session->pcm.empty())return kResultOk;
         const auto& pcm=session->pcm;
-        const double duration=static_cast<double>(pcm.size())/48000.0;
+        const double duration=static_cast<double>(pcm.size()/2)/48000.0;
         const rynthv::daw::Region region{0.0,duration,0.0,duration};
         bool audible=rynthv::daw::mixRegion(region,pcm.data(),pcm.size(),48000.0,
             rate.load(),data.processContext->projectTimeSamples,data.numSamples,
-            bus.channelBuffers32,bus.numChannels);
+            bus.channelBuffers32,bus.numChannels,2);
         if(audible)bus.silenceFlags=0;
         return kResultOk;
 #endif
@@ -389,6 +396,7 @@ public:
         if(next.sourceId.empty()){session->setMessage(L"Select a single ARA source before rendering.");return;}
 #endif
         next.project=(ensureWorkspace()/L"project.rvp").wstring();
+        next.voice.clear(); // full editor singer assignments are authoritative
         submit(std::move(next));
         markProjectDirty();
     }
