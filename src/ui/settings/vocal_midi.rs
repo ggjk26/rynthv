@@ -76,7 +76,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         changed |= ui.add(Slider::new(&mut tool.options.min_ms,30..=500).suffix(" ms").text(t("最短音符","Minimum note","最短ノート"))).changed();
         changed |= ui.add(Slider::new(&mut tool.options.confidence,0.5..=0.99).step_by(0.01).text(t("周期性阈值","Periodicity threshold","周期性しきい値"))).changed();
         if changed { tool.result = None; }
-        if ui.add_enabled(tool.audio.is_some() && (tool.labels.is_some() || !qwen.enabled || qwen.ready()), Button::new(t("开始识别","Transcribe","解析開始"))).clicked() {
+        if ui.add_enabled(tool.audio.is_some() && qwen.pipeline_ready(tool.labels.is_some()), Button::new(t("开始识别","Transcribe","解析開始"))).clicked() {
             if let Some(path) = tool.audio.clone() {
                 let labels = tool.labels.clone();
                 let options = tool.options;
@@ -88,9 +88,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                 tool.result = None;
                 tool.error = None;
                 match std::thread::Builder::new().name("vocal-midi".into()).spawn(move || {
-                    let result = if qwen.enabled && labels.is_none() {
-                        vocal_midi::qwen::transcribe(&qwen,&path,options,&worker_cancel)
-                    } else { vocal_midi::transcribe(&path,labels.as_deref(),options,&worker_cancel) };
+                    let result = vocal_midi::qwen::transcribe(&qwen,&path,labels.as_deref(),options,&worker_cancel);
                     let result = if worker_cancel.load(Ordering::Relaxed) { Err("Cancelled".into()) } else { result };
                     let _ = tx.send(result);
                     ctx.request_repaint();
@@ -101,8 +99,8 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             }
         }
     });
-    if qwen.enabled && tool.labels.is_none() && !qwen.ready() {
-        ui.weak(t("请先配置 Python 并下载模型，或关闭 Qwen 使用纯音高模式。","Configure Python and models first, or disable Qwen for pitch-only mode.","Python とモデルを設定するか、Qwen を無効にしてください。"));
+    if !qwen.pipeline_ready(tool.labels.is_some()) {
+        ui.weak(t("请先配置 Python 并下载已启用的模型，或关闭对应模型。","Configure Python and models first, or disable Qwen for pitch-only mode.","Python とモデルを設定するか、Qwen を無効にしてください。"));
     }
     if let Some((_, cancel)) = &tool.job {
         ui.horizontal(|ui| {

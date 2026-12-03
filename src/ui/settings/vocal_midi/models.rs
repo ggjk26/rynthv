@@ -77,6 +77,49 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
         });
         if let Ok(p) = config.model(0) { if let Some(root) = p.parent() { ui.label(root.display().to_string()); } }
         ui.weak(t("模型需要数 GB 磁盘空间；文件存在不代表已通过推理验证。","Models require several GB of disk space. File presence is not an inference test.","数 GB の空き容量が必要です。ファイルの存在は推論の検証を意味しません。"));
+        ui.group(|ui| {
+            ui.strong("Demucs 4.1.0");
+            ui.checkbox(&mut config.separation,t("启用人声分离","Separate vocals","ボーカル分離"));
+            ui.hyperlink_to(t("官方版本","Official release","公式リリース"),"https://pypi.org/project/demucs/4.1.0/");
+            ComboBox::from_id_salt("demucs-model").selected_text(config.demucs_name()).show_ui(ui,|ui| {
+                ui.selectable_value(&mut config.demucs_model,"htdemucs".into(),"HTDemucs");
+                ui.selectable_value(&mut config.demucs_model,"htdemucs_ft".into(),"HTDemucs-ft");
+            });
+            if let Ok(path) = config.demucs_path() { ui.weak(path.display().to_string()); }
+            ui.label(if config.demucs_present() { t("缓存模型存在","Cached model present","キャッシュあり") } else { t("未下载","Not downloaded","未取得") });
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("安装 4.1.0","Install 4.1.0","4.1.0 を導入"))).clicked() { manager.start(config,Action::InstallDemucs,ui.ctx()); }
+                if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("下载 / 验证","Download / verify","取得・検証"))).clicked() { manager.start(config,Action::DownloadDemucs,ui.ctx()); }
+                if ui.button(t("缓存目录…","Cache folder…","キャッシュ先…")).clicked() {
+                    if let Some(p)=rfd::FileDialog::new().pick_folder() { config.demucs_cache=p; }
+                }
+                if ui.button(t("默认路径","Default path","既定パス")).clicked() { config.demucs_cache=PathBuf::new(); }
+            });
+        });
+        ui.group(|ui| {
+            ui.strong("RMVPE (ONNX)");
+            ui.checkbox(&mut config.rmvpe,t("使用神经网络音高检测","Use neural pitch estimation","ニューラル音高検出"));
+            ui.hyperlink_to("rmvpe-onnx 0.2.3","https://pypi.org/project/rmvpe-onnx/0.2.3/");
+            ComboBox::from_id_salt("rmvpe-device").selected_text(&config.rmvpe_device).show_ui(ui,|ui| {
+                for (id,label) in [("cpu","CPU"),("cuda","CUDA"),("dml","DirectML"),("auto",t("自动","Auto","自動"))] {
+                    ui.selectable_value(&mut config.rmvpe_device,id.into(),label);
+                }
+            });
+            ui.weak(t("CUDA / DirectML 需另行安装兼容的 ONNX Runtime 运行时。","CUDA / DirectML require a compatible ONNX Runtime variant.","CUDA / DirectML には対応する ONNX Runtime が必要です。"));
+            ui.add(Slider::new(&mut config.rmvpe_threshold,0.01..=0.99).step_by(0.01).text(t("清浊音阈值","Voicing threshold","有声しきい値")));
+            if let Ok(path)=config.rmvpe_path() { ui.weak(path.display().to_string()); }
+            ui.label(if config.rmvpe_present() { t("模型文件存在","Model file present","モデルあり") } else { t("未下载","Not downloaded","未取得") });
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("安装依赖","Install dependencies","依存関係を導入"))).clicked() { manager.start(config,Action::InstallRmvpe,ui.ctx()); }
+                if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("下载模型","Download model","モデル取得"))).clicked() { manager.start(config,Action::DownloadRmvpe,ui.ctx()); }
+                if ui.button(t("选择 ONNX…","Select ONNX…","ONNX を選択…")).clicked() {
+                    if let Some(p)=rfd::FileDialog::new().add_filter("ONNX",&["onnx"]).pick_file() { config.rmvpe_model=p; }
+                }
+                if ui.button(t("默认路径","Default path","既定パス")).clicked() { config.rmvpe_model=PathBuf::new(); }
+            });
+        });
+        if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("检测分离及音高环境","Check separation and pitch environment","分離・音高環境の確認"))).clicked() { manager.start(config,Action::ProbeExtra,ui.ctx()); }
+        ui.separator();
         config.asr = config.selected();
         ui.radio_value(&mut config.asr,0,"Qwen3-ASR-1.7B");
         ui.radio_value(&mut config.asr,1,"Qwen3-ASR-0.6B");

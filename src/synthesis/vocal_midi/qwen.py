@@ -97,6 +97,116 @@ def transcribe(asr, aligner, audio, output, device, language):
     pathlib.Path(output).write_text(json.dumps(labels, ensure_ascii=False), encoding="utf-8")
     print("Language:", result.language, "| Timed entries:", len(labels))
 
+def install_extra(name):
+    import subprocess
+    packages = {"demucs": "demucs==4.1.0", "rmvpe": "rmvpe-onnx==0.2.3"}
+    if name == "demucs":
+        import torch
+    subprocess.check_call([sys.executable, "-m", "pip", "install", packages[name]])
+    print("Installed:", packages[name])
+
+DEMUCS_REPOS = {"htdemucs": "adefossez/HTDemucs", "htdemucs_ft": "adefossez/HTDemucs-ft"}
+
+def demucs_cache(root, offline):
+    root = pathlib.Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    os.environ["HF_HOME"] = str(root)
+    os.environ["HF_HUB_CACHE"] = str(root / "hub")
+    os.environ["TORCH_HOME"] = str(root / "torch")
+    os.environ["HF_HUB_OFFLINE"] = "1" if offline else "0"
+
+def demucs_version():
+    import importlib.metadata
+    version = importlib.metadata.version("demucs")
+    if version != "4.1.0":
+        raise RuntimeError("Demucs 4.1.0 required; installed: " + version)
+
+def download_demucs(root, name):
+    demucs_cache(root, False)
+    demucs_version()
+    from huggingface_hub import snapshot_download
+    path = snapshot_download(repo_id=DEMUCS_REPOS[name], allow_patterns=["*.safetensors", "*.yaml", "*.json", "README.md"])
+    # Check that the actual selected model loads from the cached snapshot.
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    from demucs.api import Separator
+    Separator(model="hf://" + DEMUCS_REPOS[name], device="cpu")
+    marker = pathlib.Path(root) / (name + ".ready")
+    marker.write_text(path, encoding="utf-8")
+    print("Demucs 4.1.0:", path)
+
+def separate(root, name, audio, output, device):
+    demucs_cache(root, True)
+    demucs_version()
+    import soundfile as sf
+    import torch
+    from demucs.api import Separator
+    _, target, _ = device_info(device)
+    separator = Separator(model="hf://" + DEMUCS_REPOS[name], device=target,
+                          segment=6, shifts=1, overlap=0.25, progress=True)
+    # RynthV supplies decoded WAV, preserving the input timeline.
+    samples, rate = sf.read(audio, dtype="float32", always_2d=True)
+    original, sources = separator.separate_tensor(torch.from_numpy(samples.T.copy()), rate)
+    vocals = sources["vocals"].detach().cpu().numpy().T
+    sf.write(output, vocals, separator.samplerate, subtype="FLOAT")
+    print("Separated vocals:", output)
+
+def download_rmvpe(path):
+    from rmvpe_onnx import ensure_model
+    print("RMVPE:", ensure_model(path))
+
+def rmvpe_pitch(path, audio, output, device, threshold):
+    import numpy as np
+    import soundfile as sf
+    import onnxruntime as ort
+    from rmvpe_onnx import RMVPE
+    if not pathlib.Path(path).is_file():
+        raise FileNotFoundError(path)
+    providers = ort.get_available_providers()
+    if device == "auto":
+        device = "cuda" if "CUDAExecutionProvider" in providers else "cpu"
+    expected = {"cuda": "CUDAExecutionProvider", "dml": "DmlExecutionProvider", "cpu": "CPUExecutionProvider"}[device]
+    if expected not in providers:
+        raise RuntimeError("ONNX Runtime provider unavailable: " + expected)
+    model = RMVPE(model_path=path, device=device)
+    samples, rate = sf.read(audio, dtype="float32", always_2d=True)
+    # Bounded chunks avoid building one enormous salience tensor for a song.
+    # Resample once and use aligned 10 ms chunks with 1 s context on either side.
+    from scipy.signal import resample_poly
+    import math
+    mono = samples.mean(axis=1)
+    g = math.gcd(rate, 16000)
+    mono = resample_poly(mono, 16000 // g, rate // g).astype(np.float32)
+    count = (len(mono) + 159) // 160
+    frames = [None] * count
+    for start in range(0, count, 3000):
+        end = min(count, start + 3000)
+        left, right = max(0, start - 100), min(count, end + 100)
+        t, f, c, _ = model.predict(audio=mono[left*160:right*160], sr=16000)
+        for time, frequency, confidence in zip(t, f, c):
+            index = left + round(float(time) * 100)
+            if start <= index < end and np.isfinite(frequency) and frequency > 0 and confidence >= float(threshold):
+                frames[index] = float(frequency)
+    pathlib.Path(output).write_text(json.dumps(frames, allow_nan=False), encoding="utf-8")
+    print("RMVPE provider requested:", device, "| Frames:", count)
+
+def probe_extra():
+    import importlib.metadata as md
+    for package in ("demucs", "rmvpe-onnx", "onnxruntime", "onnxruntime-gpu", "onnxruntime-directml"):
+        try:
+            print(package + ":", md.version(package))
+        except md.PackageNotFoundError:
+            print(package + ": not installed")
+    try:
+        import onnxruntime
+        print("ONNX providers:", onnxruntime.get_available_providers())
+    except ImportError:
+        pass
+    try:
+        import torch
+        print("Torch:", torch.__version__, "CUDA:", torch.cuda.is_available())
+    except ImportError:
+        pass
+
 def main():
     check_python()
     action, *args = sys.argv[1:]
@@ -108,6 +218,18 @@ def main():
         download(*args)
     elif action == "transcribe":
         transcribe(*args)
+    elif action == "install_extra":
+        install_extra(*args)
+    elif action == "download_demucs":
+        download_demucs(*args)
+    elif action == "separate":
+        separate(*args)
+    elif action == "download_rmvpe":
+        download_rmvpe(*args)
+    elif action == "rmvpe":
+        rmvpe_pitch(*args)
+    elif action == "probe_extra":
+        probe_extra()
     else:
         raise ValueError("Unknown worker action")
 

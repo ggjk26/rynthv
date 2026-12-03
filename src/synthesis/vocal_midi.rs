@@ -49,6 +49,23 @@ pub fn transcribe(path: &Path, labels: Option<&Path>, options: Options, cancel: 
         let frame = &padded[offset..offset + WINDOW + MAX_LAG];
         frames.push(pitch(frame, peak, options.confidence));
     }
+    finish(path,frames,mono.len() as f64 / RATE as f64,labels,options,cancel)
+}
+
+pub(super) fn from_f0(path: &Path, hz: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool) -> Result<MidiFile,String> {
+    if !duration.is_finite() || duration <= 0.0 || duration > 900.0 || hz.len() > 90_002
+        || !options.bpm.is_finite() || !(30.0..=300.0).contains(&options.bpm)
+        || !(30..=500).contains(&options.min_ms) { return Err("Invalid neural F0 output or options".into()); }
+    let frames = hz.into_iter().map(|v| v.and_then(|f| {
+        if !f.is_finite() || f <= 0.0 { return None; }
+        let key = 69.0 + 12.0 * (f / 440.0).log2();
+        (0.0..=127.0).contains(&key).then_some(key)
+    })).collect();
+    finish(path,frames,duration,labels,options,cancel)
+}
+
+fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool) -> Result<MidiFile,String> {
+    if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
     // Ignore isolated octave/pitch spikes but preserve unvoiced frames.
     let mut smooth = frames.clone();
     for i in 2..frames.len().saturating_sub(2) {
@@ -73,7 +90,7 @@ pub fn transcribe(path: &Path, labels: Option<&Path>, options: Options, cancel: 
     }
     let mut time = TimeAxis::default();
     time.tempo[0].bpm = options.bpm;
-    let mut notes = segment(&smooth, options.min_ms.div_ceil(10) as usize, &time, mono.len() as f64 / RATE as f64);
+    let mut notes = segment(&smooth, options.min_ms.div_ceil(10) as usize, &time, duration);
     if notes.is_empty() { return Err("No stable pitched notes detected; try a lower confidence or minimum duration".into()); }
     let mut warnings = Vec::new();
     if let Some(path) = labels {

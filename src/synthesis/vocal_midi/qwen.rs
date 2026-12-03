@@ -14,10 +14,17 @@ pub struct Config {
     pub device: String,
     pub language: String,
     pub overrides: [PathBuf; 3],
+    pub separation: bool,
+    pub demucs_model: String,
+    pub demucs_cache: PathBuf,
+    pub rmvpe: bool,
+    pub rmvpe_model: PathBuf,
+    pub rmvpe_device: String,
+    pub rmvpe_threshold: f32,
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default() }
+        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03 }
     }
 }
 impl Config {
@@ -26,6 +33,30 @@ impl Config {
         if !self.overrides[index].as_os_str().is_empty() { return Ok(self.overrides[index].clone()); }
         let root = if self.root.as_os_str().is_empty() { crate::platform::config_directory()?.join("models").join("vocal-midi") } else { self.root.clone() };
         Ok(root.join(name))
+    }
+    fn model_root(&self) -> Result<PathBuf,String> {
+        if self.root.as_os_str().is_empty() { Ok(crate::platform::config_directory()?.join("models").join("vocal-midi")) } else { Ok(self.root.clone()) }
+    }
+    pub fn demucs_path(&self) -> Result<PathBuf,String> {
+        if self.demucs_cache.as_os_str().is_empty() { Ok(self.model_root()?.join("demucs-4.1.0")) } else { Ok(self.demucs_cache.clone()) }
+    }
+    pub fn demucs_name(&self) -> &str { if self.demucs_model == "htdemucs_ft" { "htdemucs_ft" } else { "htdemucs" } }
+    pub fn demucs_present(&self) -> bool {
+        self.demucs_path().is_ok_and(|p| {
+            fs::read_to_string(p.join(format!("{}.ready",self.demucs_name()))).is_ok_and(|s| {
+                let snapshot = PathBuf::from(s.trim());
+                snapshot.is_dir() && fs::read_dir(snapshot).is_ok_and(|entries| entries.filter_map(Result::ok).any(|e| e.path().extension().is_some_and(|x| x == "safetensors") && e.path().metadata().is_ok_and(|m|m.len()>0)))
+            })
+        })
+    }
+    pub fn rmvpe_path(&self) -> Result<PathBuf,String> {
+        if self.rmvpe_model.as_os_str().is_empty() { Ok(self.model_root()?.join("rmvpe").join("rmvpe.onnx")) } else { Ok(self.rmvpe_model.clone()) }
+    }
+    pub fn rmvpe_present(&self) -> bool { self.rmvpe_path().is_ok_and(|p| p.metadata().is_ok_and(|m|m.is_file() && m.len()>0)) }
+    pub fn pipeline_ready(&self, external_labels: bool) -> bool {
+        (!self.enabled || external_labels || self.ready())
+            && (!self.separation || (self.python_path().is_ok() && self.demucs_present()))
+            && (!self.rmvpe || (self.python_path().is_ok() && self.rmvpe_present()))
     }
     pub fn selected(&self) -> usize { self.asr.min(1) }
     pub fn python_path(&self) -> Result<PathBuf, String> {
@@ -54,7 +85,7 @@ pub fn model_files_present(path: &Path) -> bool {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Action { Probe, Install, Download(usize), DownloadPair }
+pub enum Action { Probe, Install, Download(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, InstallRmvpe, DownloadRmvpe }
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -115,17 +146,51 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
         Action::Install => run(config,&[arg("install")],cancel,Duration::from_secs(1800)),
         Action::Download(i) => download(i),
         Action::DownloadPair => Ok(format!("{}\n{}",download(config.selected())?,download(2)?)),
+        Action::ProbeExtra => run(config,&[arg("probe_extra")],cancel,Duration::from_secs(120)),
+        Action::InstallDemucs => run(config,&[arg("install_extra"),arg("demucs")],cancel,Duration::from_secs(1800)),
+        Action::InstallRmvpe => run(config,&[arg("install_extra"),arg("rmvpe")],cancel,Duration::from_secs(1800)),
+        Action::DownloadDemucs => run(config,&[arg("download_demucs"),config.demucs_path()?.into_os_string(),arg(config.demucs_name())],cancel,Duration::from_secs(7200)),
+        Action::DownloadRmvpe => run(config,&[arg("download_rmvpe"),config.rmvpe_path()?.into_os_string()],cancel,Duration::from_secs(7200)),
     }
 }
 
-pub fn transcribe(config: &Config, path: &Path, options: super::Options, cancel: &AtomicBool) -> Result<crate::midi::MidiFile,String> {
-    if !config.ready() { return Err("Select Python and download the selected ASR and aligner models first.".into()); }
-    let asr = config.model(config.selected())?;
-    let aligner = config.model(2)?;
+pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, options: super::Options, cancel: &AtomicBool) -> Result<crate::midi::MidiFile,String> {
+    if !config.pipeline_ready(external_labels.is_some()) { return Err("Configure and download the enabled models first.".into()); }
+    if !config.separation && !config.rmvpe && (!config.enabled || external_labels.is_some()) {
+        return super::transcribe(path,external_labels,options,cancel);
+    }
     let scratch = Scratch::new()?;
+    // Decode once with the native decoder, then hand all Python backends WAV.
+    let asset = super::super::instrumental::load_for_analysis(path)?;
+    let duration = asset.audio.duration_seconds();
+    if duration > 900.0 { return Err("Vocal transcription supports up to 15 minutes per job".into()); }
+    let source = scratch.0.join("input.wav");
+    super::super::audio::save_wav(&source,&asset.audio).map_err(|e|e.to_string())?;
+    drop(asset);
+    let vocals = scratch.0.join("vocals.wav");
+    let source = if config.separation {
+        run(config,&[arg("separate"),config.demucs_path()?.into_os_string(),arg(config.demucs_name()),source.into_os_string(),vocals.as_os_str().to_owned(),arg(&config.device)],cancel,Duration::from_secs(3600))?;
+        vocals
+    } else { source };
     let output = scratch.0.join("labels.json");
-    let _ = run(config,&[arg("transcribe"),asr.into_os_string(),aligner.into_os_string(),path.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language)],cancel,Duration::from_secs(3600))?;
-    super::transcribe(path,Some(&output),options,cancel)
+    let labels = if config.enabled && external_labels.is_none() {
+        run(config,&[arg("transcribe"),config.model(config.selected())?.into_os_string(),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language)],cancel,Duration::from_secs(3600))?;
+        Some(output.as_path())
+    } else { external_labels };
+    let mut file = if config.rmvpe {
+        let f0 = scratch.0.join("f0.json");
+        let threshold = if config.rmvpe_threshold.is_finite() { config.rmvpe_threshold.clamp(0.01,0.99) } else { 0.03 };
+        run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),arg(&config.rmvpe_device),arg(&threshold.to_string())],cancel,Duration::from_secs(3600))?;
+        let mut data = Vec::new();
+        fs::File::open(&f0).map_err(|e|e.to_string())?.take(8*1024*1024+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
+        if data.len()>8*1024*1024 { return Err("RMVPE F0 output exceeds 8 MiB".into()); }
+        let hz: Vec<Option<f32>> = serde_json::from_slice(&data).map_err(|e|e.to_string())?;
+        super::from_f0(path,hz,duration,labels,options,cancel)?
+    } else { super::transcribe(&source,labels,options,cancel)? };
+    if let Some(track) = file.tracks.first_mut() {
+        track.name = path.file_stem().map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Vocal transcription".into());
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
