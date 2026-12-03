@@ -5,7 +5,7 @@ import pathlib
 import tempfile
 import unittest
 import zipfile
-from qwen import word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch, onset_evidence
+from qwen import word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch, onset_evidence, track_pitch_candidates
 from types import SimpleNamespace
 
 class WorkerTests(unittest.TestCase):
@@ -80,6 +80,30 @@ class WorkerTests(unittest.TestCase):
         f=np.full(40,hz[base]);f[10:30]=hz[other]
         a=np.zeros((40,360));a[:,base]=.75;a[10:30,other]=.9
         np.testing.assert_array_equal(resolve_ambiguous_pitch(f,np.full(40,.9),a,.03),f)
+
+    def test_candidate_tracking_reduces_competing_pitch_switches(self):
+        import numpy as np
+        grid=10*2**((1997.3794084376191+20*np.arange(360))/1200)
+        base=int(np.argmin(abs(grid-440)));other=int(np.argmin(abs(grid-660)))
+        f=np.full(40,grid[base]);f[10:15]=grid[other];f[19:23]=grid[other]
+        a=np.zeros((40,360));a[:,base]=.9
+        for j in [*range(10,15),*range(19,23)]:
+            a[j,base]=.83;a[j,other]=.9
+        out=track_pitch_candidates(f,np.full(40,.9),a,np.ones(40,dtype=bool),np.zeros(40),.03)
+        np.testing.assert_allclose(out,grid[base],rtol=.001)
+        a[10:15,base]=.1
+        out=track_pitch_candidates(f,np.full(40,.9),a,np.ones(40,dtype=bool),np.zeros(40),.03)
+        np.testing.assert_allclose(out[10:15],grid[other],rtol=.001)
+
+    def test_candidate_tracking_preserves_long_change_and_restarts_at_gap(self):
+        import numpy as np
+        grid=10*2**((1997.3794084376191+20*np.arange(360))/1200)
+        base=int(np.argmin(abs(grid-440)));other=int(np.argmin(abs(grid-660)))
+        f=np.full(60,grid[base]);f[20:50]=grid[other]
+        a=np.zeros((60,360));a[:,base]=.9;a[20:50,base]=.75;a[20:50,other]=.9
+        valid=np.ones(60,dtype=bool);valid[19]=False;valid[50]=False
+        out=track_pitch_candidates(f,np.full(60,.9),a,valid,np.zeros(60),.03)
+        np.testing.assert_allclose(out[20:50],grid[other],rtol=.001)
 
     def test_reattack_evidence_distinguishes_sustained_tone(self):
         import numpy as np

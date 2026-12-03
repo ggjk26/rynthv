@@ -102,7 +102,9 @@ pub(super) fn from_external_midi(path: &Path, midi: &Path, labels: Option<&Path>
 fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool, onsets: Option<&[f32]>) -> Result<MidiFile,String> {
     if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
     let mut frames = frames;
-    if options.stabilize { repair_octaves(&mut frames); }
+    // The neural path already uses observed salience candidates; do not
+    // overwrite unsupported neural pitches with a guessed octave.
+    if options.stabilize && onsets.is_none() { repair_octaves(&mut frames); }
     // Ignore isolated octave/pitch spikes but preserve unvoiced frames.
     let mut smooth = frames.clone();
     for i in 2..frames.len().saturating_sub(2) {

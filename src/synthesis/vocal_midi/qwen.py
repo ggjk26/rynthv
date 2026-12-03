@@ -307,6 +307,84 @@ def resolve_ambiguous_pitch(frequency, confidence, activation, threshold):
         i = end
     return f
 
+def track_pitch_candidates(frequency, confidence, activation, eligible, onsets, threshold):
+    """Small Viterbi decoder over actual RMVPE local maxima, per voiced island.
+    Primary estimates retain their sub-bin pitch. Alternatives require >=72%
+    of the primary salience. Reattacks lower leap cost. No invented F0 in gaps.
+    """
+    import numpy as np
+    f=np.asarray(frequency,dtype=np.float64)
+    c=np.asarray(confidence,dtype=np.float64)
+    a=np.asarray(activation)
+    eligible=np.asarray(eligible,dtype=bool)
+    onsets=np.asarray(onsets,dtype=np.float64)
+    if a.shape!=(len(f),360) or len(c)!=len(f) or len(eligible)!=len(f) or len(onsets)!=len(f):
+        raise ValueError("Incompatible RMVPE candidate arrays")
+    out=f.copy()
+    cents=1997.3794084376191+20*np.arange(360)
+    bin_hz=10*2**(cents/1200)
+    valid=eligible & np.isfinite(f) & (f>=40) & (f<=2000) & np.isfinite(c) & (c>=threshold)
+    i=0
+    while i<len(f):
+        if not valid[i]:
+            i+=1
+            continue
+        end=i+1
+        while end<len(f) and valid[end]:
+            end+=1
+        states=[]
+        parents=[]
+        last_scores=None
+        last_hz=None
+        for k in range(i,end):
+            row=a[k]
+            hz=[float(f[k])]
+            relative=[1.0]
+            if np.isfinite(row).all():
+                primary=max(float(c[k]),1e-8)
+                maxima=np.flatnonzero((row>=np.r_[0,row[:-1]]) & (row>=np.r_[row[1:],0]) & (row>=max(threshold,.72*primary)))
+                for p in sorted(maxima,key=lambda p:float(row[p]),reverse=True):
+                    candidate=float(bin_hz[p])
+                    if not 40<=candidate<=2000 or any(abs(12*np.log2(candidate/h))<0.8 for h in hz):
+                        continue
+                    lo,hi=max(0,p-2),min(360,p+3)
+                    w=np.maximum(row[lo:hi],0)
+                    if w.sum()<=0:
+                        continue
+                    candidate=10*2**(float(np.dot(w,cents[lo:hi])/w.sum())/1200)
+                    if not 40<=candidate<=2000:
+                        continue
+                    hz.append(candidate)
+                    relative.append(min(1.0,float(row[p])/primary))
+                    if len(hz)>=4:break
+            hz=np.asarray(hz)
+            # Prefer the original estimate when equally supported; alternatives
+            # must win from actual continuity rather than a hard pitch prior.
+            emission=-np.log(np.maximum(relative,1e-8))
+            emission[1:]+=.025
+            if last_scores is None:
+                scores=emission
+                parent=np.zeros(len(hz),dtype=np.int8)
+            else:
+                distance=np.abs(12*np.log2(hz[None,:]/last_hz[:,None]))
+                cost=np.minimum(.8,.055*distance+.21*(distance>=1.5))
+                # Real consonant/attack evidence makes a leap less expensive.
+                cost*=1-.85*np.clip(max(onsets[k],onsets[k-1]),0,1)
+                total=last_scores[:,None]+cost
+                parent=np.argmin(total,axis=0).astype(np.int8)
+                scores=total[parent,np.arange(len(hz))]+emission
+            scores-=scores.min()
+            states.append(hz)
+            parents.append(parent)
+            last_scores=scores
+            last_hz=hz
+        state=int(np.argmin(last_scores))
+        for k in range(end-1,i-1,-1):
+            out[k]=states[k-i][state]
+            state=int(parents[k-i][state])
+        i=end
+    return out
+
 def onset_evidence(mono, count):
     """10 ms acoustic reattack evidence, not phoneme timestamps."""
     import numpy as np
@@ -378,12 +456,21 @@ def rmvpe_pitch(path, audio, output, device, threshold, mixed="0"):
         local_peak = maximum_filter1d(energy, size=101, mode="nearest")
     else:
         local_peak = None
+    onsets=onset_evidence(mono,count)
     for start in range(0, count, 3000):
         end = min(count, start + 3000)
         left, right = max(0, start - 100), min(count, end + 100)
         t, f, c, activation = model.predict(audio=mono[left*160:right*160], sr=16000)
         if mixed:
-            f = resolve_ambiguous_pitch(f,c,activation,threshold)
+            indexes=left+np.rint(t*100).astype(int)
+            eligible=(indexes>=0)&(indexes<count)
+            evidence=np.zeros(len(indexes),dtype=np.float64)
+            for j in np.flatnonzero(eligible):
+                index=indexes[j]
+                evidence[j]=onsets[index]
+                eligible[j]=energy[index]>=floor and not (
+                    local_peak is not None and energy[index]<local_peak[index]*0.025 and c[j]<max(.12,threshold))
+            f=track_pitch_candidates(f,c,activation,eligible,evidence,threshold)
         for time, frequency, confidence in zip(t, f, c):
             index = left + round(float(time) * 100)
             if not start <= index < end:
@@ -395,7 +482,6 @@ def rmvpe_pitch(path, audio, output, device, threshold, mixed="0"):
             if local_peak is not None and energy[index] < local_peak[index]*0.025 and confidence < max(0.12,threshold):
                 continue
             frames[index] = float(frequency)
-    onsets=onset_evidence(mono,count)
     pathlib.Path(output).write_text(json.dumps({"hz":frames,"onsets":onsets.tolist()}, allow_nan=False), encoding="utf-8")
     print("RMVPE provider:", actual, "| Frames:", count)
 
