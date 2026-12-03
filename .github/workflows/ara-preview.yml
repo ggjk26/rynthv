@@ -40,7 +40,7 @@ jobs:
         run: |
           cmake -S plugins/vst3 -B ara-build -A x64 "-DVST3_SDK=$((Resolve-Path vst3sdk).Path)" "-DARA_SDK=$((Resolve-Path ara-sdk).Path)" -DRYNTHV_ENABLE_ARA=ON
           if ($LASTEXITCODE -ne 0) { throw "ARA configuration failed" }
-          cmake --build ara-build --config Release --target RynthV-ARA rynthv-timeline-tests --parallel 2
+          cmake --build ara-build --config Release --target RynthV-ARA rynthv-timeline-tests rynthv-render-session-tests --parallel 2
           if ($LASTEXITCODE -ne 0) { throw "ARA build or VST validator failed" }
           ctest --test-dir ara-build -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw "Region tests failed" }
