@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+ xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+ xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
- IgnorableNamespaces="uap rescap">
+ IgnorableNamespaces="uap uap3 desktop rescap">
  <Identity Name="RynthV.Desktop" Publisher="CN=RynthV" Version="0.1.0.0" ProcessorArchitecture="x64"/>
  <Properties><DisplayName>RynthV</DisplayName><PublisherDisplayName>RynthV</PublisherDisplayName><Logo>Assets\StoreLogo.png</Logo></Properties>
  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0"/></Dependencies>
@@ -10,6 +12,11 @@
  <Applications><Application Id="RynthV" Executable="rynthv.exe" EntryPoint="Windows.FullTrustApplication">
  <uap:VisualElements DisplayName="RynthV" Description="Singing voice synthesis workstation" BackgroundColor="transparent"
  Square150x150Logo="Assets\Square150.png" Square44x44Logo="Assets\Square44.png"/>
+ <Extensions>
+   <uap3:Extension Category="windows.appExecutionAlias" Executable="rynthv-daw-render.exe" EntryPoint="Windows.FullTrustApplication">
+     <uap3:AppExecutionAlias><desktop:ExecutionAlias Alias="rynthv-daw-render-bridge.exe"/></uap3:AppExecutionAlias>
+   </uap3:Extension>
+ </Extensions>
  </Application></Applications>
  <Capabilities><rescap:Capability Name="runFullTrust"/></Capabilities>
 </Package>
