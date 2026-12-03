@@ -1,0 +1,335 @@
+// RynthV project instrument. Native model rendering occurs in a separate
+// process; process() only reads the prepared PCM on the DAW sample clock.
+#include "public.sdk/source/vst/vstsinglecomponenteffect.h"
+#include "public.sdk/source/main/pluginfactory.h"
+#include "pluginterfaces/vst/ivstprocesscontext.h"
+#include "pluginterfaces/base/ibstream.h"
+#include <windows.h>
+#include <commdlg.h>
+#include <commctrl.h>
+#include <shobjidl.h>
+#include <algorithm>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+#include <atomic>
+#include <stdexcept>
+#include <cstdint>
+
+using namespace Steinberg;
+using namespace Steinberg::Vst;
+namespace fs = std::filesystem;
+namespace {
+const FUID kInstrumentId(0x42B911E7,0xEA3341AC,0xA28BFA01,0x716DBB83);
+constexpr unsigned maxPath = 32767;
+constexpr std::size_t maxSamples = 48000ull*600;
+
+std::wstring quote(const std::wstring& s) {
+    std::wstring result=L"\"";
+    unsigned n=0;
+    for (auto ch:s) {
+        if(ch==L'\\'){++n;continue;}
+        result.append(ch==L'"' ? n*2+1:n,L'\\');
+        n=0; result+=ch;
+    }
+    result.append(n*2,L'\\'); return result+L"\"";
+}
+fs::path rendererPath() {
+    HMODULE module=nullptr;
+    static int anchor;
+    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+       reinterpret_cast<LPCWSTR>(&anchor),&module)) throw std::runtime_error("Cannot locate plug-in module");
+    std::wstring filename(32768,L'\0');
+    DWORD len=GetModuleFileNameW(module,filename.data(),static_cast<DWORD>(filename.size()));
+    if(!len||len>=filename.size()) throw std::runtime_error("Invalid module path");
+    filename.resize(len);
+    return fs::path(filename).parent_path().parent_path()/L"Resources"/L"rynthv-daw-render.exe";
+}
+struct TempDir {
+    fs::path path;
+    TempDir() {
+        GUID id; if(CoCreateGuid(&id)!=S_OK) throw std::runtime_error("Cannot allocate job ID");
+        wchar_t name[40]; StringFromGUID2(id,name,40);
+        path=fs::temp_directory_path()/(std::wstring(L"RynthV-")+name);
+        if(!fs::create_directory(path)) throw std::runtime_error("Cannot create render directory");
+    }
+    ~TempDir(){std::error_code e; fs::remove_all(path,e);}
+};
+// Only the bridge's IEEE float32 mono 48 kHz PCM is accepted.
+std::vector<float> readWav(const fs::path& path) {
+    if(fs::file_size(path)>maxSamples*4+65536) throw std::runtime_error("WAV too large");
+    std::ifstream f(path,std::ios::binary);
+    auto read=[&](void* data,std::streamsize size){
+        if(!f.read(static_cast<char*>(data),size)) throw std::runtime_error("Invalid WAV");
+    };
+    auto word=[&](){uint32_t n;read(&n,4);return n;};
+    char id[4];read(id,4); if(std::memcmp(id,"RIFF",4))throw std::runtime_error("Not RIFF");
+    word();read(id,4);if(std::memcmp(id,"WAVE",4))throw std::runtime_error("Not WAVE");
+    bool fmt=false;
+    while(f.peek()!=EOF) {
+        read(id,4); uint32_t size=word();
+        auto start=f.tellg();
+        if(!std::memcmp(id,"fmt ",4)) {
+            uint16_t type,channels,bits,align; uint32_t rate,bytes;
+            if(size<16)throw std::runtime_error("Short WAV format");
+            read(&type,2);read(&channels,2);read(&rate,4);read(&bytes,4);read(&align,2);read(&bits,2);
+            fmt=type==3&&channels==1&&rate==48000&&bits==32&&align==4;
+        } else if(!std::memcmp(id,"data",4)) {
+            if(!fmt||size%4||size/4>maxSamples||!size)throw std::runtime_error("Invalid float WAV data");
+            std::vector<float> result(size/4);read(result.data(),size);
+            for(float v:result)if(!std::isfinite(v))throw std::runtime_error("Nonfinite PCM");
+            return result;
+        }
+        f.seekg(start+std::streamoff(size)+std::streamoff(size%2));
+        if(!f) break;
+    }
+    throw std::runtime_error("No PCM data");
+}
+struct Job { std::wstring project,voice; uint64_t generation=0; };
+std::vector<float> render(const Job& job,const std::atomic<uint64_t>& current) {
+    TempDir temp;
+    auto exe=rendererPath(), wav=temp.path/L"vocal.wav";
+    if(!fs::is_regular_file(exe))throw std::runtime_error("RynthV render helper missing");
+    std::wstring cmd=quote(exe.wstring())+L" --project "+quote(job.project)+L" --wav "+quote(wav.wstring());
+    if(!job.voice.empty())cmd+=L" --voice "+quote(job.voice);
+    STARTUPINFOW si{};si.cb=sizeof(si); PROCESS_INFORMATION pi{};
+    if(!CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,
+                       temp.path.c_str(),&si,&pi))throw std::runtime_error("Cannot start render helper");
+    CloseHandle(pi.hThread);
+    // A job object prevents orphan Python/Torch workers when the host closes
+    // or the user selects another project. Never terminate unrelated tasks.
+    HANDLE group=CreateJobObjectW(nullptr,nullptr);
+    if(group) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
+        limit.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if(!SetInformationJobObject(group,JobObjectExtendedLimitInformation,&limit,sizeof(limit))
+           || !AssignProcessToJobObject(group,pi.hProcess)) { CloseHandle(group);group=nullptr; }
+    }
+    DWORD exitCode=1;
+    while(true) {
+        auto result=WaitForSingleObject(pi.hProcess,100);
+        if(result==WAIT_OBJECT_0){GetExitCodeProcess(pi.hProcess,&exitCode);break;}
+        if(result==WAIT_FAILED||current.load()!=job.generation) {
+            if(group)TerminateJobObject(group,1);else TerminateProcess(pi.hProcess,1);
+            WaitForSingleObject(pi.hProcess,5000);break;
+        }
+    }
+    CloseHandle(pi.hProcess); if(group)CloseHandle(group);
+    if(exitCode!=0)throw std::runtime_error("Render failed; check project voice and RynthV settings");
+    return readWav(wav);
+}
+class Instrument;
+class View final : public CPluginView {
+    Instrument* owner;
+    HWND panel=nullptr,status=nullptr;
+    static LRESULT CALLBACK callback(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
+public:
+    explicit View(Instrument*);
+    ~View() override;
+    tresult PLUGIN_API isPlatformTypeSupported(FIDString type) override {
+        return type&&!std::strcmp(type,kPlatformTypeHWND)?kResultTrue:kResultFalse;
+    }
+    tresult PLUGIN_API attached(void* parent,FIDString type) override;
+    tresult PLUGIN_API removed() override;
+};
+
+class Instrument final : public SingleComponentEffect {
+    std::mutex jobMutex, pcmMutex;
+    std::condition_variable cv;
+    Job job;
+    std::atomic<uint64_t> generation{0};
+    bool stopping=false, pending=false;
+    std::thread worker;
+    std::vector<float> pcm;
+    std::wstring status=L"Select an RVP/SVP project. Rendering happens outside the DAW.";
+    std::atomic<double> rate{48000.0};
+    void work() {
+        while(true) {
+            Job next;
+            { std::unique_lock<std::mutex> lock(jobMutex);
+              cv.wait(lock,[&]{return stopping||pending;});
+              if(stopping)return;
+              next=job;pending=false; }
+            if(next.project.empty())continue;
+            try {
+                auto result=render(next,generation);
+                std::lock_guard<std::mutex> jobs(jobMutex);
+                if(next.generation==generation.load()){
+                    {std::lock_guard<std::mutex> audio(pcmMutex); pcm.swap(result);}
+                    status=L"Ready. Play the DAW timeline from the corresponding project position.";
+                }
+            } catch(const std::exception& e) {
+                std::lock_guard<std::mutex> jobs(jobMutex);
+                if(next.generation==generation.load()) {
+                    std::string message=e.what();
+                    status.assign(message.begin(),message.end());
+                }
+            }
+        }
+    }
+    void stop() {
+        {std::lock_guard<std::mutex> lock(jobMutex);stopping=true;++generation;}
+        cv.notify_all(); if(worker.joinable())worker.join();
+    }
+    void submit(std::wstring project,std::wstring voice) {
+        std::lock_guard<std::mutex> lock(jobMutex);
+        job={std::move(project),std::move(voice),++generation};
+        {std::lock_guard<std::mutex> audio(pcmMutex);pcm.clear();}
+        pending=!job.project.empty();
+        status=pending?L"Rendering project in the background...":L"Select a project.";
+        cv.notify_one();
+    }
+public:
+    static FUnknown* create(void*) { return static_cast<IComponent*>(new Instrument); }
+    ~Instrument() override {stop();}
+    tresult PLUGIN_API initialize(FUnknown* ctx) override {
+        if(SingleComponentEffect::initialize(ctx)!=kResultOk)return kResultFalse;
+        addAudioOutput(STR16("Stereo Output"),SpeakerArr::kStereo);
+        addEventInput(STR16("MIDI (timeline mode)"),16);
+        processContextRequirements.needProjectTimeMusic();
+        processContextRequirements.needTransportState();
+        try {worker=std::thread([this]{work();});} catch(...){return kResultFalse;}
+        return kResultOk;
+    }
+    tresult PLUGIN_API terminate() override {stop();return SingleComponentEffect::terminate();}
+    tresult PLUGIN_API setBusArrangements(SpeakerArrangement* in,int32 ni,SpeakerArrangement* out,int32 no) override {
+        if(ni!=0||no!=1||!out||out[0]!=SpeakerArr::kStereo)return kResultFalse;
+        return SingleComponentEffect::setBusArrangements(in,ni,out,no);
+    }
+    tresult PLUGIN_API setupProcessing(ProcessSetup& setup) override {
+        if(!std::isfinite(setup.sampleRate)||setup.sampleRate<=0)return kResultFalse;
+        rate.store(setup.sampleRate);return SingleComponentEffect::setupProcessing(setup);
+    }
+    tresult PLUGIN_API canProcessSampleSize(int32 size) override {
+        return size==kSample32?kResultTrue:kResultFalse;
+    }
+    tresult PLUGIN_API setProcessing(TBool) override {return kResultOk;}
+    tresult PLUGIN_API process(ProcessData& data) override {
+        if(data.numOutputs<1||data.numSamples<=0)return kResultOk;
+        auto& bus=data.outputs[0];
+        if(data.symbolicSampleSize!=kSample32||!bus.channelBuffers32)return kResultFalse;
+        const auto flags=bus.numChannels>=64?~uint64_t(0):((uint64_t(1)<<bus.numChannels)-1);
+        bus.silenceFlags=flags;
+        for(int32 c=0;c<bus.numChannels;++c)
+            if(bus.channelBuffers32[c])std::fill_n(bus.channelBuffers32[c],data.numSamples,0.f);
+        if(!data.processContext||!(data.processContext->state&ProcessContext::kPlaying))return kResultOk;
+        // Never wait for model loading, file IO or cache publication.
+        std::unique_lock<std::mutex> lock(pcmMutex,std::try_to_lock);
+        if(!lock||pcm.empty())return kResultOk;
+        const double step=48000./rate.load();
+        double pos=double(data.processContext->projectTimeSamples)*step;
+        bool audible=false;
+        for(int32 i=0;i<data.numSamples;++i,pos+=step) {
+            if(pos<0||pos>=double(pcm.size()))continue;
+            auto k=static_cast<std::size_t>(pos);float a=pcm[k],b=k+1<pcm.size()?pcm[k+1]:0.f;
+            float value=a+(b-a)*float(pos-double(k));audible|=value!=0.f;
+            for(int32 c=0;c<bus.numChannels;++c)if(bus.channelBuffers32[c])bus.channelBuffers32[c][i]=value;
+        }
+        if(audible)bus.silenceFlags=0;
+        return kResultOk;
+    }
+    IPlugView* PLUGIN_API createView(FIDString name) override {
+        return name&&!std::strcmp(name,ViewType::kEditor)?new View(this):nullptr;
+    }
+    std::wstring message(){std::lock_guard<std::mutex> lock(jobMutex);return status;}
+    void chooseProject(HWND window) {
+        wchar_t path[32768]={};
+        OPENFILENAMEW ofn{};ofn.lStructSize=sizeof(ofn);ofn.hwndOwner=window;
+        ofn.lpstrFilter=L"RynthV / SVP projects\0*.rvp;*.svp\0\0";ofn.lpstrFile=path;ofn.nMaxFile=32768;
+        ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+        if(GetOpenFileNameW(&ofn)){std::wstring voice;{std::lock_guard<std::mutex> lock(jobMutex);voice=job.voice;}
+            submit(path,voice);setDirty(true);}
+    }
+    void chooseVoice(HWND window,bool folder) {
+        std::wstring voice;
+        if(folder) {
+            IFileOpenDialog* dialog=nullptr;
+            if(SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)))) {
+                DWORD options=0;dialog->GetOptions(&options);dialog->SetOptions(options|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM);
+                if(SUCCEEDED(dialog->Show(window))) {
+                    IShellItem* item=nullptr;
+                    if(SUCCEEDED(dialog->GetResult(&item))) {
+                        PWSTR p=nullptr;if(SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&p))){voice=p;CoTaskMemFree(p);}item->Release();
+                    }
+                }
+                dialog->Release();
+            }
+        } else {
+            wchar_t path[32768]={};OPENFILENAMEW ofn{};ofn.lStructSize=sizeof(ofn);ofn.hwndOwner=window;
+            ofn.lpstrFilter=L"Voice bank\0*.nofs\0\0";ofn.lpstrFile=path;ofn.nMaxFile=32768;
+            ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+            if(GetOpenFileNameW(&ofn))voice=path;
+        }
+        if(!voice.empty()){std::wstring project;{std::lock_guard<std::mutex> lock(jobMutex);project=job.project;}
+            submit(project,voice);setDirty(true);}
+    }
+    void refresh(){Job copy;{std::lock_guard<std::mutex> lock(jobMutex);copy=job;}submit(copy.project,copy.voice);}
+    tresult PLUGIN_API getState(IBStream* stream) override {
+        if(!stream)return kResultFalse;Job copy;
+        {std::lock_guard<std::mutex> lock(jobMutex);copy=job;}
+        auto write=[&](const std::wstring& s){
+            uint32 n=static_cast<uint32>(s.size());if(n>maxPath)return false;
+            return stream->write(&n,4)==kResultOk&&(!n||stream->write(const_cast<wchar_t*>(s.data()),n*2)==kResultOk);
+        };
+        uint32 magic=0x31564E52;
+        return stream->write(&magic,4)==kResultOk&&write(copy.project)&&write(copy.voice)?kResultOk:kResultFalse;
+    }
+    tresult PLUGIN_API setState(IBStream* stream) override {
+        if(!stream)return kResultFalse;
+        auto read=[&](void* p,int32 n){int32 got=0;return stream->read(p,n,&got)==kResultOk&&got==n;};
+        auto str=[&](std::wstring& s){uint32 n=0;if(!read(&n,4)||n>maxPath)return false;s.resize(n);
+            return (!n||read(s.data(),n*2))&&s.find(L'\0')==std::wstring::npos;};
+        uint32 magic=0;std::wstring project,voice;
+        if(!read(&magic,4)||magic!=0x31564E52||!str(project)||!str(voice))return kResultFalse;
+        // DAW projects may store relative paths; accept absolute paths only.
+        if((!project.empty()&&!fs::path(project).is_absolute())||(!voice.empty()&&!fs::path(voice).is_absolute()))return kResultFalse;
+        submit(project,voice);return kResultOk;
+    }
+};
+
+View::View(Instrument* p):owner(p){owner->addRef();setRect(ViewRect(0,0,560,220));}
+View::~View(){removed();owner->release();}
+tresult View::attached(void* parent,FIDString type) {
+    if(panel||!parent||isPlatformTypeSupported(type)!=kResultTrue)return kResultFalse;
+    panel=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE,0,0,560,220,(HWND)parent,nullptr,nullptr,nullptr);
+    if(!panel)return kResultFalse;
+    SetWindowSubclass(panel,callback,1,reinterpret_cast<DWORD_PTR>(this));
+    auto label=[&](const wchar_t* text,int x,int y,int w,int h){
+        return CreateWindowExW(0,L"STATIC",text,WS_CHILD|WS_VISIBLE,x,y,w,h,panel,nullptr,nullptr,nullptr);
+    };
+    auto button=[&](const wchar_t* text,int x,int y,int w,int id){
+        CreateWindowExW(0,L"BUTTON",text,WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,x,y,w,30,panel,(HMENU)(INT_PTR)id,nullptr,nullptr);
+    };
+    label(L"RynthV  |  Project instrument",16,16,520,24);
+    button(L"Open RVP / SVP",16,50,158,1);button(L"Voice file",184,50,104,2);
+    button(L"SV2 folder",298,50,104,3);button(L"Re-render",412,50,132,4);
+    status=label(owner->message().c_str(),16,94,528,72);
+    label(L"Timeline-synced cached vocals. Edit in RynthV, save, then Re-render.",16,174,528,32);
+    SetTimer(panel,1,300,nullptr);
+    return CPluginView::attached(parent,type);
+}
+tresult View::removed() {
+    if(panel){KillTimer(panel,1);RemoveWindowSubclass(panel,callback,1);DestroyWindow(panel);panel=nullptr;status=nullptr;}
+    return CPluginView::removed();
+}
+LRESULT CALLBACK View::callback(HWND hwnd,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR ref) {
+    auto* view=reinterpret_cast<View*>(ref);
+    if(message==WM_COMMAND&&HIWORD(w)==BN_CLICKED){
+        switch(LOWORD(w)){case 1:view->owner->chooseProject(hwnd);break;case 2:view->owner->chooseVoice(hwnd,false);break;
+        case 3:view->owner->chooseVoice(hwnd,true);break;case 4:view->owner->refresh();break;}
+        return 0;
+    }
+    if(message==WM_TIMER&&view->status){SetWindowTextW(view->status,view->owner->message().c_str());return 0;}
+    return DefSubclassProc(hwnd,message,w,l);
+}
+}
+BEGIN_FACTORY_DEF("RynthV", "https://github.com/ggjk26/rynthv", "")
+DEF_CLASS2(INLINE_UID_FROM_FUID(kInstrumentId), PClassInfo::kManyInstances,
+    kVstAudioEffectClass, "RynthV", 0, PlugType::kInstrument, "0.1.0", kVstVersionString, Instrument::create)
+END_FACTORY
