@@ -13,6 +13,7 @@
 #include "ara_bridge.h"
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #include <commdlg.h>
 #include <commctrl.h>
 #include <shobjidl.h>
