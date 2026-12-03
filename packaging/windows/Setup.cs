@@ -26,10 +26,28 @@ internal sealed class Setup : Form {
     bool busy;
     static Assembly AssemblySelf { get { return Assembly.GetExecutingAssembly(); } }
 
-    [STAThread] static void Main() {
+    [STAThread] static int Main(string[] args) {
+        if (args.Length == 1 && args[0] == "--verify-payload") return VerifyPayload();
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new Setup());
+        return 0;
+    }
+    static int VerifyPayload() {
+        try {
+            using (var msix = AssemblySelf.GetManifestResourceStream("RynthV.msix"))
+            using (var archive = new ZipArchive(msix,ZipArchiveMode.Read)) {
+                foreach (string name in new[] {"AppxManifest.xml","AppxSignature.p7x","rynthv.exe","rynthv-daw-render.exe"}) {
+                    if (archive.GetEntry(name) == null) return 2;
+                }
+            }
+            using (var vst = AssemblySelf.GetManifestResourceStream("RynthV.vst3.zip")) {
+                if (vst != null) using (var archive = new ZipArchive(vst,ZipArchiveMode.Read)) {
+                    if (archive.GetEntry("RynthV.vst3/Contents/x86_64-win/RynthV.vst3") == null) return 3;
+                }
+            }
+            return 0;
+        } catch { return 1; }
     }
     Setup() {
         Text = "RynthV Setup"; ClientSize = new Size(690,510);
@@ -162,10 +180,14 @@ internal sealed class Setup : Form {
         string pythonExe = Path.Combine(env,"Scripts","python.exe");
         if (!File.Exists(pythonExe)) Run(exe,"-E","-m","venv",env);
         Log("Downloading " + backend + " packages from " + index + "...");
+        // device.py uses NumPy to serialize float32 results. Neither wheel's
+        // dependency list guarantees NumPy, so explicitly install it.
         Run(pythonExe,"-E","-m","pip","--isolated","install","--disable-pip-version-check","--only-binary=:all:","--index-url",index,package);
+        Run(pythonExe,"-E","-m","pip","--isolated","install","--disable-pip-version-check","--only-binary=:all:","--index-url","https://pypi.org/simple","numpy");
+        Run(pythonExe,"-E","-m","pip","--isolated","check");
         string check = backend == "cuda"
-            ? "import torch; assert torch.version.cuda is not None; print(torch.__version__, 'CUDA available:', torch.cuda.is_available())"
-            : "import torch, torch_directml; print(torch.__version__, 'DirectML imported')";
+            ? "import torch,numpy; assert torch.version.cuda is not None; print(torch.__version__, 'CUDA available:', torch.cuda.is_available()); d=torch.device('cuda') if torch.cuda.is_available() else None; print((torch.ones((2,2),device=d) @ torch.ones((2,2),device=d)).cpu().numpy()) if d else print('WARNING: CUDA unavailable; CPU fallback remains enabled')"
+            : "import torch,numpy,torch_directml; d=torch_directml.device(); print(torch.__version__, (torch.ones((2,2),device=d) @ torch.ones((2,2),device=d)).cpu().numpy())";
         Run(pythonExe,"-E","-c",check);
     }
     void InstallVst(string temp) {
@@ -178,7 +200,11 @@ internal sealed class Setup : Form {
         Directory.CreateDirectory(dest);
         string target = Path.Combine(dest,"RynthV.vst3");
         if (Directory.Exists(target)) throw new Exception("Existing VST3 bundle found. Close DAWs and remove the old RynthV.vst3 before upgrading.");
-        CopyDirectory(source,target);
+        // Stage on the destination volume, then rename atomically. A failed
+        // copy never leaves a half-installed VST3 visible to a scanner.
+        string pending = Path.Combine(dest,"RynthV-install-"+Guid.NewGuid().ToString("N"));
+        try { CopyDirectory(source,pending); Directory.Move(pending,target); }
+        finally { if (Directory.Exists(pending)) Directory.Delete(pending,true); }
         Log("VST3 installed at " + target + ". Rescan plug-ins in your DAW.");
     }
     static void CopyDirectory(string source,string target) {
