@@ -43,7 +43,10 @@ internal sealed class Setup : Form {
             }
             using (var vst = AssemblySelf.GetManifestResourceStream("RynthV.vst3.zip")) {
                 if (vst != null) using (var archive = new ZipArchive(vst,ZipArchiveMode.Read)) {
-                    if (archive.GetEntry("RynthV.vst3/Contents/x86_64-win/RynthV.vst3") == null) return 3;
+                    bool found = false;
+                    foreach (var entry in archive.Entries)
+                        if (entry.FullName.Replace('\\','/') == "RynthV.vst3/Contents/x86_64-win/RynthV.vst3") found = true;
+                    if (!found) return 3;
                 }
             }
             return 0;
@@ -183,7 +186,7 @@ internal sealed class Setup : Form {
         // device.py uses NumPy to serialize float32 results. Neither wheel's
         // dependency list guarantees NumPy, so explicitly install it.
         Run(pythonExe,"-E","-m","pip","--isolated","install","--disable-pip-version-check","--only-binary=:all:","--index-url",index,package);
-        Run(pythonExe,"-E","-m","pip","--isolated","install","--disable-pip-version-check","--only-binary=:all:","--index-url","https://pypi.org/simple","numpy");
+        Run(pythonExe,"-E","-m","pip","--isolated","install","--disable-pip-version-check","--only-binary=:all:","--index-url","https://pypi.org/simple",backend == "directml" ? "numpy==1.26.4" : "numpy");
         Run(pythonExe,"-E","-m","pip","--isolated","check");
         string check = backend == "cuda"
             ? "import torch,numpy; assert torch.version.cuda is not None; print(torch.__version__, 'CUDA available:', torch.cuda.is_available()); d=torch.device('cuda') if torch.cuda.is_available() else None; print((torch.ones((2,2),device=d) @ torch.ones((2,2),device=d)).cpu().numpy()) if d else print('WARNING: CUDA unavailable; CPU fallback remains enabled')"
