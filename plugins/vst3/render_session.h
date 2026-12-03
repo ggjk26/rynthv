@@ -28,6 +28,7 @@ public:
     Job job;
     std::vector<float> pcm;
     std::string pcmSource;
+    std::uint64_t pcmRevision=0; // guarded by pcmMutex
     std::wstring status=L"Select an RVP/SVP project.";
     std::atomic<std::uint64_t> generation{0};
     using ErrorText = std::wstring(*)(const char*);
@@ -48,7 +49,7 @@ public:
         // but never play audio belonging to a different project/voice/source.
         if(!same||job.project.empty()) {
             std::lock_guard<std::mutex> audio(pcmMutex);
-            pcm.clear();pcmSource.clear();
+            pcm.clear();pcmSource.clear();++pcmRevision;
         }
         pending=!job.project.empty();
         status=pending?(same?L"Updating render (previous cache retained if available)...":L"Rendering project..."):L"Select a project.";
@@ -83,7 +84,7 @@ private:
                 auto result=render(next,generation);
                 std::lock_guard<std::mutex> lock(jobMutex);
                 if(next.generation!=generation.load())continue;
-                {std::lock_guard<std::mutex> audio(pcmMutex);pcm.swap(result);pcmSource=next.sourceId;}
+                {std::lock_guard<std::mutex> audio(pcmMutex);pcm.swap(result);pcmSource=next.sourceId;++pcmRevision;}
                 status=L"Ready. Play the DAW timeline.";
             } catch(const std::exception& error) {
                 std::lock_guard<std::mutex> lock(jobMutex);
