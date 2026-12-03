@@ -169,9 +169,7 @@ impl ExplicitScore {
                 .unwrap_or(language);
             let note_language = lexicon.note_language(note, inherited_language)?;
             let explicit = note.phonemes.trim();
-            let placeholder = explicit.is_empty()
-                || crate::model::is_sustain_lyric(explicit)
-                || matches!(explicit, "sil" | "pau");
+            let placeholder = sustain_placeholder(explicit);
             let syllables = if extension {
                 let override_phones = if placeholder {
                     None
@@ -263,6 +261,16 @@ impl ExplicitScore {
         // and moves leading consonants into the preceding temporal record.
         Ok(score)
     }
+}
+
+/// Imported and previously frozen continuation labels may contain a literal
+/// prefix or several silence tokens. Only discard these placeholder readings
+/// for a sustain lyric; an explicit audible phone (or breath) remains an override.
+fn sustain_placeholder(reading: &str) -> bool {
+    let reading = reading.trim();
+    let reading = reading.strip_prefix('.').unwrap_or(reading);
+    reading.split_whitespace().all(|token|
+        crate::model::is_sustain_lyric(token) || matches!(token, "sil" | "pau"))
 }
 
 /// Select the last vowel nucleus of a source note when present. When there
@@ -364,4 +372,78 @@ fn seconds_at(mapping: &TempoMapping, position: GlobalBlick) -> Result<f64> {
         return Err(VoiceError::new("Project time mapping is non-finite"));
     }
     Ok(seconds)
+}
+
+#[cfg(test)]
+mod sustain_tests {
+    use super::*;
+    use crate::{model::{Note, Project}, synthesis::plan::Planner};
+
+    #[test]
+    fn sustain_placeholder_formats_do_not_hide_audible_overrides() {
+        for text in ["", "-", "  － ", "ー", "sil", "pau", ".sil", "sil pau", ". sil sil", "- sil"] {
+            assert!(sustain_placeholder(text), "{text:?}");
+        }
+        for text in ["a", ".m", "k a", "br", "sil a"] {
+            assert!(!sustain_placeholder(text), "{text:?}");
+        }
+        assert!(!crate::model::is_sustain_lyric("スーパー"));
+        assert!(!crate::model::is_sustain_lyric("しょう"));
+    }
+
+    #[test]
+    fn continuation_chain_is_resolved_before_lexicon_for_all_voice_families() {
+        let tree = crate::synthesis::voice::test_sustain_phone_tree().unwrap();
+        let frontend = LyricFrontend::new(None, "japanese", &["japanese".to_owned()]).unwrap();
+        let mut project = Project::default();
+        let group = &mut project.tracks[0].main_group;
+        // The two final notes are separated by a genuine rest. An isolated
+        // sustain must not invent a vowel across a silent gap.
+        let source = [
+            (0, 60, "-", "", "sil", 0),
+            (1, 60, ".k a", "", "a", 0),
+            (2, 64, "-", "sil", "a", 2),
+            (3, 67, "ー", ".sil pau", "a", 2),
+            (4, 69, "－", "m", "m", 2),
+            (5, 71, "-", "", "m", 2),
+            (6, 60, "br", "", "br", 0),
+            (7, 60, "-", "", "sil", 0),
+            (8, 62, ".e", "", "e", 0),
+            (10, 62, "-", "", "sil", 0),
+        ];
+        let mut expected = Vec::new();
+        for (beat,pitch,lyric,phonemes,token,kind) in source {
+            let mut note = Note::new(beat * QUARTER, QUARTER, pitch);
+            note.lyrics = lyric.to_owned();
+            note.phonemes = phonemes.to_owned();
+            expected.push((note.id, token, kind, pitch));
+            group.notes.push(note);
+        }
+        let mut planner = Planner::default();
+        let plan = planner.update(&project, 1, |_| None);
+        let input = &plan.requests.values().next().unwrap().input;
+        for family in [VoiceFamily::Sv1, VoiceFamily::Sv2Compatible, VoiceFamily::Sv2] {
+            let score = ExplicitScore::from_owner(input, &frontend, &tree, family).unwrap();
+            for &(id,token,kind,pitch) in &expected {
+                let record = score.notes.iter().find(|n| n.source_note_id == Some(id)).unwrap();
+                assert_eq!(record.phones.last().unwrap().token, token, "{family:?} {id}");
+                assert_eq!(record.kind,kind);
+                assert_eq!(record.pitch,pitch as f32);
+                if kind == 2 {
+                    assert_eq!(record.phones.len(),1);
+                }
+            }
+            // Run the real score preparation, including boundary padding
+            // and onset redistribution; source phone identities survive.
+            let prepared = score.prepare(&tree, family).unwrap();
+            for &(id,token,kind,_) in &expected {
+                if kind == 2 {
+                    let inherited = prepared.records.iter().flat_map(|r| &r.phones)
+                        .filter(|p| p.source.is_some_and(|s| s.note_id == id))
+                        .map(|p| p.token.as_str()).collect::<Vec<_>>();
+                    assert_eq!(inherited,vec![token]);
+                }
+            }
+        }
+    }
 }
