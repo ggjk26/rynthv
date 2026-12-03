@@ -52,9 +52,12 @@ fn transfer(input: &mut impl Write, output: &mut impl Read, job: &Request) -> io
     let rows = op.output_channels();
     let cols = op.input_channels();
     let frames = job.input.len() / cols;
-    for value in [op.id, rows as u64, cols as u64, frames as u64] {
-        input.write_all(&value.to_le_bytes())?;
+    // One pipe write instead of four tiny system calls per affine batch.
+    let mut header = [0_u8;32];
+    for (target,value) in header.chunks_exact_mut(8).zip([op.id, rows as u64, cols as u64, frames as u64]) {
+        target.copy_from_slice(&value.to_le_bytes());
     }
+    input.write_all(&header)?;
     match tag(output)? {
         0 => {
             if let Some(weights) = op.matrix.float_weights() {
@@ -276,12 +279,15 @@ pub(super) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
     if tuning::active().backend == Backend::Cpu {
         return false;
     }
-    let mut slot = DEVICE.lock().unwrap();
+    // A preview layer must not wait for a different owner's device job
+    // or an asynchronous interpreter search. Use the established CPU path
+    // for this entire layer instead; later eligible layers may use GPU.
+    let Ok(mut slot) = DEVICE.try_lock() else { return false; };
     if slot.is_none() {
-        if matches!(status(), Status::Failed(_)) {
-            return false;
+        match status() {
+            Status::Failed(_) | Status::Starting => return false,
+            _ => initialize(&mut slot), // explicit CLI/offline first use
         }
-        initialize(&mut slot);
     }
     let Some(worker) = slot.as_ref() else {
         return false;
