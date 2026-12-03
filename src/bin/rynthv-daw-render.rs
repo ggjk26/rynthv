@@ -1,6 +1,7 @@
 //! Offline, isolated DAW renderer. A plug-in must never run model loading,
 //! Python discovery or neural inference on its real-time audio callback.
-//! First version renders a dry, single selected voice on the project clock.
+//! Native projects use the editor runtime and mixer; explicit voice overrides
+//! retain the legacy dry render path.
 use rynthv::{storage, synthesis::{
     audio::{ChannelLayout, RenderedAudio, save_wav},
     engine, plan::Planner, score::{LyricFrontend, SAMPLE_RATE, prepare_owner, validate_voice},
@@ -75,6 +76,9 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String>
             }
         }
     }
+    if voice.is_none() {
+        return render_editor_mix(&project_path, &output);
+    }
     let settings = SynthesisSettings::load()?.0;
     let resources = settings.voice_resources();
     let voice_path = match voice { Some(path) => path, None => settings.selected_directory(&resources)? };
@@ -117,4 +121,24 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String>
     let audio = RenderedAudio::new(SAMPLE_RATE,0.0,ChannelLayout::Mono,mix).map_err(|e| e.to_string())?;
     save_wav(&output,&audio).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn render_editor_mix(project_path: &std::path::Path, output: &std::path::Path) -> Result<(),String> {
+    use std::time::{Duration,Instant};
+    use rynthv::synthesis::runtime::Runtime;
+    let project=storage::load(project_path)?;
+    let end=project.time.seconds_at(project.end());
+    if !end.is_finite() || end > 600.0 {
+        return Err("DAW bridge supports up to 600 seconds of rendered timeline".into());
+    }
+    let mut runtime=Runtime::new(eframe::egui::Context::default());
+    runtime.set_render_preference(true,false);
+    let deadline=Instant::now()+Duration::from_secs(1800);
+    loop {
+        runtime.poll();
+        runtime.sync_project(&project,1);
+        if runtime.write_daw_mix(&project,1,output)? {return Ok(());}
+        if Instant::now()>=deadline {return Err("DAW rendering timed out".into());}
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
