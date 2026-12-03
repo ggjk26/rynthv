@@ -1,0 +1,265 @@
+//! Offline monophonic vocal transcription. No neural runtime required.
+use crate::{midi::{MidiFile, MidiNote, MidiTrack}, model::TimeAxis};
+use std::{path::Path, sync::atomic::{AtomicBool, Ordering}};
+use serde::Deserialize;
+
+const RATE: usize = 12_000;
+const HOP: usize = 120;
+const WINDOW: usize = 480;
+const MAX_LAG: usize = 218;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub bpm: f64,
+    pub min_ms: u32,
+    pub confidence: f32,
+}
+impl Default for Options {
+    fn default() -> Self { Self { bpm: 120.0, min_ms: 80, confidence: 0.8 } }
+}
+
+#[derive(Deserialize)]
+struct Label { start: f64, end: f64, text: String }
+
+pub fn transcribe(path: &Path, labels: Option<&Path>, options: Options, cancel: &AtomicBool) -> Result<MidiFile, String> {
+    if !options.bpm.is_finite() || !(30.0..=300.0).contains(&options.bpm)
+        || !(30..=500).contains(&options.min_ms)
+        || !options.confidence.is_finite() || !(0.5..=0.99).contains(&options.confidence) {
+        return Err("Invalid transcription options".into());
+    }
+    let asset = super::instrumental::load_for_analysis(path)?;
+    let audio = &asset.audio;
+    if audio.sample_rate() != 48_000 || audio.duration_seconds() > 900.0 {
+        return Err("Vocal transcription supports up to 15 minutes of audio per job".into());
+    }
+    let channels = audio.layout().channels();
+    let mono: Vec<f32> = audio.samples().chunks_exact(4 * channels)
+        .map(|s| s.iter().sum::<f32>() / s.len() as f32).collect();
+    drop(asset);
+    let peak = mono.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+    if peak < 0.00001 { return Err("No audible signal".into()); }
+    let mut frames = Vec::with_capacity(mono.len() / HOP);
+    // Center the YIN comparison window around each analysis frame.
+    let mut padded = vec![0.0; WINDOW / 2];
+    padded.extend_from_slice(&mono);
+    padded.resize(padded.len() + WINDOW + MAX_LAG, 0.0);
+    for offset in (0..mono.len()).step_by(HOP) {
+        if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
+        let frame = &padded[offset..offset + WINDOW + MAX_LAG];
+        frames.push(pitch(frame, peak, options.confidence));
+    }
+    // Ignore isolated octave/pitch spikes but preserve unvoiced frames.
+    let mut smooth = frames.clone();
+    for i in 2..frames.len().saturating_sub(2) {
+        if frames[i].is_none() { continue; }
+        let mut values: Vec<f32> = frames[i-2..=i+2].iter().flatten().copied().collect();
+        if values.len() >= 3 {
+            values.sort_by(f32::total_cmp);
+            smooth[i] = Some(values[values.len()/2]);
+        }
+    }
+    // Bridge at most 20 ms of missing voicing, and only at matching pitch.
+    let mut i = 1;
+    while i < smooth.len() {
+        if smooth[i].is_some() { i += 1; continue; }
+        let start = i;
+        while i < smooth.len() && smooth[i].is_none() { i += 1; }
+        if i - start <= 2 && i < smooth.len() {
+            if let (Some(a), Some(b)) = (smooth[start-1], smooth[i]) {
+                if (a-b).abs() < 0.75 { smooth[start..i].fill(Some((a+b)*0.5)); }
+            }
+        }
+    }
+    let mut time = TimeAxis::default();
+    time.tempo[0].bpm = options.bpm;
+    let mut notes = segment(&smooth, options.min_ms.div_ceil(10) as usize, &time, mono.len() as f64 / RATE as f64);
+    if notes.is_empty() { return Err("No stable pitched notes detected; try a lower confidence or minimum duration".into()); }
+    let mut warnings = Vec::new();
+    if let Some(path) = labels {
+        let labels = read_labels(path)?;
+        let matched = align(&mut notes, &time, &labels);
+        if matched < labels.len() { warnings.push(format!("{} timed lyric entries could not be assigned to distinct notes", labels.len()-matched)); }
+    }
+    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Vocal transcription".into());
+    Ok(MidiFile { time, warnings, tracks: vec![MidiTrack { name, source_index: 0, channel: Some(0), instrument: "Voice".into(), notes }] })
+}
+
+fn pitch(frame: &[f32], peak: f32, confidence: f32) -> Option<f32> {
+    let mean = frame[..WINDOW].iter().sum::<f32>() / WINDOW as f32;
+    let rms = (frame[..WINDOW].iter().map(|&x| (x-mean).powi(2)).sum::<f32>() / WINDOW as f32).sqrt();
+    if rms < (peak * 0.012).max(0.00001) { return None; }
+    let mut d = [0.0_f32; MAX_LAG+1];
+    let mut cumulative = 0.0;
+    for lag in 1..=MAX_LAG {
+        let diff: f32 = frame[..WINDOW].iter().zip(&frame[lag..lag+WINDOW])
+            .map(|(&a,&b)| (a-b)*(a-b)).sum();
+        cumulative += diff;
+        d[lag] = if cumulative > 1e-15 { diff * lag as f32 / cumulative } else { 1.0 };
+    }
+    let limit = 1.0 - confidence;
+    let mut lag = 10; // 55–1200 Hz
+    while lag < MAX_LAG && d[lag] > limit { lag += 1; }
+    if lag == MAX_LAG { return None; }
+    while lag < MAX_LAG && d[lag+1] < d[lag] { lag += 1; }
+    let refined = if lag < MAX_LAG {
+        let (a,b,c) = (d[lag-1],d[lag],d[lag+1]);
+        let denom = a - 2.0*b + c;
+        lag as f32 + if denom.abs() > 1e-8 { (0.5*(a-c)/denom).clamp(-0.5,0.5) } else { 0.0 }
+    } else { lag as f32 };
+    let key = 69.0 + 12.0 * (RATE as f32 / refined / 440.0).log2();
+    (0.0..=127.0).contains(&key).then_some(key)
+}
+
+fn segment(frames: &[Option<f32>], min_frames: usize, time: &TimeAxis, duration: f64) -> Vec<MidiNote> {
+    let mut notes = Vec::new();
+    let mut i = 0;
+    while i < frames.len() {
+        let Some(first) = frames[i] else { i += 1; continue; };
+        let start = i;
+        let mut center = first.round();
+        i += 1;
+        while i < frames.len() {
+            let Some(key) = frames[i] else { break; };
+            if (key-center).abs() > 0.9 {
+                // Require a sustained change; brief vibrato excursions stay in this note.
+                let sustained = frames[i..(i+min_frames.min(5)).min(frames.len())].iter()
+                    .all(|v| v.is_some_and(|k| (k-center).abs() > 0.9 && (k-key).abs() < 1.0));
+                if sustained { break; }
+            }
+            if (key-center).abs() < 0.65 { center = center*0.95 + key*0.05; }
+            i += 1;
+        }
+        if i-start < min_frames { continue; }
+        let mut values: Vec<f32> = frames[start..i].iter().flatten().copied().collect();
+        values.sort_by(f32::total_cmp);
+        let pitch = values[values.len()/2].round() as i32;
+        let onset = time.position_at(start as f64 * 0.01);
+        let end = time.position_at((i as f64 * 0.01).min(duration));
+        if end > onset { notes.push(MidiNote { onset, duration: end-onset, pitch, lyrics: None }); }
+    }
+    notes
+}
+
+fn read_labels(path: &Path) -> Result<Vec<Label>, String> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    std::fs::File::open(path).map_err(|e| e.to_string())?.take(4*1024*1024+1)
+        .read_to_end(&mut data).map_err(|e| e.to_string())?;
+    if data.len() > 4*1024*1024 { return Err("Timed lyrics JSON exceeds 4 MiB".into()); }
+    let mut labels: Vec<Label> = serde_json::from_slice(&data).map_err(|e| format!("Invalid timed lyrics JSON: {e}"))?;
+    for l in &labels {
+        if !l.start.is_finite() || !l.end.is_finite() || l.start < 0.0 || l.end <= l.start
+            || l.text.trim().is_empty() || l.text.len() > 4096 {
+            return Err("Timed lyrics require positive nonempty intervals and text (up to 4096 bytes)".into());
+        }
+    }
+    labels.sort_by(|a,b| a.start.total_cmp(&b.start));
+    if labels.windows(2).any(|w| w[0].end > w[1].start) { return Err("Timed lyric intervals must not overlap".into()); }
+    Ok(labels)
+}
+
+// Attach each syllable to the note with the strongest temporal overlap per note.
+// Subsequent contiguous notes in the same syllable use the standard melisma marker.
+fn align(notes: &mut [MidiNote], time: &TimeAxis, labels: &[Label]) -> usize {
+    let mut cursor = 0;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut previous = None;
+    for note in notes {
+        let start = time.seconds_at(note.onset);
+        let end = time.seconds_at(note.onset + note.duration);
+        while cursor < labels.len() && labels[cursor].end <= start { cursor += 1; }
+        let mut best = None;
+        let mut overlap = 0.0;
+        for j in cursor..labels.len() {
+            let l = &labels[j];
+            if l.start >= end { break; }
+            let amount = end.min(l.end) - start.max(l.start);
+            if amount > overlap { overlap = amount; best = Some(j); }
+        }
+        if let Some(j) = best {
+            note.lyrics = Some(if previous == Some(j) { "-".into() } else { labels[j].text.trim().into() });
+            seen.insert(j);
+        }
+        previous = best;
+    }
+    seen.len()
+}
+
+/// Existing MIDI track import preserves beats; adapt to project seconds first.
+pub fn at_project_time(file: &MidiFile, target: &TimeAxis) -> MidiFile {
+    let mut result = file.clone();
+    for track in &mut result.tracks {
+        for note in &mut track.notes {
+            let start = target.position_at(target.start_time_seconds + file.time.seconds_at(note.onset));
+            let end = target.position_at(target.start_time_seconds + file.time.seconds_at(note.onset+note.duration));
+            note.onset = start;
+            note.duration = (end-start).max(1);
+        }
+    }
+    result.time = target.clone();
+    result
+}
+
+pub fn export(file: &MidiFile, path: &Path) -> Result<(), String> {
+    use midly::{Format, Header, Timing, Smf, TrackEvent, TrackEventKind, MetaMessage, MidiMessage};
+    let track = file.tracks.first().ok_or("No vocal track")?;
+    let bpm = file.time.tempo[0].bpm;
+    let tick = |blick: i64| (crate::model::beats(blick) * 480.0).round() as u32;
+    let mut events = vec![TrackEvent { delta: 0.into(), kind: TrackEventKind::Meta(MetaMessage::Tempo(((60_000_000.0/bpm).round() as u32).into())) },
+        TrackEvent { delta: 0.into(), kind: TrackEventKind::Meta(MetaMessage::TrackName(track.name.as_bytes())) }];
+    let mut previous = 0;
+    for note in &track.notes {
+        let start = tick(note.onset).max(previous);
+        let end = tick(note.onset+note.duration).max(start+1);
+        let mut delta = start-previous;
+        if let Some(lyric) = &note.lyrics {
+            events.push(TrackEvent { delta: delta.into(), kind: TrackEventKind::Meta(MetaMessage::Lyric(lyric.as_bytes())) });
+            delta = 0;
+        }
+        let key = (note.pitch as u8).into();
+        events.push(TrackEvent { delta: delta.into(), kind: TrackEventKind::Midi { channel: 0.into(), message: MidiMessage::NoteOn { key, vel: 80.into() } } });
+        events.push(TrackEvent { delta: (end-start).into(), kind: TrackEventKind::Midi { channel: 0.into(), message: MidiMessage::NoteOff { key, vel: 0.into() } } });
+        previous = end;
+    }
+    events.push(TrackEvent { delta: 0.into(), kind: TrackEventKind::Meta(MetaMessage::EndOfTrack) });
+    let smf = Smf { header: Header::new(Format::SingleTrack, Timing::Metrical(480.into())), tracks: vec![events] };
+    smf.save(path).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tone_and_silence() {
+        let wave: Vec<f32> = (0..WINDOW+MAX_LAG).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin()).collect();
+        assert!((pitch(&wave,1.0,0.8).unwrap()-69.0).abs()<0.15);
+        assert!(pitch(&vec![0.0;WINDOW+MAX_LAG],1.0,0.8).is_none());
+    }
+    #[test]
+    fn separates_notes_and_ignores_short_glitch() {
+        let mut frames = vec![Some(60.0); 20];
+        frames[5] = Some(72.0);
+        frames.extend([None;10]);
+        frames.extend([Some(64.0);20]);
+        let time = TimeAxis::default();
+        let notes = segment(&frames,8,&time,0.5);
+        assert_eq!(notes.iter().map(|n|n.pitch).collect::<Vec<_>>(),vec![60,64]);
+        assert!(notes[0].onset+notes[0].duration < notes[1].onset);
+    }
+    #[test]
+    fn midi_roundtrip_lyrics_and_timing() {
+        let time = TimeAxis::default();
+        let mut notes = segment(&[Some(60.0);20],8,&time,0.2);
+        let labels = [Label{start:0.0,end:0.2,text:"歌".into()}];
+        assert_eq!(align(&mut notes,&time,&labels),1);
+        let file = MidiFile { time, warnings:vec![], tracks:vec![MidiTrack{name:"voice".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes}] };
+        let path = std::env::temp_dir().join(format!("rynthv-vocal-{}.mid", uuid::Uuid::new_v4()));
+        export(&file,&path).unwrap();
+        let loaded = crate::midi::load(&path);
+        let _ = std::fs::remove_file(path);
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.tracks[0].notes[0].lyrics.as_deref(),Some("歌"));
+        assert_eq!(loaded.tracks[0].notes[0].pitch,60);
+        assert!((loaded.time.seconds_at(loaded.tracks[0].notes[0].duration)-0.2).abs()<0.002);
+    }
+}

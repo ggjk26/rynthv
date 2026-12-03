@@ -1,6 +1,10 @@
 //! Decoded audio belongs to currently referenced files, not undo history.
 mod decode;
 
+pub(super) fn load_for_analysis(path: &std::path::Path) -> Result<AudioAsset, String> {
+    decode::load(path)
+}
+
 use super::{audio::RenderedAudio, rendered::Waveform};
 use crate::model::Project;
 use std::{
