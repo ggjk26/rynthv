@@ -93,6 +93,12 @@ Var ExistingDir
 
 Section "$(MainName)" SecMain
   SectionIn RO
+  ; Silent installs bypass the directory page, so enforce the same guard here.
+  ${If} $ExistingDir != ""
+  ${AndIf} $ExistingDir != $INSTDIR
+    DetailPrint "Uninstall the previous RynthV installation before moving it."
+    Call FailInstall
+  ${EndIf}
   SetOutPath "$INSTDIR"
   ClearErrors
   File /r "${STAGE}\app\*"
