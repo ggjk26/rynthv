@@ -36,6 +36,7 @@ pub fn show(app: &mut App, ctx: &Context) {
 
     let build = option_env!("RYNTHV_BUILD_REV").unwrap_or("development");
     let version = env!("CARGO_PKG_VERSION");
+    let edition=app.daw.as_ref().map_or("Standalone",|daw|daw.mode.as_str());
     let system = format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH);
     let requested = app.graphics.configured.label(lang);
     let diagnostics = format!(
@@ -112,6 +113,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                     });
                     ui.add_space(10.0);
                     section(ui, lang.text("运行环境", "Runtime information", "動作環境"), |ui| {
+                        detail(ui, lang.text("运行模式","Edition","動作モード"), edition);
                         detail(ui, lang.text("操作系统", "Operating system", "OS"), &system);
                         detail(ui, lang.text("图形接口", "Graphics API", "描画 API"), &app.graphics.active_backend);
                         detail(ui, lang.text("图形设备", "GPU adapter", "GPU アダプター"), &app.graphics.gpu_name);
@@ -130,6 +132,15 @@ pub fn show(app: &mut App, ctx: &Context) {
                                 ),
                             );
                         }
+                    });
+                    ui.add_space(10.0);
+                    section(ui, lang.text("DAW 插件与版权", "DAW plug-ins & attribution", "DAW プラグインと著作権"), |ui| {
+                        detail(ui, "RynthV VST3i / ARA2", "Copyright © 2026 rynthv contributors · MIT");
+                        detail(ui, "Steinberg VST 3 SDK 3.8.1", "Copyright Steinberg Media Technologies GmbH · MIT");
+                        detail(ui, "ARA SDK", "Copyright Celemony Software GmbH · Apache-2.0");
+                        ui.hyperlink_to("VST 3 SDK", "https://github.com/steinbergmedia/vst3sdk");
+                        ui.hyperlink_to("ARA SDK", "https://github.com/Celemony/ARA_SDK");
+                        ui.weak(lang.text("VST 是 Steinberg Media Technologies GmbH 的商标。ARA 是 Celemony Software GmbH 的技术。RynthV 与 Dreamtonics 无隶属关系。", "VST is a trademark of Steinberg Media Technologies GmbH. ARA is technology by Celemony Software GmbH. RynthV is not affiliated with Dreamtonics.", "VST は Steinberg Media Technologies GmbH の商標です。ARA は Celemony Software GmbH の技術です。RynthV は Dreamtonics と提携していません。"));
                     });
                     ui.add_space(10.0);
                     section(ui, lang.text("项目与许可证", "Project & licenses", "プロジェクト・ライセンス"), |ui| {
