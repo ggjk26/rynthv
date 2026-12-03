@@ -198,6 +198,8 @@ pub struct Preferences {
     pub tuning: crate::synthesis::tuning::Tuning,
     #[serde(default = "default_export_quality")]
     pub export_high_quality: bool,
+    #[serde(default)]
+    pub vocal_midi_qwen: crate::synthesis::vocal_midi::qwen::Config,
 }
 
 fn default_export_quality() -> bool { true }
@@ -218,6 +220,7 @@ impl Default for Preferences {
             quality_rendering: false,
             tuning: Default::default(),
             export_high_quality: true,
+            vocal_midi_qwen: Default::default(),
         }
     }
 }

@@ -2,6 +2,7 @@
 use crate::{midi::{MidiFile, MidiNote, MidiTrack}, model::TimeAxis};
 use std::{path::Path, sync::atomic::{AtomicBool, Ordering}};
 use serde::Deserialize;
+pub mod qwen;
 
 const RATE: usize = 12_000;
 const HOP: usize = 120;

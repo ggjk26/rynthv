@@ -1,3 +1,4 @@
+mod models;
 use crate::{app::{App, MidiImport, MidiImportMode, MidiImportPhase}, midi::MidiFile};
 use crate::synthesis::vocal_midi::{self, Options};
 use eframe::egui::*;
@@ -5,6 +6,7 @@ use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self
 
 #[derive(Default)]
 pub struct Tool {
+    models: models::Manager,
     audio: Option<PathBuf>,
     labels: Option<PathBuf>,
     options: Options,
@@ -21,7 +23,7 @@ impl Drop for Tool {
 
 pub(super) fn show(app: &mut App, ui: &mut Ui) {
     let lang = app.preferences.language;
-    let t = |zh, en, ja| lang.text(zh,en,ja);
+    let t = |zh: &'static str, en: &'static str, ja: &'static str| lang.text(zh,en,ja);
     let tool = &mut app.vocal_midi;
     if let Some((rx, _)) = &tool.job {
         let result = match rx.try_recv() {
@@ -38,8 +40,15 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         }
     }
     let busy = tool.job.is_some();
+    let before = app.preferences.vocal_midi_qwen.clone();
+    models::show(&mut tool.models, &mut app.preferences.vocal_midi_qwen, lang, ui, busy);
+    if before != app.preferences.vocal_midi_qwen { tool.result = None; }
+    let qwen = app.preferences.vocal_midi_qwen.clone();
+    let model_busy = tool.models.busy();
+    ui.separator();
+    ui.heading(t("音频转 MIDI", "Audio transcription", "音声変換"));
     ui.label(t("内置离线单人声识别；推荐无伴奏、无混响的干声。", "Offline monophonic pitch detection. Use isolated dry vocals.", "内蔵の単旋律音高検出。伴奏や残響のない歌声を推奨します。"));
-    ui.add_enabled_ui(!busy, |ui| {
+    ui.add_enabled_ui(!busy && !model_busy, |ui| {
         if ui.button(t("选择人声音频…","Choose vocal audio…","歌声音声を選択…")).clicked() {
             if let Some(path) = rfd::FileDialog::new().add_filter("Audio", &["wav","mp3","flac","ogg","aiff","aif"]).pick_file() {
                 tool.audio = Some(path);
@@ -67,10 +76,11 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         changed |= ui.add(Slider::new(&mut tool.options.min_ms,30..=500).suffix(" ms").text(t("最短音符","Minimum note","最短ノート"))).changed();
         changed |= ui.add(Slider::new(&mut tool.options.confidence,0.5..=0.99).step_by(0.01).text(t("周期性阈值","Periodicity threshold","周期性しきい値"))).changed();
         if changed { tool.result = None; }
-        if ui.add_enabled(tool.audio.is_some(), Button::new(t("开始识别","Transcribe","解析開始"))).clicked() {
+        if ui.add_enabled(tool.audio.is_some() && (tool.labels.is_some() || !qwen.enabled || qwen.ready()), Button::new(t("开始识别","Transcribe","解析開始"))).clicked() {
             if let Some(path) = tool.audio.clone() {
                 let labels = tool.labels.clone();
                 let options = tool.options;
+                let qwen = qwen.clone();
                 let (tx,rx) = mpsc::channel();
                 let cancel = Arc::new(AtomicBool::new(false));
                 let worker_cancel = cancel.clone();
@@ -78,7 +88,9 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                 tool.result = None;
                 tool.error = None;
                 match std::thread::Builder::new().name("vocal-midi".into()).spawn(move || {
-                    let result = vocal_midi::transcribe(&path,labels.as_deref(),options,&worker_cancel);
+                    let result = if qwen.enabled && labels.is_none() {
+                        vocal_midi::qwen::transcribe(&qwen,&path,options,&worker_cancel)
+                    } else { vocal_midi::transcribe(&path,labels.as_deref(),options,&worker_cancel) };
                     let result = if worker_cancel.load(Ordering::Relaxed) { Err("Cancelled".into()) } else { result };
                     let _ = tx.send(result);
                     ctx.request_repaint();
@@ -89,10 +101,13 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             }
         }
     });
+    if qwen.enabled && tool.labels.is_none() && !qwen.ready() {
+        ui.weak(t("请先配置 Python 并下载模型，或关闭 Qwen 使用纯音高模式。","Configure Python and models first, or disable Qwen for pitch-only mode.","Python とモデルを設定するか、Qwen を無効にしてください。"));
+    }
     if let Some((_, cancel)) = &tool.job {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(t("正在分析音高…","Analyzing pitch…","音高解析中…"));
+            ui.label(t("正在识别歌词及音高…","Transcribing lyrics and pitch…","歌詞・音高解析中…"));
             if ui.button(t("取消","Cancel","キャンセル")).clicked() { cancel.store(true,Ordering::Relaxed); }
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
