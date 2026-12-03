@@ -6,6 +6,8 @@
 #include "timeline.h"
 #include "render_session.h"
 #include <memory>
+#include <filesystem>
+#include <optional>
 #include <mutex>
 #include <vector>
 #include <algorithm>
@@ -64,6 +66,17 @@ public:
     bool editing=false;
     // All companion instances bound to this document share one worker/cache.
     std::shared_ptr<daw::RenderSession> session;
+    bool archiveRestored=false;
+    std::optional<daw::Job> pendingRestore;
+    void attachSession(std::shared_ptr<daw::RenderSession>& instance) {
+        std::lock_guard<std::recursive_mutex> lock(graph);
+        if(!session)session=instance;
+        else instance=session;
+        if(pendingRestore) {
+            session->submit(*pendingRestore,false);
+            pendingRestore.reset();
+        }
+    }
 protected:
     void willBeginEditing() noexcept override { graph.lock();editing=true; }
     void didEndEditing() noexcept override { editing=false;graph.unlock(); }
@@ -89,17 +102,81 @@ protected:
     void didUpdateAudioSourceProperties(AudioSource* source) noexcept override {
         if(source->isSampleAccessEnabled())refresh(static_cast<Source*>(source));
     }
-    // Prototype stores no document-level edits. VST3 state owns the external
-    // project and voice paths; do not claim ARA archive persistence yet.
-    bool doStoreObjectsToArchive(HostArchiveWriter* writer,const StoreObjectsFilter*) noexcept override {
-        const ARAByte marker[]={0x52,0x56,0x41,0x01};
-        return writer->writeBytesToArchive(0,sizeof(marker),marker);
+    // Full-document archive stores the external project binding, not PCM
+    // or commercial voice data. Partial source copies intentionally omit it.
+    bool doStoreObjectsToArchive(HostArchiveWriter* writer,const StoreObjectsFilter* filter) noexcept override {
+        try {
+            std::lock_guard<std::recursive_mutex> lock(graph);
+            const ARAByte legacy[]={0x52,0x56,0x41,0x01};
+            if(!filter||!filter->shouldStoreDocumentData())return writer->writeBytesToArchive(0,sizeof(legacy),legacy);
+            const auto job=session?session->snapshot():pendingRestore.value_or(daw::Job{});
+            bool included=false;
+            for(const auto* source:filter->getAudioSourcesToStore())
+                if(source->getPersistentID()==job.sourceId)included=true;
+            if(!included||job.project.empty())return writer->writeBytesToArchive(0,sizeof(legacy),legacy);
+            if(job.project.size()>32767||job.voice.size()>32767||job.sourceId.size()>65536)return false;
+            std::vector<ARAByte> bytes{0x52,0x56,0x41,0x02};
+            auto number=[&](std::uint32_t n){
+                for(unsigned shift=0;shift<32;shift+=8)bytes.push_back(static_cast<ARAByte>((n>>shift)&255));
+            };
+            auto wide=[&](const std::wstring& str){
+                number(static_cast<std::uint32_t>(str.size()));
+                for(wchar_t ch:str){
+                    const auto value=static_cast<std::uint16_t>(ch);
+                    bytes.push_back(static_cast<ARAByte>(value&255));
+                    bytes.push_back(static_cast<ARAByte>(value>>8));
+                }
+            };
+            wide(job.project);wide(job.voice);
+            number(static_cast<std::uint32_t>(job.sourceId.size()));
+            for(unsigned char ch:job.sourceId)bytes.push_back(static_cast<ARAByte>(ch));
+            return writer->writeBytesToArchive(0,bytes.size(),bytes.data());
+        } catch(...) {return false;}
     }
-    bool doRestoreObjectsFromArchive(HostArchiveReader* reader,const RestoreObjectsFilter*) noexcept override {
-        ARAByte marker[4]{};
-        return reader->getArchiveSize()==sizeof(marker)
-            &&reader->readBytesFromArchive(0,sizeof(marker),marker)
-            &&marker[0]==0x52&&marker[1]==0x56&&marker[2]==0x41&&marker[3]==0x01;
+    bool doRestoreObjectsFromArchive(HostArchiveReader* reader,const RestoreObjectsFilter* filter) noexcept override {
+        try {
+            std::lock_guard<std::recursive_mutex> lock(graph);
+            const auto size=reader->getArchiveSize();
+            if(size<4||size>200000)return false;
+            std::vector<ARAByte> bytes(static_cast<std::size_t>(size));
+            if(!reader->readBytesFromArchive(0,size,bytes.data()))return false;
+            if(bytes[0]!=0x52||bytes[1]!=0x56||bytes[2]!=0x41)return false;
+            if(bytes[3]==1)return size==4;
+            if(bytes[3]!=2)return false;
+            if(!filter||!filter->shouldRestoreDocumentData())return true;
+            std::size_t pos=4;
+            auto number=[&](std::uint32_t& value){
+                if(bytes.size()-pos<4)return false;
+                value=0;
+                for(unsigned shift=0;shift<32;shift+=8)
+                    value|=static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[pos++]))<<shift;
+                return true;
+            };
+            auto wide=[&](std::wstring& str){
+                std::uint32_t n=0;
+                if(!number(n)||n>32767||n>(bytes.size()-pos)/2)return false;
+                str.resize(n);
+                for(auto& ch:str){
+                    const auto low=static_cast<unsigned char>(bytes[pos++]);
+                    const auto high=static_cast<unsigned char>(bytes[pos++]);
+                    ch=static_cast<wchar_t>(low|(high<<8));
+                }
+                return str.find(L'\0')==std::wstring::npos;
+            };
+            daw::Job job;
+            std::uint32_t count=0;
+            if(!wide(job.project)||!wide(job.voice)||!number(count)||!count||count>65536||count!=bytes.size()-pos)return false;
+            job.sourceId.assign(reinterpret_cast<const char*>(bytes.data()+pos),count);
+            if(job.sourceId.find('\0')!=std::string::npos||!std::filesystem::path(job.project).is_absolute()
+                ||(!job.voice.empty()&&!std::filesystem::path(job.voice).is_absolute()))return false;
+            auto* source=filter->getAudioSourceToRestoreStateWithID(job.sourceId.c_str());
+            if(!source)return true; // source omitted by host restore filter
+            job.sourceId=source->getPersistentID();
+            if(session)session->submit(job,false);
+            else pendingRestore=std::move(job);
+            archiveRestored=true;
+            return true;
+        } catch(...) {return false;}
     }
     PlaybackRenderer* doCreatePlaybackRenderer() noexcept override;
 private:
