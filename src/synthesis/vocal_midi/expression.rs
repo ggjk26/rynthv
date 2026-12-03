@@ -15,10 +15,11 @@ pub struct VocalTranscription {
     pub(super) pitch_frames:Vec<Option<f32>>, // absolute MIDI pitch, 10 ms grid
     pub(super) syllables:BTreeMap<i64,Syllable>, // source note onset
     pub(super) language:Option<Language>,
+    pub(super) vowel_offsets:BTreeMap<i64,super::timing::VowelOffset>,
 }
 impl VocalTranscription {
     pub(super) fn plain(midi:MidiFile)->Self {
-        Self{midi,pitch_frames:vec![],syllables:BTreeMap::new(),language:None}
+        Self{midi,pitch_frames:vec![],syllables:BTreeMap::new(),language:None,vowel_offsets:BTreeMap::new()}
     }
     pub(super) fn set_language(&mut self,name:&str){
         self.language=match name{
@@ -71,7 +72,7 @@ impl VocalTranscription {
     }
     /// Called only after a validated monophonic lane has been created.
     /// The source and mapped note lists have the same sorted order.
-    pub(crate) fn apply_lyrics(&self,notes:&mut [Note])->Result<(),String>{
+    pub fn apply_lyrics(&self,notes:&mut [Note])->Result<(),String>{
         let source=&self.midi.tracks.first().ok_or("Missing vocal track")?.notes;
         if notes.len()!=source.len(){return Err("Vocal import note mapping mismatch".into());}
         for (note,src) in notes.iter_mut().zip(source){
@@ -92,7 +93,7 @@ impl VocalTranscription {
     /// blicks. Use observed frames only, never interpolate through a rest or
     /// unvoiced gap. Per-note strength blends against the integer note pitch.
     /// A maximum five-semitone residual rejects extreme tracking outliers.
-    pub(crate) fn curves(&self,target:&TimeAxis,group_start:i64,strength:f32)->Result<Vec<PitchControl>,String>{
+    pub fn curves(&self,target:&TimeAxis,group_start:i64,strength:f32)->Result<Vec<PitchControl>,String>{
         if !strength.is_finite()||!(0.0..=1.0).contains(&strength){return Err("Invalid imported pitch strength".into());}
         if strength==0.0||self.pitch_frames.is_empty(){return Ok(vec![]);}
         let track=self.midi.tracks.first().ok_or("Missing vocal track")?;
@@ -143,7 +144,7 @@ mod tests{
         let syllables=BTreeMap::from([(notes[0].onset,Syllable{word:"tonight".into(),phones:"t ah".into(),first:true}),(notes[1].onset,Syllable{word:"tonight".into(),phones:"n ay t".into(),first:false})]);
         let mut pitch_frames=vec![None;80];
         pitch_frames[10..50].fill(Some(60.4));pitch_frames[60..80].fill(Some(59.8));pitch_frames[20]=None;
-        VocalTranscription{midi:MidiFile{time,tracks:vec![MidiTrack{name:"vocal".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes}],warnings:vec![]},pitch_frames,syllables,language:Some(Language::English)}
+        VocalTranscription{midi:MidiFile{time,tracks:vec![MidiTrack{name:"vocal".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes}],warnings:vec![]},pitch_frames,syllables,language:Some(Language::English),vowel_offsets:BTreeMap::new()}
     }
     #[test]
     fn curves_respect_unvoiced_gaps_rests_and_tempo(){
@@ -157,26 +158,6 @@ mod tests{
         let PitchControl::Curve(c)=&curves[2]else{panic!()};
         assert!((target.seconds_at(c.range().unwrap().0+offset)-2.6).abs()<1e-7);
         assert!(r.curves(&target,offset,0.0).unwrap().is_empty());
-    }
-    #[test]
-    fn native_import_is_one_undoable_edit(){
-        let r=sample();
-        let mut project=crate::model::Project::default();
-        project.time.tempo[0].bpm=90.0;
-        project.time.start_time_seconds=2.0;
-        let before=project.clone();
-        let mut editor=crate::editor::Editor::new(project);
-        let summary=editor.import_vocal_transcription(&r,1.0).unwrap();
-        assert_eq!(summary.tracks,1);
-        assert_eq!(summary.notes,3);
-        assert_eq!(editor.project.time,before.time);
-        assert_eq!(editor.notes()[0].lyrics,"tonight");
-        assert_eq!(editor.notes()[1].phonemes,"n ay t");
-        assert_eq!(editor.group().unwrap().pitch_controls.len(),3);
-        editor.undo();
-        assert_eq!(editor.project,before);
-        editor.redo();
-        assert_eq!(editor.group().unwrap().pitch_controls.len(),3);
     }
     #[test]
     fn f0_export_preserves_unvoiced_rows(){

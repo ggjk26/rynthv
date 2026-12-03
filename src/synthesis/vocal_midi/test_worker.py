@@ -5,7 +5,7 @@ import pathlib
 import tempfile
 import unittest
 import zipfile
-from qwen import word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch, onset_evidence, track_pitch_candidates
+from qwen import consonant_evidence, word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch, onset_evidence, track_pitch_candidates
 from types import SimpleNamespace
 
 class WorkerTests(unittest.TestCase):
@@ -112,6 +112,15 @@ class WorkerTests(unittest.TestCase):
         self.assertLess(float(onset_evidence(x,100).max()),.5)
         x[7520:8000]*=.02
         self.assertGreater(float(onset_evidence(x,100)[44:55].max()),.6)
+
+    def test_consonant_evidence_rejects_silence_and_low_tone(self):
+        import numpy as np
+        t=np.arange(16000)/16000
+        low=.2*np.sin(2*np.pi*440*t)
+        high=.2*np.sin(2*np.pi*3500*t)
+        self.assertLess(float(consonant_evidence(low,100)[5:-5].max()),.05)
+        self.assertGreater(float(consonant_evidence(high,100)[5:-5].min()),.8)
+        self.assertEqual(float(consonant_evidence(np.zeros(16000),100).max()),0.0)
 
     def test_archive_rejects_traversal(self):
         with tempfile.TemporaryDirectory() as d:

@@ -25,6 +25,11 @@ fn seconds(note:&MidiNote,time:&TimeAxis)->(f64,f64){
     (time.seconds_at(note.onset),time.seconds_at(note.onset+note.duration))
 }
 fn overlap(a:f64,b:f64,l:&Label)->f64{(b.min(l.end)-a.max(l.start)).max(0.0)}
+pub(super) fn single_syllable(word:&str)->Option<String>{
+    let normalized=word.trim().to_ascii_lowercase();
+    let groups=lexicon().get(normalized.as_str())?;
+    (groups.len()==1).then(||literal(&groups[0])[1..].to_owned())
+}
 fn literal(group:&[&str])->String{
     format!(".{}",group.iter().map(|p|p.trim_end_matches(['0','1','2']).to_ascii_lowercase()).collect::<Vec<_>>().join(" "))
 }

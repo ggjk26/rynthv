@@ -219,6 +219,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         run(config,&[arg("transcribe"),config.model(config.selected())?.into_os_string(),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language)],cancel,Duration::from_secs(3600))?;
         Some(output.as_path())
     } else { external_labels };
+    let mut consonant_evidence=None;
     let mut file = if config.rosvot {
         let output = scratch.0.join("rosvot");
         let threshold = if config.rosvot_threshold.is_finite() { config.rosvot_threshold.clamp(0.1,0.99) } else { 0.85 };
@@ -231,14 +232,17 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         let threshold = if config.rmvpe_threshold.is_finite() { config.rmvpe_threshold.clamp(0.01,0.99) } else { 0.03 };
         run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),arg(&config.rmvpe_device),arg(&threshold.to_string()),arg(if config.mixed_vocals {"1"} else {"0"})],cancel,Duration::from_secs(3600))?;
         let mut data = Vec::new();
-        fs::File::open(&f0).map_err(|e|e.to_string())?.take(8*1024*1024+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
-        if data.len()>8*1024*1024 { return Err("RMVPE F0 output exceeds 8 MiB".into()); }
+        fs::File::open(&f0).map_err(|e|e.to_string())?.take(12*1024*1024+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
+        if data.len()>12*1024*1024 { return Err("RMVPE F0 output exceeds 12 MiB".into()); }
         #[derive(Deserialize)]
-        struct PitchOutput { hz:Vec<Option<f32>>,onsets:Vec<f32> }
+        struct PitchOutput { hz:Vec<Option<f32>>,onsets:Vec<f32>,consonants:Vec<f32> }
         let pitch:PitchOutput=serde_json::from_slice(&data).map_err(|e|e.to_string())?;
+        if pitch.consonants.len()!=pitch.hz.len() || pitch.consonants.iter().any(|v|!v.is_finite()||!(0.0..=1.0).contains(v)){return Err("Invalid consonant evidence".into());}
+        consonant_evidence=Some(pitch.consonants);
         super::from_f0_with_onsets(path,pitch.hz,duration,labels,options,cancel,Some(&pitch.onsets))?
     } else { super::transcribe(&source,labels,options,cancel)? };
     file.set_language(&config.language);
+    if let Some(evidence)=consonant_evidence.as_deref(){file.estimate_vowel_offsets(evidence);}
     if config.mixed_vocals {file.midi.warnings.push("Mixed-vocal conditioning enabled; centered harmonies may remain. Review the extracted melody.".into());}
     if let Some(track) = file.midi.tracks.first_mut() {
         track.name = path.file_stem().map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Vocal transcription".into());

@@ -417,6 +417,27 @@ def onset_evidence(mono, count):
             score[i]=min(1.0,.75*dip+.25*min(1.0,flux[i:i+3].max()*4))
     return score
 
+def consonant_evidence(mono, count):
+    """10 ms high-band noise evidence, not a phoneme classifier.
+    Silence is rejected against a local energy envelope. Used only together
+    with the dictionary and an unvoiced-to-voiced transition in Rust."""
+    import numpy as np
+    from scipy.ndimage import maximum_filter1d
+    if not count:
+        return np.zeros(0,dtype=np.float32)
+    padded=np.pad(np.asarray(mono,dtype=np.float32),(160,320))
+    window=np.hanning(320)
+    power=np.empty(count,dtype=np.float32)
+    ratio=np.empty(count,dtype=np.float32)
+    for i in range(count):
+        x=padded[i*160:i*160+320]
+        power[i]=np.mean(x*x)
+        p=np.abs(np.fft.rfft(x*window))**2
+        ratio[i]=p[40:].sum()/max(1e-12,p.sum()) # >=2 kHz at 16 kHz
+    peak=maximum_filter1d(power,size=31,mode="nearest")
+    floor=np.maximum(1e-12,peak*.0004)
+    return np.where(power>=floor,np.clip(ratio,0,1),0).astype(np.float32)
+
 def rmvpe_pitch(path, audio, output, device, threshold, mixed="0"):
     import numpy as np
     import soundfile as sf
@@ -482,7 +503,7 @@ def rmvpe_pitch(path, audio, output, device, threshold, mixed="0"):
             if local_peak is not None and energy[index] < local_peak[index]*0.025 and confidence < max(0.12,threshold):
                 continue
             frames[index] = float(frequency)
-    pathlib.Path(output).write_text(json.dumps({"hz":frames,"onsets":onsets.tolist()}, allow_nan=False), encoding="utf-8")
+    pathlib.Path(output).write_text(json.dumps({"hz":frames,"onsets":onsets.tolist(),"consonants":consonant_evidence(mono,count).tolist()}, allow_nan=False), encoding="utf-8")
     print("RMVPE provider:", actual, "| Frames:", count)
 
 def probe_extra():

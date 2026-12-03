@@ -15,6 +15,10 @@ pub struct Tool {
     result: Option<VocalTranscription>,
     pitch_strength: Option<f32>,
     midi_literal_phones: bool,
+    estimated_timing:bool,
+    reference_midi:Option<PathBuf>,
+    reference_f0:Option<PathBuf>,
+    evaluation:Option<String>,
     error: Option<String>,
 }
 
@@ -37,7 +41,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if let Some(result) = result {
             tool.job = None;
             match result {
-                Ok(file) => tool.result = Some(file),
+                Ok(file) => {tool.result = Some(file);tool.evaluation=None;tool.estimated_timing=false;},
                 Err(error) => tool.error = Some(error),
             }
         }
@@ -57,6 +61,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if ui.button(t("选择人声音频…","Choose vocal audio…","歌声音声を選択…")).clicked() {
             if let Some(path) = rfd::FileDialog::new().add_filter("Audio", &["wav","mp3","flac","ogg","aiff","aif"]).pick_file() {
                 tool.audio = Some(path);
+                tool.reference_midi=None;tool.reference_f0=None;tool.evaluation=None;
                 tool.labels = None;
                 tool.known_text.clear();
                 tool.result = None;
@@ -141,6 +146,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                     let n=&notes[i];
                     ui.horizontal(|ui|{
                         ui.monospace(format!("{:7.2}s  {:5.0}ms  MIDI {:3}",file.time.seconds_at(n.onset),(file.time.seconds_at(n.onset+n.duration)-file.time.seconds_at(n.onset))*1000.0,n.pitch));
+                        if let Some(ms)=result.vowel_offset(n.onset){ui.weak(format!("V +{:.0}ms",ms*1000.0));}
                         if let Some((word,phones))=result.syllable_preview(n.onset){
                             ui.label(word);
                             ui.weak(phones);
@@ -155,8 +161,37 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         let strength=tool.pitch_strength.get_or_insert(0.75);
         ui.add(Slider::new(strength,0.0..=1.0).step_by(0.05).text(t("原唱音高曲线强度","Original pitch contour strength","原歌唱音高の強度")));
         ui.weak(t("0 仅导入音符，1 完整保留有效音高；曲线不会连接休止或失声区。","0 imports notes only; 1 retains valid F0. Curves do not bridge rests or unvoiced frames.","0 はノートのみ、1 は有効な F0 を保持。休符・無声区間は接続しません。"));
+        if result.estimated_vowels()>0{
+            ui.label(format!("{}: {}",t("可估计的元音起点","Estimated vowel onsets","推定母音開始"),result.estimated_vowels()));
+            ui.checkbox(&mut tool.estimated_timing,t("应用估计音素边界（实验性，仅支持此控制的声库）","Apply estimated phone boundaries (experimental, compatible voices only)","推定音素境界を適用（実験的、対応音源のみ）"));
+            ui.weak(t("原生 SV1 不支持此控制，使用 SV1 时请关闭。仅估计单个清擦音后的元音起点。","Native SV1 rejects this control; disable for SV1. Only vowel starts after a single unvoiced fricative are estimated.","ネイティブ SV1 非対応。単一の無声摩擦音に続く母音のみ推定します。"));
+        }
         if result.has_syllables(){ui.checkbox(&mut tool.midi_literal_phones,t("MIDI 歌词使用显式音素（兼容旧方式）","Use literal phoneme lyrics in MIDI (legacy)","MIDI 歌詞に音素表記を使用（旧方式）"));}
-        if ui.add_enabled(app.midi_import.is_none(),Button::new(t("导入当前工程：音符、歌词与音高曲线","Import notes, lyrics and pitch curves","ノート・歌詞・音高曲線をインポート"))).clicked(){native_import=Some((result.clone(),*strength));}
+        if ui.add_enabled(app.midi_import.is_none(),Button::new(t("导入当前工程：音符、歌词与音高曲线","Import notes, lyrics and pitch curves","ノート・歌詞・音高曲線をインポート"))).clicked(){native_import=Some((result.clone(),*strength,tool.estimated_timing));}
+        ui.separator();
+        ui.label(t("参考结果准确度评测","Reference-based evaluation","参照データによる評価"));
+        ui.weak(t("必须使用同一音频的人工校对参考，时间零点一致。歌词指标仅在词元粒度一致时有意义。","Use a corrected reference for the same audio and time origin. Lyric error is meaningful only with matching token granularity.","同一音声・同一時刻原点の修正済み参照を使用。歌詞評価には同じ単語粒度が必要です。"));
+        if ui.button(t("选择参考 MIDI…","Select reference MIDI…","参照 MIDI を選択…")).clicked(){tool.reference_midi=rfd::FileDialog::new().add_filter("MIDI",&["mid","midi"]).pick_file();}
+        if let Some(path)=&tool.reference_midi{
+            ui.weak(path.display().to_string());
+            if ui.button(t("评测音符与歌词","Evaluate notes and lyrics","ノート・歌詞を評価")).clicked(){
+                match crate::midi::load(path).and_then(|r|result.compare_midi(&r)){
+                    Ok(m)=>tool.evaluation=Some(format!("Notes: {}/{} reference; predicted {}\nOnset F1: {:.2}% | Onset+offset F1: {:.2}%\nOnset MAE: {:?} ms | Offset MAE: {:?} ms\nLyric token error: {}",m.matched,m.reference,m.predicted,m.onset_f1*100.0,m.onset_offset_f1*100.0,m.onset_mae_ms,m.offset_mae_ms,m.lyric_token_error_rate.map(|v|format!("{:.2}%",v*100.0)).unwrap_or_else(||"N/A".into()))),
+                    Err(e)=>{tool.evaluation=None;tool.error=Some(e);}
+                }
+            }
+        }
+        if ui.button(t("选择参考 F0 CSV…","Select reference F0 CSV…","参照 F0 CSV を選択…")).clicked(){tool.reference_f0=rfd::FileDialog::new().add_filter("CSV",&["csv"]).pick_file();}
+        if let Some(path)=&tool.reference_f0{
+            ui.weak(path.display().to_string());
+            if ui.button(t("评测连续音高","Evaluate F0","連続音高を評価")).clicked(){
+                match result.compare_f0_csv(path){
+                    Ok(m)=>tool.evaluation=Some(format!("Raw pitch accuracy (50 cents): {:.2}%\nVoicing recall: {:.2}% | False alarm: {:.2}%\nOverall accuracy: {:.2}% | Cents MAE: {:?}",m.raw_pitch_accuracy*100.0,m.voicing_recall*100.0,m.voicing_false_alarm*100.0,m.overall_accuracy*100.0,m.cents_mae)),
+                    Err(e)=>{tool.evaluation=None;tool.error=Some(e);}
+                }
+            }
+        }
+        if let Some(report)=&tool.evaluation{ui.monospace(report);}
         if ui.add_enabled(result.voiced_frames()>0,Button::new(t("导出原始 F0 数据 CSV…","Export measured F0 CSV…","F0 データ CSV 出力…"))).clicked(){
             if let Some(mut path)=rfd::FileDialog::new().add_filter("CSV",&["csv"]).set_file_name("vocal-f0.csv").save_file(){
                 if path.extension().is_none(){path.set_extension("csv");}
@@ -177,10 +212,10 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             import = Some(MidiImport { path: tool.audio.clone().unwrap_or_default(), mode: MidiImportMode::Tracks, phase: MidiImportPhase::Ready { file, selected:vec![true] }, validation_error: None });
         }
     }
-    if let Some((result,strength))=native_import {
+    if let Some((result,strength,estimated_timing))=native_import {
         crate::ui::phonemes::phoneme_deactivate(app);
         app.commit_lyric();
-        match app.editor.import_vocal_transcription(&result,strength){
+        match app.editor.import_vocal_transcription(&result,strength,estimated_timing){
             Ok(summary)=>{
                 app.settings=false;app.piano_collapsed=false;app.view.arrangement_collapsed=false;
                 if let Some(first)=app.editor.notes().first(){

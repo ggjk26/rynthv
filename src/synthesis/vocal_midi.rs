@@ -5,6 +5,9 @@ use serde::Deserialize;
 pub mod qwen;
 mod syllables;
 mod expression;
+mod timing;
+mod evaluation;
+pub use evaluation::{NoteMetrics,PitchMetrics};
 pub use expression::VocalTranscription;
 
 const RATE: usize = 12_000;
@@ -158,7 +161,7 @@ fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&
     }
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Vocal transcription".into());
     // Preserve the measured contour before segmentation smoothing and gap filling.
-    Ok(VocalTranscription { midi:MidiFile { time, warnings, tracks: vec![MidiTrack { name, source_index: 0, channel: Some(0), instrument: "Voice".into(), notes }] }, pitch_frames:frames, syllables:syllable_metadata, language:None })
+    Ok(VocalTranscription { midi:MidiFile { time, warnings, tracks: vec![MidiTrack { name, source_index: 0, channel: Some(0), instrument: "Voice".into(), notes }] }, pitch_frames:frames, syllables:syllable_metadata, language:None, vowel_offsets:Default::default() })
 }
 
 fn pitch(frame: &[f32], peak: f32, confidence: f32) -> Option<f32> {
