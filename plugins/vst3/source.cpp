@@ -134,6 +134,13 @@ std::vector<float> readWav(const fs::path& path) {
 }
 using rynthv::daw::Job;
 using rynthv::daw::RenderSession;
+std::wstring errorText(const char* message) {
+    int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,message,-1,nullptr,0);
+    if(count<=0)return L"Render failed (invalid UTF-8 diagnostic).";
+    std::wstring text(static_cast<std::size_t>(count),L'\0');
+    MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,message,-1,text.data(),count);
+    text.pop_back();return text;
+}
 std::vector<float> render(const Job& job,const std::atomic<uint64_t>& current) {
     TempDir temp;
     auto exe=rendererPath(), wav=temp.path/L"vocal.wav", report=temp.path/L"render.txt";
@@ -201,7 +208,7 @@ class Instrument final : public SingleComponentEffect
 #ifdef RYNTHV_WITH_ARA
     ARA::PlugIn::PlugInExtension araExtension;
 #endif
-    std::shared_ptr<RenderSession> session=std::make_shared<RenderSession>(render);
+    std::shared_ptr<RenderSession> session=std::make_shared<RenderSession>(render,errorText);
     std::atomic<double> rate{48000.0};
 #ifdef RYNTHV_WITH_ARA
     bool editorIsOpen=false;
@@ -351,6 +358,17 @@ public:
     }
     std::wstring message(){return session->message();}
     void cancelRender(){session->cancel();}
+    void openEditor(HWND window){
+        try {
+            const auto path=session->snapshot().project;
+            if(path.empty()){session->setMessage(L"Select a project first.");return;}
+            auto exe=rendererPath().parent_path()/L"rynthv.exe";
+            if(!fs::is_regular_file(exe)){session->setMessage(L"RynthV editor not found. Open it from Start.");return;}
+            const auto args=quote(path);
+            auto result=ShellExecuteW(window,L"open",exe.c_str(),args.c_str(),exe.parent_path().c_str(),SW_SHOWNORMAL);
+            if(reinterpret_cast<INT_PTR>(result)<=32)session->setMessage(L"Cannot open RynthV editor.");
+        } catch(...) {session->setMessage(L"Cannot locate RynthV editor.");}
+    }
     void chooseProject(HWND window) {
         wchar_t path[32768]={};
         OPENFILENAMEW ofn{};ofn.lStructSize=sizeof(ofn);ofn.hwndOwner=window;
@@ -425,11 +443,11 @@ public:
     }
 };
 
-View::View(Instrument* p):owner(p){owner->addRef();setRect(ViewRect(0,0,560,220));}
+View::View(Instrument* p):owner(p){owner->addRef();setRect(ViewRect(0,0,620,270));}
 View::~View(){removed();owner->release();}
 tresult View::attached(void* parent,FIDString type) {
     if(panel||!parent||isPlatformTypeSupported(type)!=kResultTrue)return kResultFalse;
-    panel=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE,0,0,560,220,(HWND)parent,nullptr,nullptr,nullptr);
+    panel=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE,0,0,620,270,(HWND)parent,nullptr,nullptr,nullptr);
     if(!panel)return kResultFalse;
     SetWindowSubclass(panel,callback,1,reinterpret_cast<DWORD_PTR>(this));
     auto label=[&](const wchar_t* text,int x,int y,int w,int h){
@@ -441,8 +459,10 @@ tresult View::attached(void* parent,FIDString type) {
     label(L"RynthV  |  Project instrument",16,16,520,24);
     button(L"Open RVP / SVP",16,50,158,1);button(L"Voice file",184,50,104,2);
     button(L"SV2 folder",298,50,104,3);button(L"Re-render",412,50,132,4);
-    status=label(owner->message().c_str(),16,94,528,72);
-    label(L"Timeline-synced cached vocals. Edit in RynthV, save, then Re-render.",16,174,528,32);
+    button(L"Cancel render",16,91,148,5);
+    button(L"Open in RynthV",174,91,158,6);
+    status=label(owner->message().c_str(),16,136,588,84);
+    label(L"Timeline-synced cached vocals. Edit in RynthV, save, then Re-render.",16,232,588,32);
     SetTimer(panel,1,300,nullptr);
     const auto result=CPluginView::attached(parent,type);
 #ifdef RYNTHV_WITH_ARA
@@ -461,7 +481,7 @@ LRESULT CALLBACK View::callback(HWND hwnd,UINT message,WPARAM w,LPARAM l,UINT_PT
     auto* view=reinterpret_cast<View*>(ref);
     if(message==WM_COMMAND&&HIWORD(w)==BN_CLICKED){
         switch(LOWORD(w)){case 1:view->owner->chooseProject(hwnd);break;case 2:view->owner->chooseVoice(hwnd,false);break;
-        case 3:view->owner->chooseVoice(hwnd,true);break;case 4:view->owner->refresh();break;}
+        case 3:view->owner->chooseVoice(hwnd,true);break;case 4:view->owner->refresh();break;case 5:view->owner->cancelRender();break;case 6:view->owner->openEditor(hwnd);break;}
         return 0;
     }
     if(message==WM_TIMER&&view->status){SetWindowTextW(view->status,view->owner->message().c_str());return 0;}
