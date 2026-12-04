@@ -1,4 +1,5 @@
 mod models;
+mod review;
 use crate::app::{App, MidiImport, MidiImportMode, MidiImportPhase};
 use crate::synthesis::vocal_midi::{self, Options,VocalTranscription,CalibrationReport,SegmentationSettings};
 use eframe::egui::*;
@@ -7,6 +8,7 @@ use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self
 #[derive(Default)]
 pub struct Tool {
     models: models::Manager,
+    review:review::Review,
     audio: Option<PathBuf>,
     labels: Option<PathBuf>,
     known_text: String,
@@ -45,7 +47,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if let Some(result) = result {
             tool.job = None;
             match result {
-                Ok(file) => {let settings=file.segmentation_settings();tool.options.min_ms=settings.min_ms;tool.options.gap_ms=settings.gap_ms;tool.options.stabilize=settings.stabilize;tool.options.adaptive=settings.adaptive;tool.quick_settings=Some(settings);tool.result = Some(file);tool.evaluation=None;tool.estimated_timing=false;tool.calibration=None;},
+                Ok(file) => {let settings=file.segmentation_settings();tool.options.min_ms=settings.min_ms;tool.options.gap_ms=settings.gap_ms;tool.options.stabilize=settings.stabilize;tool.options.adaptive=settings.adaptive;tool.quick_settings=Some(settings);tool.result = Some(file);tool.review.reset();tool.evaluation=None;tool.estimated_timing=false;tool.calibration=None;},
                 Err(error) => tool.error = Some(error),
             }
         }
@@ -148,7 +150,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
     }
     if let Some(error) = &tool.error { ui.colored_label(Color32::LIGHT_RED,error); }
-    if tool.result.is_none(){tool.calibration=None;tool.quick_settings=None;}
+    if tool.result.is_none(){tool.calibration=None;tool.quick_settings=None;tool.review.reset();}
     if let Some((_,cancel))=&tool.calibration_job{
         ui.horizontal(|ui|{ui.spinner();ui.label(t("正在比较分割参数…","Comparing segmentation parameters…","分割パラメータを比較中…"));if ui.button(t("取消","Cancel","キャンセル")).clicked(){cancel.store(true,Ordering::Relaxed);}});
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
@@ -156,6 +158,14 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     let mut apply_calibration=false;
     let mut import = None;
     let mut native_import = None;
+    if let Some(result)=&mut tool.result{
+        CollapsingHeader::new(t("转换校对与局部修正","Review and correct transcription","変換結果の確認・局所修正")).default_open(true).show(ui,|ui|{
+            match tool.review.show(result,ui,lang,!busy&&!model_busy){
+                Ok(true)=>{tool.evaluation=None;tool.calibration=None;tool.error=None;},
+                Ok(false)=>{},Err(e)=>tool.error=Some(e),
+            }
+        });
+    }
     if let Some(result) = &tool.result {
         let file=&result.midi;
         ui.separator();
@@ -283,7 +293,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if let Some(report)=tool.calibration.take(){
             let settings=report.best_settings;
             tool.options.min_ms=settings.min_ms;tool.options.gap_ms=settings.gap_ms;tool.options.stabilize=settings.stabilize;tool.options.adaptive=settings.adaptive;
-            tool.quick_settings=Some(settings);tool.result=Some(report.result);tool.evaluation=None;tool.estimated_timing=false;
+            tool.quick_settings=Some(settings);tool.result=Some(report.result);tool.review.reset();tool.evaluation=None;tool.estimated_timing=false;
         }
     }
     if let Some((result,strength,estimated_timing))=native_import {

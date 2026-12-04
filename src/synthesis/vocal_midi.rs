@@ -11,6 +11,8 @@ mod calibration;
 mod adaptive;
 mod lyric_mapping;
 mod textgrid;
+mod review;
+pub use review::{NoteReview,NoteCorrection};
 pub use calibration::{CalibrationReport,SegmentationSettings};
 pub use evaluation::{NoteMetrics,PitchMetrics};
 pub use expression::VocalTranscription;
@@ -197,7 +199,7 @@ fn finish_cached(name:&str,evidence:&calibration::Evidence,options:Options,cance
     }
     let name=name.to_owned();
     // Preserve the measured contour before segmentation smoothing and gap filling.
-    Ok(VocalTranscription { midi:MidiFile { time, warnings, tracks: vec![MidiTrack { name, source_index: 0, channel: Some(0), instrument: "Voice".into(), notes }] }, pitch_frames:evidence.frames.clone(), syllables:syllable_metadata, language:None, vowel_offsets:Default::default(), analysis:None, options })
+    Ok(VocalTranscription { midi:MidiFile { time, warnings, tracks: vec![MidiTrack { name, source_index: 0, channel: Some(0), instrument: "Voice".into(), notes }] }, pitch_frames:evidence.frames.clone(), syllables:syllable_metadata, language:None, vowel_offsets:Default::default(), analysis:None, manual_pitch:Default::default(), options })
 }
 
 fn pitch(frame: &[f32], peak: f32, confidence: f32) -> Option<f32> {

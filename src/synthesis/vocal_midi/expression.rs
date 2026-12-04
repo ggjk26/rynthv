@@ -18,10 +18,11 @@ pub struct VocalTranscription {
     pub(super) vowel_offsets:BTreeMap<i64,super::timing::VowelOffset>,
     pub(super) analysis:Option<std::sync::Arc<super::calibration::Evidence>>,
     pub(super) options:super::Options,
+    pub(super) manual_pitch:std::collections::BTreeSet<i64>,
 }
 impl VocalTranscription {
     pub(super) fn plain(midi:MidiFile)->Self {
-        Self{midi,pitch_frames:vec![],syllables:BTreeMap::new(),language:None,vowel_offsets:BTreeMap::new(),analysis:None,options:super::Options::default()}
+        Self{midi,pitch_frames:vec![],syllables:BTreeMap::new(),language:None,vowel_offsets:BTreeMap::new(),analysis:None,manual_pitch:Default::default(),options:super::Options::default()}
     }
     pub(super) fn set_language(&mut self,name:&str){
         self.language=match name{
@@ -117,7 +118,7 @@ impl VocalTranscription {
             let seconds=index as f64*0.01;
             let source_pos=self.midi.time.position_at(self.midi.time.start_time_seconds+seconds);
             while cursor<track.notes.len()&&track.notes[cursor].onset+track.notes[cursor].duration<=source_pos{cursor+=1;}
-            let note=track.notes.get(cursor).filter(|n|n.onset<=source_pos);
+            let note=track.notes.get(cursor).filter(|n|n.onset<=source_pos&&!self.manual_pitch.contains(&n.onset));
             let value=frame.and_then(|f|note.filter(|n|f.is_finite()&&(0.0..=127.0).contains(&f)&&(f-n.pitch as f32).abs()<=5.0)
                 .map(|n|f64::from(n.pitch)+f64::from(f-n.pitch as f32)*f64::from(strength)));
             let Some(pitch)=value else{flush(&mut run,&mut curves);previous_index=None;previous_note=None;continue;};
@@ -146,7 +147,7 @@ mod tests{
         let syllables=BTreeMap::from([(notes[0].onset,Syllable{word:"tonight".into(),phones:"t ah".into(),first:true}),(notes[1].onset,Syllable{word:"tonight".into(),phones:"n ay t".into(),first:false})]);
         let mut pitch_frames=vec![None;80];
         pitch_frames[10..50].fill(Some(60.4));pitch_frames[60..80].fill(Some(59.8));pitch_frames[20]=None;
-        VocalTranscription{midi:MidiFile{time,tracks:vec![MidiTrack{name:"vocal".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes}],warnings:vec![]},pitch_frames,syllables,language:Some(Language::English),vowel_offsets:BTreeMap::new(),analysis:None,options:super::super::Options::default()}
+        VocalTranscription{midi:MidiFile{time,tracks:vec![MidiTrack{name:"vocal".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes}],warnings:vec![]},pitch_frames,syllables,language:Some(Language::English),vowel_offsets:BTreeMap::new(),analysis:None,manual_pitch:Default::default(),options:super::super::Options::default()}
     }
     #[test]
     fn curves_respect_unvoiced_gaps_rests_and_tempo(){
