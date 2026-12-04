@@ -9,6 +9,7 @@ mod timing;
 mod evaluation;
 mod calibration;
 mod adaptive;
+mod lyric_mapping;
 pub use calibration::{CalibrationReport,SegmentationSettings};
 pub use evaluation::{NoteMetrics,PitchMetrics};
 pub use expression::VocalTranscription;
@@ -177,14 +178,14 @@ fn finish_cached(name:&str,evidence:&calibration::Evidence,options:Options,cance
     if options.adaptive{warnings.push("Adaptive segmentation: minimum duration is a target; evidence-supported notes may be shorter (at least 30 ms). Review rapid passages.".into());}
     let mut syllable_metadata = std::collections::BTreeMap::new();
     if let Some(labels) = labels {
-        let matched = align_with_boundaries(&mut notes, &time, labels, options.min_ms);
-        if options.stabilize {
-            // Recover a local pitch after a lyric boundary splits a long note.
-            // Extend a labeled onset into nearby unvoiced consonants, but never
-            // cross another note or generate a note from text alone.
-            refine_labeled_notes(&mut notes,&smooth,&time,&labels,duration);
-            if let Some(onsets)=onsets { syllables::snap(&mut notes,&time,&labels,onsets,options.min_ms); }
-        }
+        let matched = if options.stabilize {
+            let stats=lyric_mapping::map(&mut notes,&time,labels,&evidence.frames,onsets,options.min_ms,cancel)?;
+            if stats.splits>0{warnings.push(format!("{} lyric-supported splits of existing pitched notes",stats.splits));}
+            if stats.unlabeled>0{warnings.push(format!("{} notes have no reliable lyric assignment; kept as melody only",stats.unlabeled));}
+            stats.matched
+        }else{
+            align_with_boundaries(&mut notes,&time,labels,options.min_ms)
+        };
         if options.english_syllables {
             let (split,unresolved,metadata)=syllables::distribute(&mut notes,&time,&labels,&smooth,onsets,options.min_ms);
             syllable_metadata=metadata;

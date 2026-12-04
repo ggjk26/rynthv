@@ -38,8 +38,8 @@ fn peak(onsets:&[f32],lo:f64,hi:f64,target:f64,threshold:f32)->Option<f64>{
     let b=(hi*100.0).floor() as usize;
     if a>b||b>=onsets.len(){return None;}
     let score=|i:usize|onsets[i]-0.8*(i as f64*0.01-target).abs() as f32;
-    let i=(a..=b).max_by(|&a,&b|score(a).total_cmp(&score(b)))?;
-    (onsets[i]>=threshold).then_some(i as f64*0.01)
+    let i=(a..=b).filter(|&i|onsets[i]>=threshold).max_by(|&a,&b|score(a).total_cmp(&score(b)))?;
+    Some(i as f64*0.01)
 }
 // Only adjust a shared boundary backed by a nearby distinct lyric start.
 pub(super) fn snap(notes:&mut [MidiNote],time:&TimeAxis,labels:&[Label],onsets:&[f32],min_ms:u32){
