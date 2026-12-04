@@ -12,7 +12,7 @@ mod adaptive;
 mod lyric_mapping;
 mod textgrid;
 mod review;
-pub use review::{NoteReview,NoteCorrection};
+pub use review::{NoteReview,NoteCorrection,RecoveryCandidate};
 pub use calibration::{CalibrationReport,SegmentationSettings};
 pub use evaluation::{NoteMetrics,PitchMetrics};
 pub use expression::VocalTranscription;

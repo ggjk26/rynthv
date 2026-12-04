@@ -1,4 +1,4 @@
-use crate::{synthesis::vocal_midi::{VocalTranscription,NoteCorrection,NoteReview},ui::settings::UiLanguage};
+use crate::{synthesis::vocal_midi::{VocalTranscription,NoteCorrection,NoteReview,RecoveryCandidate},ui::settings::UiLanguage};
 use eframe::egui::*;
 
 #[derive(Default)]
@@ -9,16 +9,20 @@ pub(super) struct Review{
     flagged_only:bool,
     zoom:f32,
     undo:Option<VocalTranscription>,
+    recovery:Vec<RecoveryCandidate>,
+    recover_index:usize,
+    split_at:f64,
 }
 impl Review{
     pub fn reset(&mut self){*self=Self::default();}
     fn select(&mut self,result:&VocalTranscription,index:usize){
         self.selected=Some(index);self.draft=result.note_correction(index);
+        if let Some(d)=&self.draft{self.split_at=(d.start+d.end)*0.5;}
     }
     pub fn show(&mut self,result:&mut VocalTranscription,ui:&mut Ui,lang:UiLanguage,enabled:bool)->Result<bool,String>{
         let t=|zh:&'static str,en:&'static str,ja:&'static str|lang.text(zh,en,ja);
         let mut action=0;
-        if self.rows.is_empty(){self.rows=result.note_reviews();}
+        if self.rows.is_empty(){self.rows=result.note_reviews();self.recovery=result.recovery_candidates();}
         let flagged=self.rows.iter().filter(|r|r.needs_review()).count();
         ui.label(format!("{}: {flagged}/{}",t("建议检查音符","Notes to review","確認候補ノート"),self.rows.len()));
         ui.weak(t("标记基于 F0 覆盖、音高偏差与歌词缺失，不是模型置信度。颤音和辅音也可能被标记。","Flags reflect F0 coverage, pitch deviation and missing lyrics, not model confidence. Vibrato and consonants can also trigger flags.","F0 被覆・音高偏差・歌詞欠落による候補で、モデル信頼度ではありません。"));
@@ -42,6 +46,19 @@ impl Review{
             }
             if ui.add_enabled(enabled&&self.undo.is_some(),Button::new(t("撤销上次修正","Undo last correction","直前の修正を戻す"))).clicked(){action=2;}
         });
+        if !self.recovery.is_empty(){
+            ui.separator();
+            ui.label(format!("{}: {}",t("漏检候选（稳定 F0 未覆盖区域）","Recovery candidates (uncovered stable F0)","未検出候補（未対応の安定 F0）"),self.recovery.len()));
+            self.recover_index=self.recover_index.min(self.recovery.len()-1);
+            ui.horizontal_wrapped(|ui|{
+                if ui.button("◀").clicked(){self.recover_index=self.recover_index.saturating_sub(1);}
+                if ui.button("▶").clicked(){self.recover_index=(self.recover_index+1).min(self.recovery.len()-1);}
+                let c=&self.recovery[self.recover_index];
+                ui.label(format!("{}/{} · {:.3}–{:.3}s · MIDI {} · {}",self.recover_index+1,self.recovery.len(),c.start,c.end,c.pitch,c.lyric.as_deref().unwrap_or("—")));
+                if ui.add_enabled(enabled,Button::new(t("恢复此音符","Recover this note","このノートを復元"))).clicked(){action=6;}
+            });
+            ui.weak(t("候选可能是残响或伴奏，请核对后恢复；不会自动补音。","Candidates may be reverb or backing; confirm manually. Nothing is inserted automatically.","残響・伴奏の可能性があります。確認後に復元します。"));
+        }
         if let Some(i)=self.selected{
             if self.zoom<=0.0{self.zoom=2.0;}
             ui.add(Slider::new(&mut self.zoom,0.5..=8.0).suffix(" s").text(t("显示范围","View range","表示範囲")));
@@ -59,6 +76,15 @@ impl Review{
                     if ui.button(t("重置输入","Reset fields","入力を戻す")).clicked(){action=3;}
                 });
             }
+            if let Some(current)=result.note_correction(i){
+                ui.horizontal_wrapped(|ui|{
+                    ui.label(t("拆分位置","Split at","分割位置"));
+                    ui.add_enabled(enabled,DragValue::new(&mut self.split_at).speed(0.01).fixed_decimals(3).suffix(" s"));
+                    if ui.add_enabled(enabled&&current.end-current.start>=0.04,Button::new(t("拆分音符","Split note","ノートを分割"))).clicked(){action=4;}
+                    if ui.add_enabled(enabled&&i+1<self.rows.len(),Button::new(t("合并下一音符","Merge next note","次のノートと結合"))).clicked(){action=5;}
+                });
+                ui.weak(t("拆分保留音高，后半使用延音；仅合并相连同音高且无独立歌词的音符。","Split keeps pitch and uses a continuation; merge requires adjacent same-pitch notes without a separate lyric.","分割後半はメリスマ。同音高で連続し独立歌詞のないノートのみ結合。"));
+            }
             ui.weak(t("音高手动修正后该音符不再导入原始 F0 曲线。修改会清除该音符旧音素边界；重新分割会覆盖手动修正。","Corrected pitches omit raw F0 curves on that note. Edits clear its previous phone boundaries; resegmentation replaces manual edits.","手動音高修正ノートは元 F0 曲線を除外。旧音素境界を消去し、再分割で手動修正を置換します。"));
         }
         match action{
@@ -66,11 +92,20 @@ impl Review{
                 let (Some(i),Some(draft))=(self.selected,self.draft.as_ref())else{return Ok(false);};
                 let old=result.clone();
                 if result.correct_note(i,draft)?{
-                    self.undo=Some(old);self.rows=result.note_reviews();self.select(result,i);return Ok(true);
+                    self.undo=Some(old);self.rows=result.note_reviews();self.recovery=result.recovery_candidates();self.select(result,i);return Ok(true);
                 }
             }
-            2=>if let Some(old)=self.undo.take(){*result=old;self.rows=result.note_reviews();if let Some(i)=self.selected{self.select(result,i);}return Ok(true);},
+            2=>if let Some(old)=self.undo.take(){*result=old;self.rows=result.note_reviews();self.recovery=result.recovery_candidates();if let Some(i)=self.selected{if self.rows.is_empty(){self.selected=None;self.draft=None;}else{self.select(result,i.min(self.rows.len()-1));}}return Ok(true);},
             3=>if let Some(i)=self.selected{self.select(result,i);},
+            4|5|6=>{
+                let old=result.clone();
+                let index=match action{
+                    4=>result.split_note(self.selected.ok_or("Select a note")?,self.split_at)?,
+                    5=>result.merge_next(self.selected.ok_or("Select a note")?)?,
+                    _=>result.recover_note(self.recovery.get(self.recover_index).ok_or("Select a recovery candidate")?)?,
+                };
+                self.undo=Some(old);self.rows=result.note_reviews();self.recovery=result.recovery_candidates();self.select(result,index);return Ok(true);
+            },
             _=>{}
         }
         Ok(false)

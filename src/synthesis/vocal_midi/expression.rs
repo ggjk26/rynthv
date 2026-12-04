@@ -100,6 +100,7 @@ impl VocalTranscription {
         if !strength.is_finite()||!(0.0..=1.0).contains(&strength){return Err("Invalid imported pitch strength".into());}
         if strength==0.0||self.pitch_frames.is_empty(){return Ok(vec![]);}
         let track=self.midi.tracks.first().ok_or("Missing vocal track")?;
+        let rejected=isolated_spikes(&self.pitch_frames,track,&self.midi.time);
         let mut curves=Vec::new();
         let mut run=Vec::<(i64,f64)>::new();
         let mut cursor=0;
@@ -119,7 +120,7 @@ impl VocalTranscription {
             let source_pos=self.midi.time.position_at(self.midi.time.start_time_seconds+seconds);
             while cursor<track.notes.len()&&track.notes[cursor].onset+track.notes[cursor].duration<=source_pos{cursor+=1;}
             let note=track.notes.get(cursor).filter(|n|n.onset<=source_pos&&!self.manual_pitch.contains(&n.onset));
-            let value=frame.and_then(|f|note.filter(|n|f.is_finite()&&(0.0..=127.0).contains(&f)&&(f-n.pitch as f32).abs()<=5.0)
+            let value=frame.filter(|_|!rejected[index]).and_then(|f|note.filter(|n|f.is_finite()&&(0.0..=127.0).contains(&f)&&(f-n.pitch as f32).abs()<=5.0)
                 .map(|n|f64::from(n.pitch)+f64::from(f-n.pitch as f32)*f64::from(strength)));
             let Some(pitch)=value else{flush(&mut run,&mut curves);previous_index=None;previous_note=None;continue;};
             // Explicit score rests also break curves even if no grid sample
@@ -134,6 +135,34 @@ impl VocalTranscription {
         flush(&mut run,&mut curves);
         Ok(curves)
     }
+}
+
+/// Reject isolated 10–20 ms excursions bracketed by a stable F0 region
+/// inside a single score note. No invented F0, no filtering at note edges.
+fn isolated_spikes(frames:&[Option<f32>],track:&crate::midi::MidiTrack,time:&TimeAxis)->Vec<bool>{
+    let mut rejected=vec![false;frames.len()];
+    for n in &track.notes{
+        let a=((time.seconds_at(n.onset)-time.start_time_seconds)*100.0-1e-6).ceil().max(0.0) as usize;
+        let b=((time.seconds_at(n.onset+n.duration)-time.start_time_seconds)*100.0-1e-6).ceil().max(0.0) as usize;
+        let a=a.min(frames.len());let b=b.min(frames.len());
+        if b.saturating_sub(a)<7{continue;}
+        let mut i=a+2;
+        while i+2<b{
+            let Some(x)=frames[i-2]else{i+=1;continue;};
+            let Some(y)=frames[i-1]else{i+=1;continue;};
+            if (x-y).abs()>0.35||rejected[i-2]||rejected[i-1]{i+=1;continue;}
+            let center=(x+y)*0.5;
+            let far=|v:Option<f32>|v.is_some_and(|p|(p-center).abs()>=2.5);
+            if !far(frames[i]){i+=1;continue;}
+            let mut end=i+1;
+            if end<b&&far(frames[end]){end+=1;}
+            if end+1<b&&frames[end..end+2].iter().all(|v|v.is_some_and(|p|(p-center).abs()<=0.35)){
+                rejected[i..end].fill(true);
+                i=end;
+            }else{i+=1;}
+        }
+    }
+    rejected
 }
 
 #[cfg(test)]
@@ -161,6 +190,21 @@ mod tests{
         let PitchControl::Curve(c)=&curves[2]else{panic!()};
         assert!((target.seconds_at(c.range().unwrap().0+offset)-2.6).abs()<1e-7);
         assert!(r.curves(&target,offset,0.0).unwrap().is_empty());
+    }
+    #[test]
+    fn isolated_pitch_excursions_are_filtered_without_rewriting_raw_f0(){
+        let mut r=sample();
+        r.pitch_frames[15]=Some(64.0);
+        r.pitch_frames[35..37].fill(Some(56.0));
+        // A longer pitch movement is retained; so is a note-edge change.
+        r.pitch_frames[42..45].fill(Some(63.0));
+        r.pitch_frames[10]=Some(64.0);
+        let flags=isolated_spikes(&r.pitch_frames,&r.midi.tracks[0],&r.midi.time);
+        assert!(flags[15]&&flags[35]&&flags[36]);
+        assert!(!flags[10]&&!flags[42]&&!flags[43]&&!flags[44]);
+        let raw=r.pitch_frames.clone();
+        r.curves(&r.midi.time,0,1.0).unwrap();
+        assert_eq!(r.pitch_frames,raw);
     }
     #[test]
     fn f0_export_preserves_unvoiced_rows(){

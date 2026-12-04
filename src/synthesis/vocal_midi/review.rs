@@ -1,6 +1,11 @@
 //! Local transcription review. Diagnostics describe observed pitch evidence,
 //! not a calibrated probability of correctness. Edits never change raw F0.
 use super::VocalTranscription;
+use crate::midi::MidiNote;
+
+fn sustain(s:&str)->bool{matches!(s,"-"|"－"|"−"|"ー"|"ｰ")}
+const MIN_EDIT_SECONDS:f64=0.020;
+const MIN_RECOVERY_FRAMES:usize=5;
 
 #[derive(Clone,Debug)]
 pub struct NoteReview{
@@ -24,7 +29,121 @@ pub struct NoteCorrection{
     pub pitch:i32,
     pub lyric:String,
 }
+#[derive(Clone,Debug)]
+pub struct RecoveryCandidate{
+    pub start:f64,
+    pub end:f64,
+    pub pitch:i32,
+    pub lyric:Option<String>,
+}
+
 impl VocalTranscription{
+    /// Find uncovered, contiguous measured F0 plateaus. No gap bridging,
+    /// no inferred pitches and no insertion without explicit confirmation.
+    pub fn recovery_candidates(&self)->Vec<RecoveryCandidate>{
+        let Some(track)=self.midi.tracks.first()else{return vec![];};
+        let time=&self.midi.time;
+        let duration=self.review_duration();
+        let mut cursor=0;
+        let mut covered=vec![false;self.pitch_frames.len()];
+        for (i,value) in covered.iter_mut().enumerate(){
+            let tick=time.position_at(time.start_time_seconds+i as f64*0.01);
+            while cursor<track.notes.len()&&track.notes[cursor].onset+track.notes[cursor].duration<=tick{cursor+=1;}
+            *value=track.notes.get(cursor).is_some_and(|n|n.onset<=tick);
+        }
+        let labels=self.analysis.as_ref().and_then(|c|c.labels.as_deref()).unwrap_or(&[]);
+        let mut result=Vec::new();
+        let mut i=0;
+        while i<covered.len(){
+            let Some(p)=self.pitch_frames[i].filter(|p|p.is_finite()&&(0.0..=127.0).contains(p))else{i+=1;continue;};
+            if covered[i]{i+=1;continue;}
+            let start=i;
+            let mut low=p;let mut high=p;
+            i+=1;
+            while i<covered.len()&&!covered[i]{
+                let Some(p)=self.pitch_frames[i].filter(|p|p.is_finite()&&(0.0..=127.0).contains(p))else{break;};
+                let lo=low.min(p);let hi=high.max(p);
+                if hi-lo>0.80{break;}
+                low=lo;high=hi;i+=1;
+            }
+            if i-start<MIN_RECOVERY_FRAMES{continue;}
+            let a=start as f64*0.01;
+            let b=(i as f64*0.01).min(duration);
+            // Clip to exact neighboring score boundaries, not rounded grid.
+            let k=track.notes.partition_point(|n|time.seconds_at(n.onset+n.duration)-time.start_time_seconds<=a+1e-8);
+            let a=k.checked_sub(1).and_then(|j|track.notes.get(j)).map_or(a,|n|a.max(time.seconds_at(n.onset+n.duration)-time.start_time_seconds));
+            let b=track.notes.get(k).map_or(b,|n|b.min(time.seconds_at(n.onset)-time.start_time_seconds));
+            if b-a<0.05-1e-7{continue;}
+            let mut pitches:Vec<_>=self.pitch_frames[start..i].iter().flatten().copied().collect();
+            pitches.sort_by(f32::total_cmp);
+            let pitch=((pitches[(pitches.len()-1)/2]+pitches[pitches.len()/2])*0.5).round() as i32;
+            // Suggest text only when a whole aligned word fits this
+            // recovered interval and has no overlapping existing note.
+            let first=labels.partition_point(|l|l.end<=a);
+            let mut matching=labels[first..].iter().take_while(|l|l.start<b)
+                .filter(|l|l.start>=a-0.01&&l.end<=b+0.01&&!sustain(l.text.trim()));
+            let lyric=matching.next().map(|l|l.text.trim().to_owned());
+            let lyric=if matching.next().is_none(){lyric}else{None};
+            result.push(RecoveryCandidate{start:a,end:b,pitch,lyric});
+        }
+        result
+    }
+    pub fn recover_note(&mut self,candidate:&RecoveryCandidate)->Result<usize,String>{
+        // Recompute from current geometry; a stale UI candidate must not
+        // create an overlapping or unsupported note.
+        let fresh=self.recovery_candidates().into_iter().find(|c|
+            (c.start-candidate.start).abs()<1e-7&&(c.end-candidate.end).abs()<1e-7&&c.pitch==candidate.pitch)
+            .ok_or("Recovery candidate is no longer valid")?;
+        let time=&self.midi.time;
+        let start=time.position_at(time.start_time_seconds+fresh.start);
+        let end=time.position_at(time.start_time_seconds+fresh.end);
+        let track=self.midi.tracks.first_mut().ok_or("Missing vocal track")?;
+        let index=track.notes.partition_point(|n|n.onset<start);
+        if end<=start||index.checked_sub(1).is_some_and(|i|track.notes[i].onset+track.notes[i].duration>start)
+            ||track.notes.get(index).is_some_and(|n|n.onset<end){return Err("Recovered note overlaps a neighbor".into());}
+        // A new word immediately before a continuation would change its
+        // inherited vowel. Leave that phrase untouched.
+        if track.notes.get(index).is_some_and(|n|n.lyrics.as_deref().is_some_and(sustain)&&n.onset==end){
+            return Err("Recovery would change a following continuation".into());
+        }
+        track.notes.insert(index,MidiNote{onset:start,duration:end-start,pitch:fresh.pitch,lyrics:fresh.lyric});
+        Ok(index)
+    }
+    pub fn split_note(&mut self,index:usize,seconds:f64)->Result<usize,String>{
+        let time=&self.midi.time;
+        let track=self.midi.tracks.first_mut().ok_or("Missing vocal track")?;
+        let old=track.notes.get(index).ok_or("Invalid note index")?.clone();
+        let a=time.seconds_at(old.onset)-time.start_time_seconds;
+        let b=time.seconds_at(old.onset+old.duration)-time.start_time_seconds;
+        if !seconds.is_finite()||seconds-a<MIN_EDIT_SECONDS-1e-7||b-seconds<MIN_EDIT_SECONDS-1e-7{
+            return Err("Split requires at least 20 ms on each side".into());
+        }
+        if self.syllables.contains_key(&old.onset){return Err("Split explicit syllables in the project editor".into());}
+        let tick=time.position_at(time.start_time_seconds+seconds);
+        let end=old.onset+old.duration;
+        if tick<=old.onset||tick>=end{return Err("Invalid split position".into());}
+        let lyric=old.lyrics.as_ref().filter(|s|!s.trim().is_empty()).map(|_|"-".to_owned());
+        track.notes[index].duration=tick-old.onset;
+        track.notes.insert(index+1,MidiNote{onset:tick,duration:end-tick,pitch:old.pitch,lyrics:lyric});
+        self.vowel_offsets.remove(&old.onset);
+        if self.manual_pitch.contains(&old.onset){self.manual_pitch.insert(tick);}
+        Ok(index+1)
+    }
+    pub fn merge_next(&mut self,index:usize)->Result<usize,String>{
+        let track=self.midi.tracks.first_mut().ok_or("Missing vocal track")?;
+        let first=track.notes.get(index).ok_or("Invalid note index")?.clone();
+        let second=track.notes.get(index+1).ok_or("No following note")?.clone();
+        if first.onset+first.duration!=second.onset||first.pitch!=second.pitch
+            ||self.syllables.contains_key(&first.onset)||self.syllables.contains_key(&second.onset)
+            ||second.lyrics.as_deref().is_some_and(|s|!s.trim().is_empty()&&!sustain(s)){
+            return Err("Merge requires adjacent same-pitch notes, no separate second lyric or explicit syllable group".into());
+        }
+        track.notes[index].duration+=second.duration;
+        track.notes.remove(index+1);
+        self.vowel_offsets.remove(&first.onset);self.vowel_offsets.remove(&second.onset);
+        if self.manual_pitch.remove(&second.onset){self.manual_pitch.insert(first.onset);}
+        Ok(index)
+    }
     pub fn review_frames(&self)->&[Option<f32>]{&self.pitch_frames}
     pub fn review_duration(&self)->f64{
         self.analysis.as_ref().map(|x|x.duration).unwrap_or_else(||{
@@ -124,6 +243,36 @@ mod tests{
         assert!(r.note_reviews()[0].manual_pitch);
         assert_eq!(r.curves(&r.midi.time,0,1.0).unwrap().len(),1);
         assert!(r.note_reviews()[1].missing_lyric);
+    }
+    #[test]
+    fn split_merge_preserve_lyrics_and_manual_pitch(){
+        let mut r=sample();
+        let mut edit=r.note_correction(0).unwrap();edit.pitch=71;edit.lyric="go".into();
+        r.correct_note(0,&edit).unwrap();
+        let raw=r.pitch_frames.clone();
+        let end=r.midi.tracks[0].notes[0].onset+r.midi.tracks[0].notes[0].duration;
+        let index=r.split_note(0,0.15).unwrap();
+        assert_eq!(index,1);
+        assert_eq!(r.midi.tracks[0].notes[1].lyrics.as_deref(),Some("-"));
+        assert!(r.note_reviews()[1].manual_pitch);
+        assert_eq!(r.merge_next(0).unwrap(),0);
+        assert_eq!(r.midi.tracks[0].notes[0].onset+r.midi.tracks[0].notes[0].duration,end);
+        assert_eq!(r.midi.tracks[0].notes[0].lyrics.as_deref(),Some("go"));
+        assert_eq!(r.pitch_frames,raw);
+        assert!(r.merge_next(0).is_err());
+    }
+    #[test]
+    fn recovery_requires_uncovered_stable_observed_pitch(){
+        let mut r=sample();
+        r.pitch_frames[32..38].fill(Some(72.0));
+        let candidates=r.recovery_candidates();
+        assert_eq!(candidates.len(),1);
+        assert_eq!(candidates[0].pitch,72);
+        let raw=r.pitch_frames.clone();
+        assert_eq!(r.recover_note(&candidates[0]).unwrap(),1);
+        assert!(r.recovery_candidates().is_empty());
+        assert!(r.recover_note(&candidates[0]).is_err());
+        assert_eq!(r.pitch_frames,raw);
     }
     #[test]
     fn overlapping_and_orphan_corrections_are_rejected_atomically(){
