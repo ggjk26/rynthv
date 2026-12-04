@@ -73,7 +73,7 @@ def intervals(result):
             result_labels.append(label)
     return result_labels
 
-def transcribe(asr, aligner, audio, output, device, language):
+def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", min_sec="8", max_sec="22", pitch_cache=""):
     # Only local paths are accepted. Do not resolve any remote model or audio.
     for path in (asr, aligner):
         if not pathlib.Path(path).is_dir():
@@ -90,14 +90,42 @@ def transcribe(asr, aligner, audio, output, device, language):
         forced_aligner=aligner,
         forced_aligner_kwargs=dict(dtype=dtype, device_map=target),
     )
-    with torch.inference_mode():
-        result = model.transcribe(audio=audio, language=None if language == "auto" else language,
-                                  return_time_stamps=True)[0]
-    labels = intervals(result)
+    selected_language=None if language=="auto" else language
+    if slice_mode=="off":
+        with torch.inference_mode():
+            result=model.transcribe(audio=audio,language=selected_language,return_time_stamps=True)[0]
+        labels=intervals(result)
+        print("Language:",result.language)
+    else:
+        from slicing import plan_slices, merge_labels
+        import numpy as np
+        mono=read_mono_16k(audio)
+        voiced=None
+        if slice_mode=="smart" and pitch_cache:
+            with np.load(pitch_cache,allow_pickle=False) as cache:
+                voiced=cache["hz"][:,0]>0
+        slices=plan_slices(mono,voiced,float(min_sec),float(max_sec))
+        parts=[]
+        with torch.inference_mode():
+            for i,(a,b,reason) in enumerate(slices):
+                left=max(0,a-4000);right=min(len(mono),b+4000)
+                segment=mono[left:right]
+                # Skip only near-digital silence. Never trim time or
+                # discard a short audible fragment.
+                if float(np.max(np.abs(segment)))<1e-5:
+                    continue
+                print("ASR slice",i+1,"/",len(slices),f"{a/16000:.3f}-{b/16000:.3f}s",reason,flush=True)
+                result=model.transcribe(audio=(segment,16000),language=selected_language,return_time_stamps=True)[0]
+                local=intervals(result) if getattr(result,"time_stamps",None) is not None else []
+                if not local and str(getattr(result,"text","")).strip():
+                    raise RuntimeError(f"Slice {i+1} returned text without usable alignment")
+                parts.append((a,b,left,right,local))
+        labels=merge_labels(parts,len(mono))
+        print("ASR slices:",len(slices),"| RMVPE-assisted:",voiced is not None)
     if not labels:
         raise RuntimeError("No timed lyrics detected. Use pitch-only mode or external JSON.")
-    pathlib.Path(output).write_text(json.dumps(labels, ensure_ascii=False), encoding="utf-8")
-    print("Language:", result.language, "| Timed entries:", len(labels))
+    pathlib.Path(output).write_text(json.dumps(labels,ensure_ascii=False,allow_nan=False),encoding="utf-8")
+    print("Timed entries:",len(labels))
 
 def align_text(aligner, audio, transcript, output, device, language):
     if language == "auto":
@@ -582,7 +610,19 @@ def consonant_evidence(mono, count):
     floor=np.maximum(1e-12,peak*.0004)
     return np.where(power>=floor,np.clip(ratio,0,1),0).astype(np.float32)
 
-def rmvpe_pitch(path, audio, output, device, threshold, mixed="0", labels_path=""):
+def read_mono_16k(audio):
+    import numpy as np
+    import soundfile as sf
+    from scipy.signal import resample_poly
+    samples,rate=sf.read(audio,dtype="float32",always_2d=True)
+    mono=samples.mean(axis=1)
+    g=math.gcd(rate,16000)
+    mono=resample_poly(mono,16000//g,rate//g).astype(np.float32)
+    if not len(mono) or len(mono)>900*16000+160 or not np.isfinite(mono).all():
+        raise ValueError("Invalid vocal audio duration or samples")
+    return mono
+
+def rmvpe_pitch(path, audio, output, device, threshold, mixed="0", labels_path="", cache_path=""):
     import numpy as np
     import soundfile as sf
     import onnxruntime as ort
@@ -599,16 +639,10 @@ def rmvpe_pitch(path, audio, output, device, threshold, mixed="0", labels_path="
     actual = model.session.get_providers()[0]
     if actual != expected and device != "cpu":
         raise RuntimeError("ONNX Runtime fell back to " + actual + "; requested " + expected)
-    samples, rate = sf.read(audio, dtype="float32", always_2d=True)
-    # Bounded chunks avoid building one enormous salience tensor for a song.
-    # Resample once and use aligned 10 ms chunks with 1 s context on either side.
-    from scipy.signal import resample_poly
-    import math
+    # Bounded chunks with 1 s of context. Cache only four candidates/frame.
     mixed = mixed == "1"
     threshold = float(threshold)
-    mono = samples.mean(axis=1)
-    g = math.gcd(rate, 16000)
-    mono = resample_poly(mono, 16000 // g, rate // g).astype(np.float32)
+    mono=read_mono_16k(audio)
     count = (len(mono) + 159) // 160
     frames = [None] * count
     # An energy floor rejects silence/near-silence even if the neural model
@@ -616,17 +650,10 @@ def rmvpe_pitch(path, audio, output, device, threshold, mixed="0", labels_path="
     padded = np.pad(mono, (160, 160))
     energy = np.array([np.sqrt(np.mean(padded[i*160:i*160+320]**2)) for i in range(count)])
     floor = max(1e-6, float(np.percentile(energy, 95)) * 0.002) if count else 1e-6
-    if mixed and count:
-        from scipy.ndimage import maximum_filter1d
-        local_peak = maximum_filter1d(energy, size=101, mode="nearest")
-    else:
-        local_peak = None
     onsets=onset_evidence(mono,count)
-    if mixed:
-        lattice=np.zeros((count,4),dtype=np.float32)
-        salience=np.zeros_like(lattice)
-        confidence_grid=np.zeros(count,dtype=np.float32)
-        protected=lyric_support(labels_path,count)
+    lattice=np.zeros((count,4),dtype=np.float32)
+    salience=np.zeros_like(lattice)
+    confidence_grid=np.zeros(count,dtype=np.float32)
     for start in range(0, count, 3000):
         end = min(count, start + 3000)
         left, right = max(0, start - 100), min(count, end + 100)
@@ -643,27 +670,51 @@ def rmvpe_pitch(path, audio, output, device, threshold, mixed="0", labels_path="
         confidences=np.asarray(c)[rows]
         eligible=(energy[ix]>=floor)&np.isfinite(confidences)&(confidences>=threshold)&np.isfinite(frequencies)&(frequencies>=40)&(frequencies<=2000)
         if mixed:
-            # Keep the original weak/uncertain gate, but protect aligned
-            # lyrics and audible new attacks against this optional gate.
-            weak=(energy[ix]<local_peak[ix]*.025)&(confidences<max(.12,threshold))
-            eligible &= ~(weak & ~protected[ix] & (onsets[ix]<.45))
             h,r=pitch_lattice(frequencies,confidences,np.asarray(activation)[rows],eligible,threshold)
             lattice[ix]=h
             salience[ix]=r
-            confidence_grid[ix]=np.where(np.isfinite(confidences),confidences,0)
         else:
-            for j in np.flatnonzero(eligible):
-                frames[ix[j]]=float(frequencies[j])
+            lattice[ix[eligible],0]=frequencies[eligible]
+            salience[ix[eligible],0]=1
+        confidence_grid[ix]=np.where(np.isfinite(confidences),confidences,0)
+    if cache_path:
+        # Save pre-lyric-filter evidence once. The ASR slicer reads the
+        # voiced mask, then finalization can protect newly aligned lyrics.
+        np.savez(cache_path,hz=lattice,relative=salience,confidence=confidence_grid,
+                 energy=energy,onsets=onsets,mixed=np.asarray(mixed),threshold=np.asarray(threshold))
+    else:
+        finish_rmvpe(mono,lattice,salience,confidence_grid,energy,onsets,mixed,threshold,labels_path,output)
+    print("RMVPE provider:",actual,"| Frames:",count)
+
+def finish_rmvpe(mono,lattice,salience,confidence,energy,onsets,mixed,threshold,labels_path,output):
+    import numpy as np
+    count=len(energy)
     if mixed:
-        decay=weak_decay_mask(energy,confidence_grid,onsets,protected,threshold)
-        lattice[decay]=0
-        salience[decay]=0
+        from scipy.ndimage import maximum_filter1d
+        protected=lyric_support(labels_path,count)
+        local_peak=maximum_filter1d(energy,size=101,mode="nearest")
+        weak=(energy<local_peak*.025)&(confidence<max(.12,threshold))&~protected&(onsets<.45)
+        decay=weak_decay_mask(energy,confidence,onsets,protected,threshold)
+        rejected=weak|decay
+        lattice[rejected]=0
+        salience[rejected]=0
         harmonic=harmonic_support(mono,lattice)
         decoded=decode_pitch_lattice(lattice,salience,onsets,harmonic)
-        frames=[float(v) if np.isfinite(v) else None for v in decoded]
         print("Global pitch lattice:",count,"frames; weak decay candidates:",int(decay.sum()))
-    pathlib.Path(output).write_text(json.dumps({"hz":frames,"onsets":onsets.tolist(),"consonants":consonant_evidence(mono,count).tolist()}, allow_nan=False), encoding="utf-8")
-    print("RMVPE provider:", actual, "| Frames:", count)
+    else:
+        decoded=np.where(lattice[:,0]>0,lattice[:,0],np.nan)
+    frames=[float(v) if np.isfinite(v) else None for v in decoded]
+    pathlib.Path(output).write_text(json.dumps({"hz":frames,"onsets":onsets.tolist(),"consonants":consonant_evidence(mono,count).tolist()},allow_nan=False),encoding="utf-8")
+
+def finalize_rmvpe(audio,cache_path,output,labels_path=""):
+    import numpy as np
+    mono=read_mono_16k(audio)
+    with np.load(cache_path,allow_pickle=False) as c:
+        n=(len(mono)+159)//160
+        if c["hz"].shape!=(n,4) or c["relative"].shape!=(n,4) or any(c[k].shape!=(n,) for k in ("confidence","energy","onsets")):
+            raise ValueError("Cached RMVPE evidence differs from audio timeline")
+        finish_rmvpe(mono,c["hz"],c["relative"],c["confidence"],c["energy"],c["onsets"],
+                     bool(c["mixed"].item()),float(c["threshold"].item()),labels_path,output)
 
 def probe_extra():
     import importlib.metadata as md
@@ -851,6 +902,8 @@ def main():
         download_rmvpe(*args)
     elif action == "rmvpe":
         rmvpe_pitch(*args)
+    elif action == "finalize_rmvpe":
+        finalize_rmvpe(*args)
     elif action == "prepare_vocals":
         prepare_vocals(*args)
     elif action == "probe_extra":

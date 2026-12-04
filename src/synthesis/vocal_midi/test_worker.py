@@ -7,8 +7,42 @@ import unittest
 import zipfile
 from qwen import consonant_evidence, word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch, onset_evidence, track_pitch_candidates, pitch_lattice, decode_pitch_lattice, weak_decay_mask, lyric_support, harmonic_support
 from types import SimpleNamespace
+from slicing import plan_slices, merge_labels
 
 class WorkerTests(unittest.TestCase):
+    def test_slicing_prefers_joint_quiet_unvoiced_gap(self):
+        import numpy as np
+        x=np.full(40*16000,.1,dtype=np.float32)
+        x[15*16000:16*16000]=0
+        voiced=np.ones(4000,dtype=bool);voiced[1500:1600]=False
+        parts=plan_slices(x,voiced,8,22)
+        self.assertTrue(15*16000<=parts[0][1]<=16*16000)
+        self.assertEqual(parts[0][2],"quiet-unvoiced")
+        self.assertEqual(parts[0][0],0)
+        self.assertEqual(parts[-1][1],len(x))
+        self.assertTrue(all(a[1]==b[0] for a,b in zip(parts,parts[1:])))
+        self.assertTrue(all(0<b-a<=22*16000 for a,b,_ in parts))
+
+    def test_slicing_keeps_short_tail_and_continuous_voice(self):
+        import numpy as np
+        for seconds in (0.2,22.01,25,47,90):
+            x=np.full(round(seconds*16000),.1,dtype=np.float32)
+            parts=plan_slices(x,np.ones((len(x)+159)//160,dtype=bool),8,22)
+            self.assertEqual(sum(b-a for a,b,_ in parts),len(x))
+            self.assertTrue(all(0<b-a<=22*16000 for a,b,_ in parts))
+            self.assertTrue(all(a[1]==b[0] for a,b in zip(parts,parts[1:])))
+        with self.assertRaises(ValueError):
+            plan_slices(np.ones(16000),np.ones(20,dtype=bool))
+
+    def test_sliced_labels_keep_absolute_time_and_repeat_words(self):
+        def label(a,b,text):return dict(start=a,end=b,text=text)
+        parts=[(0,160000,0,164000,[label(9.5,9.8,"go"),label(9.8,10.1,"now")]),
+               (160000,320000,156000,320000,[label(.05,.35,"now"),label(.5,.8,"go"),label(.9,1.1,"go")])]
+        result=merge_labels(parts,320000)
+        self.assertEqual([r["text"] for r in result],["go","now","go","go"])
+        self.assertAlmostEqual(result[2]["start"],10.25)
+        self.assertTrue(all(a["end"]<=b["start"] for a,b in zip(result,result[1:])))
+
     def test_word_durations_include_rests(self):
         result = word_durations([{"start":0.2,"end":0.7},{"start":0.8,"end":1.2}], 1.5)
         self.assertEqual(len(result), 5)

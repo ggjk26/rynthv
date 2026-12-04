@@ -49,13 +49,32 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
     ui.add_enabled_ui(!busy && !transcription_busy,|ui| {
         if ui.button(t("精度优先：Qwen 1.7B + RMVPE","Accuracy preset: Qwen 1.7B + RMVPE","精度優先：Qwen 1.7B + RMVPE")).clicked(){
             config.enabled=true;config.asr=0;config.rmvpe=true;config.rosvot=false;
-            config.rmvpe_threshold=0.03;
+            config.rmvpe_threshold=0.03;config.slice_mode="smart".into();
         }
         if ui.button(t("已分离 / 带混音人声：Qwen + RMVPE","Mixed vocal stem preset: Qwen + RMVPE","分離済み・ミックス歌声：Qwen + RMVPE")).clicked(){
             config.enabled=true;config.asr=0;config.rmvpe=true;config.rosvot=false;
-            config.separation=false;config.mixed_vocals=true;config.center_strength=0.65;config.rmvpe_threshold=0.03;
+            config.separation=false;config.mixed_vocals=true;config.center_strength=0.65;config.rmvpe_threshold=0.03;config.slice_mode="smart".into();
         }
         ui.checkbox(&mut config.enabled,t("使用 Qwen 自动识别歌词","Automatically recognize lyrics with Qwen","Qwen で歌詞を自動認識"));
+        ui.group(|ui|{
+            ui.strong(t("ASR 智能音频切片","ASR phrase slicing","ASR 音声分割"));
+            ui.add_enabled_ui(config.enabled,|ui|{
+                let label=match config.slice_mode.as_str(){"smart"=>t("智能（RMVPE / 能量）","Smart (RMVPE / energy)","スマート（RMVPE / エネルギー）"),"energy"=>t("能量切片","Energy slicing","エネルギー分割"),_=>t("关闭（模型默认）","Off (model default)","無効（モデル既定）")};
+                ComboBox::from_id_salt("asr-slice-mode").selected_text(label).show_ui(ui,|ui|{
+                    for (id,label) in [("off",t("关闭（模型默认）","Off (model default)","無効（モデル既定）")),("energy",t("能量切片","Energy slicing","エネルギー分割")),("smart",t("智能（RMVPE / 能量）","Smart (RMVPE / energy)","スマート（RMVPE / エネルギー）"))]{
+                        ui.selectable_value(&mut config.slice_mode,id.into(),label);
+                    }
+                });
+                config.slice_min=config.slice_min.clamp(2,30);
+                config.slice_max=config.slice_max.clamp(config.slice_min,30);
+                ui.add_enabled_ui(config.slice_mode!="off",|ui|{
+                    ui.add(Slider::new(&mut config.slice_min,2..=30).suffix(" s").text(t("目标最短片段","Target minimum slice","目標最短区間")));
+                    config.slice_max=config.slice_max.max(config.slice_min);
+                    ui.add(Slider::new(&mut config.slice_max,config.slice_min..=30).suffix(" s").text(t("最大片段","Maximum core slice","最大コア区間")));
+                });
+                ui.weak(t("智能模式复用 RMVPE 有声掩码；关闭 RMVPE 时回退到能量切片。保留绝对时间轴，短片段不丢弃，边界额外保留 250 ms 上下文。仅自动 ASR 生效。","Smart mode reuses the RMVPE voiced mask, falling back to energy without RMVPE. Preserves absolute time, short slices and 250 ms edge context. Automatic ASR only.","スマート分割は RMVPE の有声マスクを再利用し、無効時はエネルギー分割。絶対時刻・短区間・250 ms の文脈を保持。自動 ASR のみ。"));
+            });
+        });
         ui.group(|ui|{
             ui.strong(t("残留混音处理","Residual mix conditioning","残留ミックス処理"));
             ui.checkbox(&mut config.mixed_vocals,t("启用中央人声增强与音高候选校正","Center focus and pitch candidate correction","中央歌声強調と音高候補補正"));

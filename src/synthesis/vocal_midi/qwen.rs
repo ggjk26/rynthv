@@ -23,6 +23,9 @@ pub struct Config {
     pub rmvpe_threshold: f32,
     pub mixed_vocals: bool,
     pub center_strength: f32,
+    pub slice_mode:String,
+    pub slice_min:u32,
+    pub slice_max:u32,
     pub rosvot: bool,
     pub rosvot_python: PathBuf,
     pub rosvot_root: PathBuf,
@@ -30,7 +33,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
+        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
     }
 }
 impl Config {
@@ -126,7 +129,12 @@ fn run(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duratio
     let stdout = fs::File::create(&log).map_err(|e| e.to_string())?;
     let stderr = stdout.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(python);
-    cmd.arg("-u").arg("-c").arg(include_str!("qwen.py")).args(args)
+    // Windows CreateProcess limits the command line to 32767 UTF-16
+    // characters. The embedded worker already exceeds that size.
+    let script=scratch.0.join("qwen.py");
+    fs::write(&script,include_bytes!("qwen.py")).map_err(|e|e.to_string())?;
+    fs::write(scratch.0.join("slicing.py"),include_bytes!("slicing.py")).map_err(|e|e.to_string())?;
+    cmd.arg("-u").arg(&script).args(args)
         .env("PYTHONIOENCODING","utf-8").env_remove("PYTHONPATH").env_remove("PYTHONHOME")
         .stdin(Stdio::null()).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
     #[cfg(windows)]
@@ -208,6 +216,20 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         focused
     } else {source};
     let output = scratch.0.join("labels.json");
+    let f0=scratch.0.join("f0.json");
+    let pitch_cache=scratch.0.join("pitch.npz");
+    let slice_mode=match config.slice_mode.as_str(){"smart"=>"smart","energy"=>"energy",_=>"off"};
+    let slice_min=config.slice_min.clamp(2,30);
+    let slice_max=config.slice_max.clamp(slice_min,30);
+    // Smart slicing reuses the actual RMVPE voiced mask. Run ONNX once,
+    // release the process, then ASR, then lyric-aware F0 finalization.
+    let precompute=config.enabled&&known_text.is_none()&&external_labels.is_none()
+        &&config.rmvpe&&!config.rosvot&&slice_mode=="smart";
+    let threshold=if config.rmvpe_threshold.is_finite(){config.rmvpe_threshold.clamp(0.01,0.99)}else{0.03};
+    if precompute{
+        run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),
+            arg(&config.rmvpe_device),arg(&threshold.to_string()),arg(if config.mixed_vocals{"1"}else{"0"}),OsString::new(),pitch_cache.as_os_str().to_owned()],cancel,Duration::from_secs(3600))?;
+    }
     let labels = if let Some(text)=known_text.filter(|_|external_labels.is_none()) {
         if duration>280.0 {return Err("Known-lyrics alignment supports up to 280 seconds; split longer recordings.".into());}
         if text.trim().is_empty() || text.len()>65536 {return Err("Known lyrics must contain 1–65536 UTF-8 bytes.".into());}
@@ -216,7 +238,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         run(config,&[arg("align_text"),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),transcript.into_os_string(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language)],cancel,Duration::from_secs(3600))?;
         Some(output.as_path())
     } else if config.enabled && external_labels.is_none() {
-        run(config,&[arg("transcribe"),config.model(config.selected())?.into_os_string(),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language)],cancel,Duration::from_secs(3600))?;
+        run(config,&[arg("transcribe"),config.model(config.selected())?.into_os_string(),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language),arg(slice_mode),arg(&slice_min.to_string()),arg(&slice_max.to_string()),if precompute{pitch_cache.as_os_str().to_owned()}else{OsString::new()}],cancel,Duration::from_secs(3600))?;
         Some(output.as_path())
     } else { external_labels };
     let mut consonant_evidence=None;
@@ -228,9 +250,12 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         if !midi.is_file() { return Err("ROSVOT produced no output MIDI. Check the upstream checkpoints and CUDA environment.".into()); }
         super::VocalTranscription::plain(super::from_external_midi(path,&midi,labels,options,duration)?)
     } else if config.rmvpe {
-        let f0 = scratch.0.join("f0.json");
-        let threshold = if config.rmvpe_threshold.is_finite() { config.rmvpe_threshold.clamp(0.01,0.99) } else { 0.03 };
-        run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),arg(&config.rmvpe_device),arg(&threshold.to_string()),arg(if config.mixed_vocals {"1"} else {"0"}),labels.map(|p|p.as_os_str().to_owned()).unwrap_or_default()],cancel,Duration::from_secs(3600))?;
+        let label_arg=labels.map(|p|p.as_os_str().to_owned()).unwrap_or_default();
+        if precompute{
+            run(config,&[arg("finalize_rmvpe"),source.as_os_str().to_owned(),pitch_cache.as_os_str().to_owned(),f0.as_os_str().to_owned(),label_arg],cancel,Duration::from_secs(3600))?;
+        }else{
+            run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),arg(&config.rmvpe_device),arg(&threshold.to_string()),arg(if config.mixed_vocals {"1"} else {"0"}),label_arg],cancel,Duration::from_secs(3600))?;
+        }
         let mut data = Vec::new();
         fs::File::open(&f0).map_err(|e|e.to_string())?.take(12*1024*1024+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
         if data.len()>12*1024*1024 { return Err("RMVPE F0 output exceeds 12 MiB".into()); }
