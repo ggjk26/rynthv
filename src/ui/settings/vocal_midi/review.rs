@@ -1,4 +1,4 @@
-use crate::{synthesis::vocal_midi::{VocalTranscription,NoteCorrection,NoteReview,RecoveryCandidate,ReviewHistory},ui::settings::UiLanguage};
+use crate::{synthesis::vocal_midi::{VocalTranscription,NoteCorrection,NoteReview,RecoveryCandidate,ReviewHistory,SplitCandidate},ui::settings::UiLanguage};
 use eframe::egui::*;
 
 #[derive(Default)]
@@ -14,6 +14,7 @@ pub(super) struct Review{
     recovery:Vec<RecoveryCandidate>,
     recover_index:usize,
     split_at:f64,
+    split_candidate:Option<SplitCandidate>,
 }
 impl Review{
     pub fn reset(&mut self){*self=Self::default();}
@@ -26,6 +27,7 @@ impl Review{
     fn refresh(&mut self,result:&VocalTranscription){self.rows=result.note_reviews();self.recovery=result.recovery_candidates();self.recover_index=self.recover_index.min(self.recovery.len().saturating_sub(1));}
     fn select(&mut self,result:&VocalTranscription,index:usize){
         self.selected=Some(index);self.draft=result.note_correction(index);
+        self.split_candidate=result.suggest_split(index);
         if let Some(d)=&self.draft{self.split_at=(d.start+d.end)*0.5;self.range_start=d.start;self.range_end=d.end;}
     }
     pub fn show(&mut self,result:&mut VocalTranscription,ui:&mut Ui,lang:UiLanguage,enabled:bool)->Result<bool,String>{
@@ -93,7 +95,14 @@ impl Review{
                     if ui.add_enabled(enabled&&current.end-current.start>=0.04,Button::new(t("拆分音符","Split note","ノートを分割"))).clicked(){action=4;}
                     if ui.add_enabled(enabled&&i+1<self.rows.len(),Button::new(t("合并下一音符","Merge next note","次のノートと結合"))).clicked(){action=5;}
                 });
-                ui.weak(t("拆分保留音高，后半使用延音；仅合并相连同音高且无独立歌词的音符。","Split keeps pitch and uses a continuation; merge requires adjacent same-pitch notes without a separate lyric.","分割後半はメリスマ。同音高で連続し独立歌詞のないノートのみ結合。"));
+                if let Some(c)=self.split_candidate{
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label(format!("{} {:.3}s · {} → {}",t("声学切分候选","Acoustic split candidate","音響分割候補"),c.seconds,c.left_pitch,c.right_pitch));
+                        if ui.add_enabled(enabled,Button::new(t("按声学证据拆分","Split using evidence","音響根拠で分割"))).clicked(){action=8;}
+                    });
+                }
+                if ui.add_enabled(enabled&&self.rows.len()>1,Button::new(t("删除误检音符","Delete false detection","誤検出ノートを削除"))).clicked(){action=9;}
+                ui.weak(t("手动拆分保留音高，声学拆分使用两侧稳定 F0；后半使用延音。仅合并相连同音高且无独立歌词的音符。删除可撤销。","Manual split keeps pitch; acoustic split uses stable F0 on both sides. Second half continues the lyric. Merge requires adjacent same-pitch notes without separate lyrics. Deletion is undoable.","手動分割は音高を保持、音響分割は両側の安定 F0 を使用。後半はメリスマ。結合は同音高・独立歌詞なし。削除は取り消し可能。"));
             }
             ui.weak(t("音高手动修正后该音符不再导入原始 F0 曲线。修改会清除该音符旧音素边界；重新分割会覆盖手动修正。","Corrected pitches omit raw F0 curves on that note. Edits clear its previous phone boundaries; resegmentation replaces manual edits.","手動音高修正ノートは元 F0 曲線を除外。旧音素境界を消去し、再分割で手動修正を置換します。"));
         }
@@ -124,11 +133,13 @@ impl Review{
                 if changed{self.refresh(result);if let Some(i)=self.selected{if self.rows.is_empty(){self.selected=None;self.draft=None;}else{self.select(result,i.min(self.rows.len()-1));}}return Ok(true);}
             },
             3=>if let Some(i)=self.selected{self.select(result,i);},
-            4|5|6=>{
+            4|5|6|8|9=>{
                 let old=result.clone();
                 let index=match action{
                     4=>result.split_note(self.selected.ok_or("Select a note")?,self.split_at)?,
                     5=>result.merge_next(self.selected.ok_or("Select a note")?)?,
+                    8=>result.split_from_evidence(self.selected.ok_or("Select a note")?)?,
+                    9=>result.delete_note(self.selected.ok_or("Select a note")?)?,
                     _=>result.recover_note(self.recovery.get(self.recover_index).ok_or("Select a recovery candidate")?)?,
                 };
                 self.history.record(&old);self.refresh(result);self.select(result,index);return Ok(true);

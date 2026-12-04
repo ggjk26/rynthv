@@ -38,6 +38,25 @@ pub struct RecoveryCandidate{
     pub lyric:Option<String>,
 }
 
+#[derive(Clone,Copy,Debug)]
+pub struct SplitCandidate{
+    pub seconds:f64,
+    pub left_pitch:i32,
+    pub right_pitch:i32,
+}
+fn stable_center(values:&[Option<f32>])->Option<f32>{
+    if values.len()<4||values.iter().any(|p|p.is_none_or(|p|!p.is_finite())){return None;}
+    let mut v:Vec<_>=values.iter().flatten().copied().collect();
+    v.sort_by(f32::total_cmp);
+    if v[v.len()-1]-v[0]>0.70{return None;}
+    Some((v[(v.len()-1)/2]+v[v.len()/2])*0.5)
+}
+fn supported_pitch(values:&[Option<f32>],center:f32)->bool{
+    let voiced=values.iter().flatten().filter(|p|p.is_finite()).count();
+    voiced*3>=values.len()*2&&
+        values.iter().flatten().filter(|&&p|(p-center).abs()<=0.85).count()*5>=voiced*3
+}
+
 // History contains editable score state only. The original F0, source
 // evidence and model cache remain on the current transcription.
 const HISTORY_LIMIT:usize=12;
@@ -158,6 +177,66 @@ impl VocalTranscription{
         track.notes.insert(index,MidiNote{onset:start,duration:end-start,pitch:fresh.pitch,lyrics:fresh.lyric});
         Ok(index)
     }
+    /// Offer one conservative split backed by stable measured pitch on
+    /// both sides. A same-pitch split additionally requires a strong onset.
+    /// Do not reinterpret a manually corrected pitch or explicit syllable.
+    pub fn suggest_split(&self,index:usize)->Option<SplitCandidate>{
+        let n=self.midi.tracks.first()?.notes.get(index)?;
+        if self.manual_pitch.contains(&n.onset)||self.syllables.contains_key(&n.onset){return None;}
+        let time=&self.midi.time;
+        let a=time.seconds_at(n.onset)-time.start_time_seconds;
+        let b=time.seconds_at(n.onset+n.duration)-time.start_time_seconds;
+        let frames=&self.pitch_frames;
+        let lo=((a*100.0-1e-6).ceil().max(0.0) as usize).min(frames.len());
+        let hi=((b*100.0-1e-6).ceil().max(0.0) as usize).min(frames.len());
+        if hi.saturating_sub(lo)<10{return None;}
+        let onsets=self.analysis.as_ref().and_then(|c|c.onsets.as_deref());
+        let mut best:Option<(f32,usize,f32,f32)>=None;
+        for k in lo+5..=hi-5{
+            let (Some(left),Some(right))=(stable_center(&frames[k-5..k]),stable_center(&frames[k..k+5]))else{continue;};
+            let lp=left.round();let rp=right.round();
+            if !(0.0..=127.0).contains(&lp)||!(0.0..=127.0).contains(&rp){continue;}
+            let onset=onsets.and_then(|v|v.get(k)).copied().filter(|v|v.is_finite()).unwrap_or(0.0);
+            let delta=(left-right).abs();
+            let step=lp!=rp&&delta>=0.85&&(frames[k].unwrap()-frames[k-1].unwrap()).abs()>=0.65;
+            let repeat=lp==rp&&delta<=0.45&&onset>=0.85;
+            if !step&&!repeat{continue;}
+            let seconds=k as f64*0.01;
+            if seconds-a<0.05-1e-7||b-seconds<0.05-1e-7{continue;}
+            // Rank local evidence first; validate whole-side support once
+            // for the strongest candidate to keep long-note scans linear.
+            let score=if step{1.0+delta.min(4.0)*0.2+onset*0.3}else{onset};
+            if best.is_none_or(|(s,_,_,_)|score>s){best=Some((score,k,left,right));}
+        }
+        let (_,k,left,right)=best?;
+        if !supported_pitch(&frames[lo..k],left)||!supported_pitch(&frames[k..hi],right){return None;}
+        Some(SplitCandidate{seconds:k as f64*0.01,left_pitch:left.round() as i32,right_pitch:right.round() as i32})
+    }
+    pub fn split_from_evidence(&mut self,index:usize)->Result<usize,String>{
+        let c=self.suggest_split(index).ok_or("No reliable acoustic split candidate")?;
+        let next=self.split_note(index,c.seconds)?;
+        let notes=&mut self.midi.tracks[0].notes;
+        // Both pitches derive from measured F0, not manual correction;
+        // keep the original expressive curve available for both halves.
+        notes[index].pitch=c.left_pitch;
+        notes[next].pitch=c.right_pitch;
+        Ok(next)
+    }
+    pub fn delete_note(&mut self,index:usize)->Result<usize,String>{
+        let track=self.midi.tracks.first_mut().ok_or("Missing vocal track")?;
+        let n=track.notes.get(index).ok_or("Invalid note index")?;
+        if track.notes.len()<=1{return Err("Keep at least one note in the transcription".into());}
+        if self.syllables.contains_key(&n.onset){return Err("Delete explicit syllables in the project editor".into());}
+        if track.notes.get(index+1).is_some_and(|next|next.lyrics.as_deref().is_some_and(sustain)
+            &&next.onset==n.onset+n.duration){
+            return Err("Deletion would disconnect a following continuation".into());
+        }
+        let onset=n.onset;
+        track.notes.remove(index);
+        self.vowel_offsets.remove(&onset);
+        self.manual_pitch.remove(&onset);
+        Ok(index.min(track.notes.len()-1))
+    }
     pub fn split_note(&mut self,index:usize,seconds:f64)->Result<usize,String>{
         let time=&self.midi.time;
         let track=self.midi.tracks.first_mut().ok_or("Missing vocal track")?;
@@ -184,7 +263,8 @@ impl VocalTranscription{
         let second=track.notes.get(index+1).ok_or("No following note")?.clone();
         if first.onset+first.duration!=second.onset||first.pitch!=second.pitch
             ||self.syllables.contains_key(&first.onset)||self.syllables.contains_key(&second.onset)
-            ||second.lyrics.as_deref().is_some_and(|s|!s.trim().is_empty()&&!sustain(s)){
+            ||second.lyrics.as_deref().is_some_and(|s|!s.trim().is_empty()&&!sustain(s))
+            ||(second.lyrics.as_deref().is_some_and(sustain)&&first.lyrics.as_ref().is_none_or(|s|s.trim().is_empty())){
             return Err("Merge requires adjacent same-pitch notes, no separate second lyric or explicit syllable group".into());
         }
         track.notes[index].duration+=second.duration;
@@ -233,10 +313,15 @@ impl VocalTranscription{
         let lyric=edit.lyric.trim();
         if lyric.len()>4096||lyric.chars().any(char::is_control){return Err("Invalid lyric text".into());}
         let time=&self.midi.time;
-        let start=time.position_at(time.start_time_seconds+edit.start);
-        let end=time.position_at(time.start_time_seconds+edit.end.min(duration));
         let track=self.midi.tracks.first_mut().ok_or("Missing vocal track")?;
         let old=track.notes.get(index).ok_or("Invalid note index")?.clone();
+        // Preserve exact ticks for unchanged fields. The time conversion
+        // truncates toward zero, so an unchanged float can lose one tick.
+        let old_end=old.onset+old.duration;
+        let old_start_seconds=time.seconds_at(old.onset)-time.start_time_seconds;
+        let old_end_seconds=time.seconds_at(old_end)-time.start_time_seconds;
+        let start=if (edit.start-old_start_seconds).abs()<=1e-9{old.onset}else{time.position_at(time.start_time_seconds+edit.start)};
+        let end=if (edit.end-old_end_seconds).abs()<=1e-9{old_end}else{time.position_at(time.start_time_seconds+edit.end.min(duration))};
         let previous=index.checked_sub(1).and_then(|i|track.notes.get(i));
         let next=track.notes.get(index+1);
         if end<=start||previous.is_some_and(|p|p.onset+p.duration>start)||next.is_some_and(|n|end>n.onset){
@@ -344,6 +429,38 @@ mod tests{
         assert!(r.recovery_candidates().is_empty());
         assert!(r.recover_note(&candidates[0]).is_err());
         assert_eq!(r.pitch_frames,raw);
+    }
+    #[test]
+    fn suggested_split_uses_two_stable_pitch_regions(){
+        let mut r=sample();
+        r.pitch_frames[15..30].fill(Some(71.0));
+        let c=r.suggest_split(0).unwrap();
+        assert!((c.seconds-0.15).abs()<1e-8);
+        assert_eq!((c.left_pitch,c.right_pitch),(69,71));
+        let raw=r.pitch_frames.clone();
+        assert_eq!(r.split_from_evidence(0).unwrap(),1);
+        assert_eq!(r.midi.tracks[0].notes[1].pitch,71);
+        assert_eq!(r.pitch_frames,raw);
+        assert!(!r.note_reviews()[1].manual_pitch);
+        let mut r=sample();
+        r.pitch_frames[15]=Some(73.0);
+        assert!(r.suggest_split(0).is_none());
+    }
+    #[test]
+    fn deletion_preserves_continuations_and_undo(){
+        let mut r=sample();
+        let old=r.clone();
+        let mut h=ReviewHistory::default();
+        assert_eq!(r.delete_note(0).unwrap(),0);
+        h.record(&old);
+        assert_eq!(r.midi.tracks[0].notes.len(),1);
+        assert!(r.delete_note(0).is_err());
+        assert!(h.undo(&mut r));
+        let mut edit=r.note_correction(0).unwrap();edit.lyric="go".into();
+        r.correct_note(0,&edit).unwrap();
+        r.split_note(0,0.15).unwrap();
+        assert!(r.delete_note(0).is_err());
+        assert!(r.delete_note(1).is_ok());
     }
     #[test]
     fn overlapping_and_orphan_corrections_are_rejected_atomically(){
