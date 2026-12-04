@@ -196,6 +196,13 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             ui.label(t("快速重新分割（复用模型结果）","Quick resegmentation (reuse model output)","高速再分割（モデル結果を再利用）"));
             let settings=tool.quick_settings.get_or_insert(result.segmentation_settings());
             ui.add_enabled_ui(!busy&&!model_busy,|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button(t("均衡","Balanced","バランス")).clicked(){settings.min_ms=80;settings.gap_ms=20;settings.stabilize=true;settings.adaptive=true;}
+                    if ui.button(t("快速歌词 / 短音","Fast lyrics / short notes","速い歌詞・短音")).clicked(){settings.min_ms=50;settings.gap_ms=10;settings.stabilize=true;settings.adaptive=true;}
+                    if ui.button(t("长音 / 颤音","Sustains / vibrato","ロングトーン・ビブラート")).clicked(){settings.min_ms=120;settings.gap_ms=20;settings.stabilize=true;settings.adaptive=false;}
+                    if ui.button(t("恢复当前结果参数","Reset to current result","現在の結果に戻す")).clicked(){*settings=result.segmentation_settings();}
+                });
+                ui.weak(t("预设仅修改待应用参数，点击重新分割后生效，无需重新加载模型。","Presets edit pending settings; click Resegment to apply without model inference.","プリセットは再分割で適用。モデル再推論不要。"));
                 ui.add(Slider::new(&mut settings.min_ms,30..=500).step_by(10.0).suffix(" ms").text(t("最短音符","Minimum note","最短ノート")));
                 ui.add(Slider::new(&mut settings.gap_ms,0..=40).step_by(10.0).suffix(" ms").text(t("最大桥接","Max gap bridge","最大補間")));
                 ui.checkbox(&mut settings.stabilize,t("稳定分割","Stable segmentation","安定分割"));

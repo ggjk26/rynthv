@@ -38,7 +38,7 @@ pub fn show(app: &mut App, ui: &mut Ui, timeline_left: f32, scroll: f32) {
             super::instrumental::show(app, ui, body, track);
             continue;
         }
-        let response = ui.interact(body, Id::new(("track-body", track.id)), Sense::click());
+        let response = ui.interact(body.intersect(rect).intersect(ui.clip_rect()), Id::new(("track-body", track.id)), Sense::click());
         let pointer = response.interact_pointer_pos();
         let at = pointer.map(|p| {
             ticks(
@@ -74,6 +74,8 @@ pub fn show(app: &mut App, ui: &mut Ui, timeline_left: f32, scroll: f32) {
                 ui.close();
             }
             ui.separator();
+            ui.menu_button(lang.text("创建音轨", "Create track", "トラックを作成"), |ui| super::instrumental::create_menu(app, ui));
+            ui.separator();
             ui.add_enabled(false, Button::new(lang.text("粘贴", "Paste", "貼り付け")));
             ui.add_enabled(false, Button::new(lang.text("作为链接音符组粘贴", "Paste as linked group", "リンクグループとして貼り付け")));
         });
@@ -82,6 +84,14 @@ pub fn show(app: &mut App, ui: &mut Ui, timeline_left: f32, scroll: f32) {
         for reference in references {
             group(app, ui, body, track, reference);
         }
+    }
+    // Only the unused region below existing rows owns this menu. Never
+    // cover a note group, track header, tempo row or audio clip.
+    let bottom=(rect.top()+tracks.len() as f32*56.0-scroll).clamp(rect.top(),rect.bottom());
+    let empty=Rect::from_min_max(pos2(rect.left(),bottom),rect.max).intersect(ui.clip_rect());
+    if empty.is_positive(){
+        let response=ui.interact(empty,Id::new("arrangement-empty-tracks"),Sense::click());
+        response.context_menu(|ui|super::instrumental::create_menu(app,ui));
     }
     if app.group_gesture.as_ref().is_some_and(|g| g.arrangement) {
         let target = ui.input(|i| i.pointer.interact_pos()).and_then(|p| {

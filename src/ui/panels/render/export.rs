@@ -7,6 +7,10 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, has_tracks: bool) {
     let exporting = app.synthesis.is_exporting();
     let editing = app.editor.is_editing();
     padded(ui, |ui| {
+        if !app.synthesis.unavailable_recordings().is_empty(){
+            ui.colored_label(Color32::YELLOW,lang.text("部分伴奏无法加载；将跳过缺失音频，继续合成与导出。","Some accompaniment is unavailable; missing audio is skipped during playback and export.","読み込めない伴奏を除外し、合成・書き出しを続行します。"));
+            ui.collapsing(lang.text("缺失伴奏详情（可在伴奏轨重新加载或替换）","Unavailable accompaniment details (reload or replace on track)","読み込めない伴奏の詳細（トラックで再読み込み・置換）"),|ui|{for warning in app.synthesis.unavailable_recordings(){ui.small(warning);}});
+        }
         let options = ExportRequest::check_options(&app.editor.project.render_config, has_tracks);
         let reason = match &options {
             _ if exporting => Some(lang.text("正在导出…", "Exporting…", "書き出し中…")),

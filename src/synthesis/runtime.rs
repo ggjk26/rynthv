@@ -223,6 +223,7 @@ impl Runtime {
         self.last_revision = None;
         self.aggregate_voices();
     }
+    pub fn unavailable_recordings(&self)->&[String]{&self.recordings.unavailable}
     pub fn playback_error(&self) -> Option<String> {
         self.recording_error
             .clone()

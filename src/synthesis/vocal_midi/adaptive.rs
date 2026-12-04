@@ -4,10 +4,11 @@
 use super::{Label,MidiNote,TimeAxis,median};
 use std::sync::atomic::{AtomicBool,Ordering};
 
-pub(super) struct Boundaries{flags:Vec<bool>}
+pub(super) struct Boundaries{flags:Vec<bool>,reattacks:Vec<bool>}
 impl Boundaries{
     pub(super) fn new(count:usize,labels:&[Label],onsets:Option<&[f32]>)->Self{
         let mut flags=vec![false;count];
+        let mut reattacks=vec![false;count];
         for label in labels{
             if label.end-label.start>=0.03{
                 let i=(label.start*100.0).round() as usize;
@@ -23,10 +24,13 @@ impl Boundaries{
                 let end=(i+4).min(onsets.len()).min(count);
                 let peak=(i..end).max_by(|&a,&b|onsets[a].total_cmp(&onsets[b])).unwrap();
                 flags[peak]=true;
+                // A stricter threshold for splitting same-pitch notes.
+                // Only acoustic peaks, not word boundaries, qualify.
+                if onsets[peak]>=0.85{reattacks[peak]=true;}
                 i=peak+4;
             }
         }
-        Self{flags}
+        Self{flags,reattacks}
     }
     pub(super) fn between(&self,a:usize,b:usize)->bool{
         if a>=self.flags.len()||a>b{return false;}
@@ -75,6 +79,15 @@ pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration
             j=j.min((start+short).min(end));
             while j+short<=end{
                 if j%1024==0&&cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+                // Same-pitch rearticulation: an isolated strong acoustic
+                // attack with two stable voiced plateaus. Require full
+                // target duration on each side, never split vibrato solely
+                // on pitch motion or an ASR timestamp.
+                if j>=start+target&&j+target<=end&&boundary.reattacks[j]{
+                    if let (Some(a),Some(b))=(plateau(&frames[j-target..j],0.65),plateau(&frames[j..j+target],0.65)){
+                        if (a-b).abs()<=0.45&&a.round()==b.round(){cut=j;cut_supported=true;break;}
+                    }
+                }
                 let attack=boundary.near(j,2);
                 if attack&&j-start>=short{
                     let a=plateau(&frames[j-short..j],0.55);
@@ -153,6 +166,21 @@ mod tests{
     fn boundaries_block_bridging_but_do_not_spread_across_audio(){
         let b=Boundaries::new(100,&[Label{start:0.25,end:0.4,text:"a".into()}],None);
         assert!(b.between(24,27));assert!(!b.between(30,40));assert!(!b.between(100,200));
+    }
+    #[test]
+    fn same_pitch_reattack_requires_strong_acoustic_evidence(){
+        let f=vec![Some(60.0);60];
+        let t=TimeAxis::default();let c=AtomicBool::new(false);
+        let mut onset=vec![0.0;60];onset[30]=0.92;
+        let b=Boundaries::new(f.len(),&[],Some(&onset));
+        let notes=segment(&f,8,&t,0.6,&b,&c).unwrap();
+        assert_eq!(notes.len(),2);
+        assert_eq!(notes[0].pitch,notes[1].pitch);
+        assert_eq!(notes[0].onset+notes[0].duration,notes[1].onset);
+        onset[30]=0.7;
+        assert_eq!(segment(&f,8,&t,0.6,&Boundaries::new(f.len(),&[],Some(&onset)),&c).unwrap().len(),1);
+        let label=[Label{start:0.30,end:0.60,text:"a".into()}];
+        assert_eq!(segment(&f,8,&t,0.6,&Boundaries::new(f.len(),&label,None),&c).unwrap().len(),1);
     }
     #[test]
     fn vibrato_without_attack_stays_one_note(){

@@ -9,6 +9,7 @@ use std::{collections::BTreeSet, ops::Range, sync::Arc};
 pub(crate) struct RecordingMix {
     pub layers: Vec<AudioLayer>,
     pub pending: Vec<Range<usize>>,
+    pub unavailable: Vec<String>,
     pub end: usize,
 }
 
@@ -45,6 +46,10 @@ pub(crate) fn recordings(
                     .min((clip.duration_seconds * 48_000.0).round() as usize),
                 gains,
             });
+        } else if let Some(error)=library.error(&clip.path) {
+            // A failed file cannot become ready without a retry or relink.
+            // Preserve its project coordinates, but mix its absence as silence.
+            mix.unavailable.push(format!("{}: {error}",track.name));
         } else {
             mix.pending.push(start..end);
         }
