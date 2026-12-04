@@ -230,7 +230,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     } else if config.rmvpe {
         let f0 = scratch.0.join("f0.json");
         let threshold = if config.rmvpe_threshold.is_finite() { config.rmvpe_threshold.clamp(0.01,0.99) } else { 0.03 };
-        run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),arg(&config.rmvpe_device),arg(&threshold.to_string()),arg(if config.mixed_vocals {"1"} else {"0"})],cancel,Duration::from_secs(3600))?;
+        run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),arg(&config.rmvpe_device),arg(&threshold.to_string()),arg(if config.mixed_vocals {"1"} else {"0"}),labels.map(|p|p.as_os_str().to_owned()).unwrap_or_default()],cancel,Duration::from_secs(3600))?;
         let mut data = Vec::new();
         fs::File::open(&f0).map_err(|e|e.to_string())?.take(12*1024*1024+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
         if data.len()>12*1024*1024 { return Err("RMVPE F0 output exceeds 12 MiB".into()); }

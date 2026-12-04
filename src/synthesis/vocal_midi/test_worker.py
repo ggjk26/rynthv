@@ -5,7 +5,7 @@ import pathlib
 import tempfile
 import unittest
 import zipfile
-from qwen import consonant_evidence, word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch, onset_evidence, track_pitch_candidates
+from qwen import consonant_evidence, word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch, onset_evidence, track_pitch_candidates, pitch_lattice, decode_pitch_lattice, weak_decay_mask, lyric_support
 from types import SimpleNamespace
 
 class WorkerTests(unittest.TestCase):
@@ -104,6 +104,44 @@ class WorkerTests(unittest.TestCase):
         valid=np.ones(60,dtype=bool);valid[19]=False;valid[50]=False
         out=track_pitch_candidates(f,np.full(60,.9),a,valid,np.zeros(60),.03)
         np.testing.assert_allclose(out[20:50],grid[other],rtol=.001)
+
+    def test_global_lattice_preserves_continuity_across_chunk_boundary(self):
+        import numpy as np
+        grid=10*2**((1997.3794084376191+20*np.arange(360))/1200)
+        a=int(np.argmin(abs(grid-440)));b=int(np.argmin(abs(grid-660)))
+        f=np.full(60,grid[a]);f[28:34]=grid[b]
+        c=np.full(60,.9);s=np.zeros((60,360));s[:,a]=.9
+        s[28:34,a]=.86;s[28:34,b]=.9
+        chunks=[pitch_lattice(f[x:y],c[x:y],s[x:y],np.ones(y-x,dtype=bool),.03) for x,y in [(0,30),(30,60)]]
+        h=np.concatenate([x[0] for x in chunks]);r=np.concatenate([x[1] for x in chunks])
+        whole=decode_pitch_lattice(h,r,np.zeros(60))
+        np.testing.assert_allclose(whole,grid[a],rtol=.001)
+        h[30]=0;r[30]=0
+        self.assertTrue(np.isnan(decode_pitch_lattice(h,r,np.zeros(60))[30]))
+
+    def test_weak_decay_preserves_quiet_singing_and_lyrics(self):
+        import numpy as np
+        e=np.r_[np.ones(30),np.geomspace(1,.001,30),np.full(40,.001)]
+        c=np.full(100,.05);onsets=np.zeros(100);protected=np.zeros(100,dtype=bool)
+        rejected=weak_decay_mask(e,c,onsets,protected,.03)
+        self.assertTrue(rejected[30:60].any())
+        self.assertFalse(rejected[:30].any())
+        self.assertFalse(rejected[75:].any())
+        protected[30:65]=True
+        self.assertFalse(weak_decay_mask(e,c,onsets,protected,.03)[30:65].any())
+        self.assertFalse(weak_decay_mask(e,np.full(100,.9),onsets,protected,.03).any())
+        self.assertFalse(weak_decay_mask(np.full(100,.001),c,onsets,np.zeros(100,dtype=bool),.03).any())
+
+    def test_lyric_support_is_bounded_and_padded(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d)/"labels.json"
+            p.write_text('[{"start":0.3,"end":0.5,"text":"a"}]',encoding="utf-8")
+            m=lyric_support(p,100)
+            self.assertTrue(m[22:62].all())
+            self.assertFalse(m[:22].any())
+            self.assertFalse(m[62:].any())
+            self.assertFalse(lyric_support("",100).any())
 
     def test_reattack_evidence_distinguishes_sustained_tone(self):
         import numpy as np

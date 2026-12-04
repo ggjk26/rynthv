@@ -307,82 +307,160 @@ def resolve_ambiguous_pitch(frequency, confidence, activation, threshold):
         i = end
     return f
 
-def track_pitch_candidates(frequency, confidence, activation, eligible, onsets, threshold):
-    """Small Viterbi decoder over actual RMVPE local maxima, per voiced island.
-    Primary estimates retain their sub-bin pitch. Alternatives require >=72%
-    of the primary salience. Reattacks lower leap cost. No invented F0 in gaps.
-    """
+def pitch_lattice(frequency, confidence, activation, eligible, threshold):
+    """Retain at most four supported candidates per frame, not the full tensor."""
     import numpy as np
     f=np.asarray(frequency,dtype=np.float64)
     c=np.asarray(confidence,dtype=np.float64)
     a=np.asarray(activation)
     eligible=np.asarray(eligible,dtype=bool)
-    onsets=np.asarray(onsets,dtype=np.float64)
-    if a.shape!=(len(f),360) or len(c)!=len(f) or len(eligible)!=len(f) or len(onsets)!=len(f):
+    if a.shape!=(len(f),360) or c.shape!=f.shape or eligible.shape!=f.shape:
         raise ValueError("Incompatible RMVPE candidate arrays")
-    out=f.copy()
+    hz=np.zeros((len(f),4),dtype=np.float32)
+    relative=np.zeros_like(hz)
     cents=1997.3794084376191+20*np.arange(360)
     bin_hz=10*2**(cents/1200)
     valid=eligible & np.isfinite(f) & (f>=40) & (f<=2000) & np.isfinite(c) & (c>=threshold)
+    for k in np.flatnonzero(valid):
+        hz[k,0]=f[k]
+        relative[k,0]=1.0
+        row=a[k]
+        if not np.isfinite(row).all():
+            continue
+        primary=max(float(c[k]),1e-8)
+        maxima=np.flatnonzero((row>=np.r_[0,row[:-1]]) & (row>=np.r_[row[1:],0]) & (row>=max(threshold,.72*primary)))
+        n=1
+        for p in sorted(maxima,key=lambda p:float(row[p]),reverse=True):
+            candidate=float(bin_hz[p])
+            if not 40<=candidate<=2000 or np.any(np.abs(12*np.log2(candidate/hz[k,:n]))<0.8):
+                continue
+            lo,hi=max(0,p-2),min(360,p+3)
+            w=np.maximum(row[lo:hi],0)
+            if w.sum()<=0:
+                continue
+            candidate=10*2**(float(np.dot(w,cents[lo:hi])/w.sum())/1200)
+            if not 40<=candidate<=2000:
+                continue
+            hz[k,n]=candidate
+            relative[k,n]=min(1.0,float(row[p])/primary)
+            n+=1
+            if n==4:break
+    return hz,relative
+
+def decode_pitch_lattice(hz, relative, onsets):
+    """Decode globally on the compact lattice. Ambiguous frames favor
+    continuity; well-supported attacks permit real changes. No voiced
+    path crosses an ineligible frame.
+    """
+    import numpy as np
+    hz=np.asarray(hz,dtype=np.float32)
+    relative=np.asarray(relative,dtype=np.float32)
+    onsets=np.asarray(onsets,dtype=np.float32)
+    if hz.ndim!=2 or hz.shape[1]!=4 or relative.shape!=hz.shape or onsets.shape!=(len(hz),):
+        raise ValueError("Invalid pitch lattice")
+    out=np.full(len(hz),np.nan,dtype=np.float32)
+    parents=np.zeros(hz.shape,dtype=np.int8)
+    valid=hz[:,0]>0
+    # Compute ambiguity over nearby frames, but never across a rest.
     i=0
-    while i<len(f):
+    while i<len(hz):
         if not valid[i]:
             i+=1
             continue
         end=i+1
-        while end<len(f) and valid[end]:
+        while end<len(hz) and valid[end]:
             end+=1
-        states=[]
-        parents=[]
+        ambiguity=np.max(relative[i:end,1:],axis=1)
+        ambiguity=np.clip((ambiguity-.72)/.28,0,1)
+        padded=np.pad(ambiguity,(2,2),mode="edge")
+        ambiguity=np.convolve(padded,np.ones(5)/5,mode="valid")
         last_scores=None
-        last_hz=None
         for k in range(i,end):
-            row=a[k]
-            hz=[float(f[k])]
-            relative=[1.0]
-            if np.isfinite(row).all():
-                primary=max(float(c[k]),1e-8)
-                maxima=np.flatnonzero((row>=np.r_[0,row[:-1]]) & (row>=np.r_[row[1:],0]) & (row>=max(threshold,.72*primary)))
-                for p in sorted(maxima,key=lambda p:float(row[p]),reverse=True):
-                    candidate=float(bin_hz[p])
-                    if not 40<=candidate<=2000 or any(abs(12*np.log2(candidate/h))<0.8 for h in hz):
-                        continue
-                    lo,hi=max(0,p-2),min(360,p+3)
-                    w=np.maximum(row[lo:hi],0)
-                    if w.sum()<=0:
-                        continue
-                    candidate=10*2**(float(np.dot(w,cents[lo:hi])/w.sum())/1200)
-                    if not 40<=candidate<=2000:
-                        continue
-                    hz.append(candidate)
-                    relative.append(min(1.0,float(row[p])/primary))
-                    if len(hz)>=4:break
-            hz=np.asarray(hz)
-            # Prefer the original estimate when equally supported; alternatives
-            # must win from actual continuity rather than a hard pitch prior.
-            emission=-np.log(np.maximum(relative,1e-8))
+            n=int(np.count_nonzero(hz[k]))
+            current=hz[k,:n].astype(np.float64)
+            emission=-np.log(np.maximum(relative[k,:n],1e-8))
+            emission=emission.astype(np.float64)
             emission[1:]+=.025
             if last_scores is None:
                 scores=emission
-                parent=np.zeros(len(hz),dtype=np.int8)
             else:
-                distance=np.abs(12*np.log2(hz[None,:]/last_hz[:,None]))
+                distance=np.abs(12*np.log2(current[None,:]/last_hz[:,None]))
                 cost=np.minimum(.8,.055*distance+.21*(distance>=1.5))
-                # Real consonant/attack evidence makes a leap less expensive.
-                cost*=1-.85*np.clip(max(onsets[k],onsets[k-1]),0,1)
+                # Only ambiguous neighborhoods receive extra continuity.
+                # A clear new attack can still break away from the old path.
+                strength=1+.40*max(ambiguity[k-i],ambiguity[k-i-1])
+                attack=np.clip(max(onsets[k],onsets[k-1]),0,1)
+                cost*=strength*(1-.85*attack)
                 total=last_scores[:,None]+cost
                 parent=np.argmin(total,axis=0).astype(np.int8)
-                scores=total[parent,np.arange(len(hz))]+emission
+                parents[k,:n]=parent
+                scores=total[parent,np.arange(n)]+emission
             scores-=scores.min()
-            states.append(hz)
-            parents.append(parent)
             last_scores=scores
-            last_hz=hz
+            last_hz=current
         state=int(np.argmin(last_scores))
         for k in range(end-1,i-1,-1):
-            out[k]=states[k-i][state]
-            state=int(parents[k-i][state])
+            out[k]=hz[k,state]
+            state=int(parents[k,state])
         i=end
+    return out
+
+def track_pitch_candidates(frequency, confidence, activation, eligible, onsets, threshold):
+    """Compatibility helper used by focused regression tests."""
+    import numpy as np
+    hz,relative=pitch_lattice(frequency,confidence,activation,eligible,threshold)
+    decoded=decode_pitch_lattice(hz,relative,onsets)
+    return np.where(np.isfinite(decoded),decoded,np.asarray(frequency))
+
+def lyric_support(path,count):
+    """Only use aligned text as a protection mask, never as pitch evidence."""
+    import numpy as np
+    support=np.zeros(count,dtype=bool)
+    if not path:
+        return support
+    with open(path,"rb") as stream:
+        data=stream.read(4*1024*1024+1)
+    if len(data)>4*1024*1024:
+        raise ValueError("Timed lyrics JSON exceeds 4 MiB")
+    for label in json.loads(data):
+        a,b=float(label["start"]),float(label["end"])
+        if not math.isfinite(a) or not math.isfinite(b) or a<0 or b<=a:
+            raise ValueError("Invalid timed lyric interval")
+        lo=max(0,min(count,math.floor(a*100)-8))
+        hi=max(lo,min(count,math.ceil(b*100)+12))
+        support[lo:hi]=True
+    return support
+
+def weak_decay_mask(energy, confidence, onsets, protected, threshold):
+    """Conservative residual-tail rejection. Require weak, uncertain,
+    sustained decay after a stronger signal, no new attack or aligned lyric.
+    Strong sustained harmonies cannot be safely removed this way.
+    """
+    import numpy as np
+    from scipy.ndimage import maximum_filter1d
+    e=np.asarray(energy,dtype=np.float64)
+    c=np.asarray(confidence,dtype=np.float64)
+    onsets=np.asarray(onsets)
+    protected=np.asarray(protected,dtype=bool)
+    if any(x.shape!=e.shape for x in (c,onsets,protected)):
+        raise ValueError("Incompatible tail evidence")
+    out=np.zeros(len(e),dtype=bool)
+    if len(e)<12:return out
+    local=maximum_filter1d(e,size=101,mode="nearest")
+    attack=maximum_filter1d(onsets,size=17,mode="nearest")
+    for i in range(10,len(e)):
+        if protected[i] or attack[i]>=.45 or c[i]>=max(.10,threshold) or e[i]>=local[i]*.065:
+            continue
+        earlier=e[i-10:i-6]
+        later=e[i-3:i+1]
+        if np.median(earlier)<=0 or np.median(later)>.60*np.median(earlier):
+            continue
+        if np.count_nonzero(np.diff(e[i-10:i+1])<=0)<7:
+            continue
+        # Require prior energy substantially above this tail. A constant
+        # quiet phrase, even with low confidence, is not treated as decay.
+        if np.max(e[max(0,i-50):i])>=max(e[i]*15,1e-6):
+            out[i]=True
     return out
 
 def onset_evidence(mono, count):
@@ -438,7 +516,7 @@ def consonant_evidence(mono, count):
     floor=np.maximum(1e-12,peak*.0004)
     return np.where(power>=floor,np.clip(ratio,0,1),0).astype(np.float32)
 
-def rmvpe_pitch(path, audio, output, device, threshold, mixed="0"):
+def rmvpe_pitch(path, audio, output, device, threshold, mixed="0", labels_path=""):
     import numpy as np
     import soundfile as sf
     import onnxruntime as ort
@@ -478,31 +556,45 @@ def rmvpe_pitch(path, audio, output, device, threshold, mixed="0"):
     else:
         local_peak = None
     onsets=onset_evidence(mono,count)
+    if mixed:
+        lattice=np.zeros((count,4),dtype=np.float32)
+        salience=np.zeros_like(lattice)
+        confidence_grid=np.zeros(count,dtype=np.float32)
+        protected=lyric_support(labels_path,count)
     for start in range(0, count, 3000):
         end = min(count, start + 3000)
         left, right = max(0, start - 100), min(count, end + 100)
         t, f, c, activation = model.predict(audio=mono[left*160:right*160], sr=16000)
+        indexes=left+np.rint(np.asarray(t)*100).astype(int)
+        # Keep the central frames exactly once. Context is used only during
+        # neural inference. Global DP sees one continuous time lattice.
+        keep=(indexes>=start)&(indexes<end)
+        rows=np.flatnonzero(keep)
+        ix=indexes[rows]
+        if len(np.unique(ix))!=len(ix):
+            raise RuntimeError("RMVPE returned duplicate frame timestamps")
+        frequencies=np.asarray(f)[rows]
+        confidences=np.asarray(c)[rows]
+        eligible=(energy[ix]>=floor)&np.isfinite(confidences)&(confidences>=threshold)&np.isfinite(frequencies)&(frequencies>=40)&(frequencies<=2000)
         if mixed:
-            indexes=left+np.rint(t*100).astype(int)
-            eligible=(indexes>=0)&(indexes<count)
-            evidence=np.zeros(len(indexes),dtype=np.float64)
+            # Keep the original weak/uncertain gate, but protect aligned
+            # lyrics and audible new attacks against this optional gate.
+            weak=(energy[ix]<local_peak[ix]*.025)&(confidences<max(.12,threshold))
+            eligible &= ~(weak & ~protected[ix] & (onsets[ix]<.45))
+            h,r=pitch_lattice(frequencies,confidences,np.asarray(activation)[rows],eligible,threshold)
+            lattice[ix]=h
+            salience[ix]=r
+            confidence_grid[ix]=np.where(np.isfinite(confidences),confidences,0)
+        else:
             for j in np.flatnonzero(eligible):
-                index=indexes[j]
-                evidence[j]=onsets[index]
-                eligible[j]=energy[index]>=floor and not (
-                    local_peak is not None and energy[index]<local_peak[index]*0.025 and c[j]<max(.12,threshold))
-            f=track_pitch_candidates(f,c,activation,eligible,evidence,threshold)
-        for time, frequency, confidence in zip(t, f, c):
-            index = left + round(float(time) * 100)
-            if not start <= index < end:
-                continue
-            if energy[index] < floor or not np.isfinite(frequency) or not 40 <= frequency <= 2000 or not np.isfinite(confidence) or confidence < threshold:
-                continue
-            # In a mixed stem, only reject a weak local tail when the model
-            # is also uncertain. Strong quiet vocal evidence is retained.
-            if local_peak is not None and energy[index] < local_peak[index]*0.025 and confidence < max(0.12,threshold):
-                continue
-            frames[index] = float(frequency)
+                frames[ix[j]]=float(frequencies[j])
+    if mixed:
+        decay=weak_decay_mask(energy,confidence_grid,onsets,protected,threshold)
+        lattice[decay]=0
+        salience[decay]=0
+        decoded=decode_pitch_lattice(lattice,salience,onsets)
+        frames=[float(v) if np.isfinite(v) else None for v in decoded]
+        print("Global pitch lattice:",count,"frames; weak decay candidates:",int(decay.sum()))
     pathlib.Path(output).write_text(json.dumps({"hz":frames,"onsets":onsets.tolist(),"consonants":consonant_evidence(mono,count).tolist()}, allow_nan=False), encoding="utf-8")
     print("RMVPE provider:", actual, "| Frames:", count)
 
