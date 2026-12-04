@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 pub(super) struct VowelOffset{
     pub seconds:f64,
     phones:String,
+    boundaries:Vec<(usize,f64)>,
+    measured:bool,
 }
 
 fn is_vowel(p:&str)->bool{
@@ -31,6 +33,33 @@ fn estimate(frames:&[Option<f32>],noise:&[f32],start:f64,end:f64,pitch:i32)->Opt
     }
     None
 }
+fn normalized_phone(s:&str)->String{
+    s.trim().strip_prefix("en/").unwrap_or(s.trim()).trim_end_matches(['0','1','2']).to_ascii_lowercase()
+}
+fn measured_word(expected:&str,word:&super::textgrid::Interval,aligned:&[super::textgrid::Interval],a:f64,b:f64,pitch:i32,frames:&[Option<f32>])->Option<VowelOffset>{
+    let tokens:Vec<_>=expected.split_whitespace().collect();
+    if tokens.len()!=aligned.len()||tokens.len()<2||tokens.len()>16{return None;}
+    if tokens.iter().filter(|p|is_vowel(p)).count()!=1{return None;}
+    if aligned.iter().zip(&tokens).any(|(p,t)|normalized_phone(&p.text)!=*t||p.end-p.start<0.010-1e-7){return None;}
+    if (aligned.first()?.start-word.start).abs()>0.010||(aligned.last()?.end-word.end).abs()>0.010
+        ||aligned.windows(2).any(|p|(p[0].end-p[1].start).abs()>0.010){return None;}
+    let vowel=tokens.iter().position(|p|is_vowel(p))?;
+    let v=&aligned[vowel];
+    let lo=(v.start*100.0).ceil().max(0.0) as usize;
+    let hi=(v.end*100.0).floor().max(0.0) as usize;
+    if lo>=hi||hi>frames.len()||frames[lo..hi].iter().filter(|p|p.is_some_and(|f|(f-pitch as f32).abs()<=2.0)).count()<2{return None;}
+    let mut boundaries=Vec::new();
+    let mut previous=0.0;
+    // Index zero is managed by the duration frontend, so only internal
+    // boundaries with safe spacing inside this note are applied.
+    for (i,p) in aligned.iter().enumerate().skip(1){
+        let offset=p.start-a;
+        if offset-previous<0.010-1e-7||b-a-offset<0.010-1e-7{return None;}
+        boundaries.push((i,offset));
+        previous=offset;
+    }
+    Some(VowelOffset{seconds:v.start-a,phones:expected.to_owned(),boundaries,measured:true})
+}
 impl VocalTranscription{
     pub(super) fn estimate_vowel_offsets(&mut self,noise:&[f32]){
         if self.language!=Some(Language::English)||noise.len()!=self.pitch_frames.len(){return;}
@@ -48,11 +77,58 @@ impl VocalTranscription{
             let start=self.midi.time.seconds_at(n.onset)-self.midi.time.start_time_seconds;
             let end=self.midi.time.seconds_at(n.onset+n.duration)-self.midi.time.start_time_seconds;
             if let Some(seconds)=estimate(&self.pitch_frames,noise,start,end,n.pitch){
-                output.insert(n.onset,VowelOffset{seconds,phones});
+                output.insert(n.onset,VowelOffset{seconds,phones,boundaries:vec![(1,seconds)],measured:false});
             }
         }
         self.vowel_offsets=output;
     }
+    pub(super) fn attach_textgrid(&mut self,grid:super::textgrid::Alignment)->Result<(),String>{
+        let cache=self.analysis.as_ref().ok_or("TextGrid requires reusable audio pitch analysis")?;
+        grid.validate_duration(cache.duration)?;
+        self.apply_aligned_phone_boundaries(&grid);
+        if let Some(cache)=&mut self.analysis{std::sync::Arc::make_mut(cache).textgrid=Some(std::sync::Arc::new(grid));}
+        Ok(())
+    }
+    pub(super) fn apply_aligned_phone_boundaries(&mut self,grid:&super::textgrid::Alignment){
+        // TextGrid word labels work for all supported languages; exact
+        // English CMU symbol validation is required for duration overrides.
+        if self.language!=Some(Language::English){
+            self.midi.warnings.push("TextGrid: word timing imported; select English to enable validated English phoneme boundaries.".into());
+            return;
+        }
+        let Some(track)=self.midi.tracks.first()else{return;};
+        let mut word_cursor=0;
+        let mut phone_cursor=0;
+        let mut measured=0;
+        let mut considered=0;
+        for note in &track.notes{
+            let Some(text)=note.lyrics.as_deref().filter(|s|*s!="-")else{continue;};
+            // Do not override a partial/multisyllabic word from an external
+            // phones tier until measured syllable ownership is implemented.
+            if self.syllables.contains_key(&note.onset){continue;}
+            let Some(phones)=syllables::single_syllable(text)else{continue;};
+            if phones.split_whitespace().count()<2{continue;}
+            considered+=1;
+            let a=self.midi.time.seconds_at(note.onset)-self.midi.time.start_time_seconds;
+            let b=self.midi.time.seconds_at(note.onset+note.duration)-self.midi.time.start_time_seconds;
+            while word_cursor<grid.words.len()&&grid.words[word_cursor].end<=a-0.04{word_cursor+=1;}
+            let mut candidates=grid.words[word_cursor..].iter().take_while(|w|w.start<b)
+                .filter(|w|w.text.eq_ignore_ascii_case(text.trim())&&(w.start-a).abs()<=0.04
+                    &&w.end<=b+0.04&&w.end>a);
+            let Some(word)=candidates.next()else{continue;};
+            if candidates.next().is_some(){continue;}
+            while phone_cursor<grid.phones.len()&&grid.phones[phone_cursor].end<=word.start+1e-6{phone_cursor+=1;}
+            let end=phone_cursor+grid.phones[phone_cursor..].iter().take_while(|p|p.start<word.end-1e-6).count();
+            if let Some(value)=measured_word(&phones,word,&grid.phones[phone_cursor..end],a,b,note.pitch,&self.pitch_frames){
+                self.vowel_offsets.insert(note.onset,value);
+                measured+=1;
+            }
+        }
+        self.midi.warnings.push(format!("TextGrid: {measured}/{considered} eligible English notes received validated aligned phone boundaries; incompatible words keep existing timing."));
+    }
+    pub fn measured_phone_notes(&self)->usize{self.vowel_offsets.values().filter(|v|v.measured).count()}
+    pub fn phone_boundary_count(&self,onset:i64)->usize{self.vowel_offsets.get(&onset).map_or(0,|v|v.boundaries.len())}
+    pub fn has_measured_phone_timing(&self,onset:i64)->bool{self.vowel_offsets.get(&onset).is_some_and(|v|v.measured)}
     pub fn estimated_vowels(&self)->usize{self.vowel_offsets.len()}
     pub fn vowel_offset(&self,onset:i64)->Option<f64>{self.vowel_offsets.get(&onset).map(|x|x.seconds)}
     /// Explicit opt-in only: native SV1 rejects leftOffset. The caller must
@@ -64,7 +140,9 @@ impl VocalTranscription{
             let Some(estimate)=self.vowel_offsets.get(&src.onset)else{continue};
             n.phonemes=estimate.phones.clone();
             n.attributes.insert("evenSyllableDuration".into(),serde_json::json!(false));
-            PhonemeAttributes::update_at(&mut n.attributes,1,PhonemeParameter::LeftOffset,Some(estimate.seconds))?;
+            for &(index,seconds) in &estimate.boundaries{
+                PhonemeAttributes::update_at(&mut n.attributes,index,PhonemeParameter::LeftOffset,Some(seconds))?;
+            }
         }
         Ok(())
     }
@@ -72,6 +150,20 @@ impl VocalTranscription{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn measured_boundaries_require_exact_phones_and_voicing(){
+        use super::super::textgrid::Interval;
+        let i=|start,end,text:&str|Interval{start,end,text:text.into()};
+        let word=i(0.0,0.5,"sing");
+        let phones=[i(0.0,0.08,"s"),i(0.08,0.4,"IH1"),i(0.4,0.5,"ng")];
+        let f=[Some(60.0);50];
+        let measured=measured_word("s ih ng",&word,&phones,0.0,0.5,60,&f).unwrap();
+        assert!(measured.measured);
+        assert_eq!(measured.boundaries,vec![(1,0.08),(2,0.4)]);
+        assert!(measured_word("s iy ng",&word,&phones,0.0,0.5,60,&f).is_none());
+        assert!(measured_word("s ih ng",&word,&phones,0.0,0.5,60,&[None;50]).is_none());
+        assert!(measured_word("s ih ng",&word,&phones,0.1,0.5,60,&f).is_none());
+    }
     #[test]
     fn requires_noise_followed_by_stable_voicing(){
         let mut f=vec![None;30];f[4..].fill(Some(60.0));

@@ -85,10 +85,10 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         }
         if let Some(path) = &tool.audio { ui.label(path.display().to_string()); }
         ui.separator();
-        ui.label(t("可选：外置 ASR / 对齐器生成的音节时间 JSON","Optional: syllable timing JSON from ASR / aligner","任意：ASR・アライナーの音節タイミング JSON"));
+        ui.label(t("可选：外置歌词 JSON / 全曲 TextGrid（words + phones）","Optional: timed lyrics JSON / full-song TextGrid (words + phones)","任意：歌詞 JSON / 全曲 TextGrid（words + phones）"));
         ui.horizontal(|ui| {
-            if ui.button(t("选择 JSON…","Choose JSON…","JSON を選択…")).clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file() {
+            if ui.button(t("选择对齐文件…","Choose alignment…","アラインメントを選択…")).clicked() {
+                if let Some(path) = rfd::FileDialog::new().add_filter("Alignment",&["json","TextGrid","textgrid"]).pick_file() {
                     tool.labels = Some(path);
                     tool.result = None;
                 }
@@ -97,6 +97,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         });
         if let Some(path) = &tool.labels { ui.label(path.display().to_string()); }
         ui.weak(r#"[{"start":0.12,"end":0.42,"text":"la"}]"#);
+        ui.weak(t("支持 Vocal2Midi 导出的 UTF-8 长格式全曲 TextGrid；选英语可匹配部分音素边界。不要选单独切片的 TextGrid。","Supports Vocal2Midi full-song UTF-8 long-format TextGrid; select English for validated phone timing. Do not select a chunk TextGrid.","Vocal2Midi の UTF-8 長形式全曲 TextGrid に対応。英語を選択すると一部の音素境界を照合。切片単体は不可。"));
         ui.add_enabled_ui(qwen.enabled && tool.labels.is_none(),|ui|{
             ui.label(t("已知歌词（可选）","Known lyrics (optional)","既知の歌詞（任意）"));
             if qwen.uses_sliced_reference(){ui.weak(t("按演唱顺序输入完整英语歌词（含重复副歌）；先 ASR 匹配，再分片对齐，最长 15 分钟。","Enter complete English lyrics in sung order, including repeats; ASR matching then sliced alignment, up to 15 minutes.","繰り返しを含む歌唱順の英語歌詞を入力。ASR 照合後に分割アラインメント。最大15分。"));}else{ui.weak(t("填写正确歌词并指定语言，跳过 ASR；限 280 秒。","Enter correct lyrics and select a language to bypass ASR; up to 280 seconds.","正しい歌詞と言語を指定すると ASR を省略。最大280秒。"));}
@@ -168,7 +169,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                     let n=&notes[i];
                     ui.horizontal(|ui|{
                         ui.monospace(format!("{:7.2}s  {:5.0}ms  MIDI {:3}",file.time.seconds_at(n.onset),(file.time.seconds_at(n.onset+n.duration)-file.time.seconds_at(n.onset))*1000.0,n.pitch));
-                        if let Some(ms)=result.vowel_offset(n.onset){ui.weak(format!("V +{:.0}ms",ms*1000.0));}
+                        if let Some(ms)=result.vowel_offset(n.onset){ui.weak(format!("{} V {:+.0}ms · {}",if result.has_measured_phone_timing(n.onset){"FA"}else{"~"},ms*1000.0,result.phone_boundary_count(n.onset)));}
                         if let Some((word,phones))=result.syllable_preview(n.onset){
                             ui.label(word);
                             ui.weak(phones);
@@ -184,9 +185,9 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         ui.add(Slider::new(strength,0.0..=1.0).step_by(0.05).text(t("原唱音高曲线强度","Original pitch contour strength","原歌唱音高の強度")));
         ui.weak(t("0 仅导入音符，1 完整保留有效音高；曲线不会连接休止或失声区。","0 imports notes only; 1 retains valid F0. Curves do not bridge rests or unvoiced frames.","0 はノートのみ、1 は有効な F0 を保持。休符・無声区間は接続しません。"));
         if result.estimated_vowels()>0{
-            ui.label(format!("{}: {}",t("可估计的元音起点","Estimated vowel onsets","推定母音開始"),result.estimated_vowels()));
-            ui.checkbox(&mut tool.estimated_timing,t("应用估计音素边界（实验性，仅支持此控制的声库）","Apply estimated phone boundaries (experimental, compatible voices only)","推定音素境界を適用（実験的、対応音源のみ）"));
-            ui.weak(t("原生 SV1 不支持此控制，使用 SV1 时请关闭。仅估计单个清擦音后的元音起点。","Native SV1 rejects this control; disable for SV1. Only vowel starts after a single unvoiced fricative are estimated.","ネイティブ SV1 非対応。単一の無声摩擦音に続く母音のみ推定します。"));
+            ui.label(format!("{}: {} (FA: {})",t("可用音素时间的音符","Notes with phone timing","音素時刻付きノート"),result.estimated_vowels(),result.measured_phone_notes()));
+            ui.checkbox(&mut tool.estimated_timing,t("应用音素边界（实验性，仅支持此控制的声库）","Apply phone boundaries (experimental, compatible voices only)","音素境界を適用（実験的、対応音源のみ）"));
+            ui.weak(t("原生 SV1 不支持此控制。FA 表示外部对齐的匹配边界；~ 表示清擦音后的估计元音起点。未匹配音素不覆盖。","Native SV1 rejects this control. FA means matched external alignment; ~ means estimated vowel onset after an unvoiced fricative. Unmatched phones are not overridden.","ネイティブ SV1 非対応。FA は外部照合境界、~ は摩擦音後の母音推定。未照合音素は上書きしません。"));
         }
         if result.has_syllables(){ui.checkbox(&mut tool.midi_literal_phones,t("MIDI 歌词使用显式音素（兼容旧方式）","Use literal phoneme lyrics in MIDI (legacy)","MIDI 歌詞に音素表記を使用（旧方式）"));}
         if ui.add_enabled(app.midi_import.is_none(),Button::new(t("导入当前工程：音符、歌词与音高曲线","Import notes, lyrics and pitch curves","ノート・歌詞・音高曲線をインポート"))).clicked(){native_import=Some((result.clone(),*strength,tool.estimated_timing));}

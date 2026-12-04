@@ -191,16 +191,26 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
 
 pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, known_text: Option<&str>, options: super::Options, cancel: &AtomicBool) -> Result<super::VocalTranscription,String> {
     if !config.pipeline_ready(external_labels.is_some(),known_text.is_some()) { return Err("Configure and download the enabled models first.".into()); }
+    let grid=external_labels.filter(|p|super::textgrid::is_textgrid(p)).map(super::textgrid::load).transpose()?;
+    let scratch = Scratch::new()?;
+    let normalized=scratch.0.join("textgrid-labels.json");
+    let external_labels=if let Some(grid)=&grid{
+        let data=serde_json::to_vec(&grid.labels()).map_err(|e|e.to_string())?;
+        if data.len()>4*1024*1024{return Err("TextGrid word labels exceed 4 MiB".into());}
+        fs::write(&normalized,data).map_err(|e|e.to_string())?;
+        Some(normalized.as_path())
+    }else{external_labels};
     if let Some(path) = external_labels { super::read_labels(path)?; }
     if !config.separation && !config.rmvpe && !config.rosvot && !config.mixed_vocals && (!config.enabled || external_labels.is_some()) {
         let mut result=super::transcribe(path,external_labels,options,cancel)?;
         result.set_language(&config.language);
+        if let Some(grid)=grid{result.attach_textgrid(grid)?;}
         return Ok(result);
     }
-    let scratch = Scratch::new()?;
     // Decode once with the native decoder, then hand all Python backends WAV.
     let asset = super::super::instrumental::load_for_analysis(path)?;
     let duration = asset.audio.duration_seconds();
+    if let Some(grid)=&grid{grid.validate_duration(duration)?;}
     if duration > 900.0 { return Err("Vocal transcription supports up to 15 minutes per job".into()); }
     if config.rosvot && duration > 150.0 { return Err("ROSVOT supports up to 150 seconds per file; split the audio or select RMVPE.".into()); }
     let source = scratch.0.join("input.wav");
@@ -279,6 +289,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     } else { super::transcribe(&source,labels,options,cancel)? };
     file.set_language(&config.language);
     if let Some(evidence)=consonant_evidence{file.attach_consonants(evidence);}
+    if let Some(grid)=grid{file.attach_textgrid(grid)?;}
     if config.mixed_vocals {file.midi.warnings.push("Mixed-vocal conditioning enabled; centered harmonies may remain. Review the extracted melody.".into());}
     if let Some(track) = file.midi.tracks.first_mut() {
         track.name = path.file_stem().map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Vocal transcription".into());

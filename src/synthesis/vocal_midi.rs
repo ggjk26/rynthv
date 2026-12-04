@@ -1,7 +1,7 @@
 //! Offline monophonic vocal transcription. No neural runtime required.
 use crate::{midi::{MidiFile, MidiNote, MidiTrack}, model::TimeAxis};
 use std::{path::Path, sync::atomic::{AtomicBool, Ordering}};
-use serde::Deserialize;
+use serde::{Deserialize,Serialize};
 pub mod qwen;
 mod syllables;
 mod expression;
@@ -10,6 +10,7 @@ mod evaluation;
 mod calibration;
 mod adaptive;
 mod lyric_mapping;
+mod textgrid;
 pub use calibration::{CalibrationReport,SegmentationSettings};
 pub use evaluation::{NoteMetrics,PitchMetrics};
 pub use expression::VocalTranscription;
@@ -33,7 +34,7 @@ impl Default for Options {
     fn default() -> Self { Self { bpm: 120.0, min_ms: 80, confidence: 0.8, stabilize: true, english_syllables: false, gap_ms:20, adaptive:false } }
 }
 
-#[derive(Clone,Debug,Deserialize)]
+#[derive(Clone,Debug,Deserialize,Serialize)]
 struct Label { start: f64, end: f64, text: String }
 
 pub fn transcribe(path: &Path, labels: Option<&Path>, options: Options, cancel: &AtomicBool) -> Result<VocalTranscription, String> {
@@ -113,7 +114,7 @@ pub(super) fn from_external_midi(path: &Path, midi: &Path, labels: Option<&Path>
 fn finish(path: &Path, frames: Vec<Option<f32>>, duration: f64, labels: Option<&Path>, options: Options, cancel: &AtomicBool, onsets: Option<&[f32]>) -> Result<VocalTranscription,String> {
     let labels=labels.map(read_labels).transpose()?;
     let name=path.file_stem().map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Vocal transcription".into());
-    let evidence=std::sync::Arc::new(calibration::Evidence{frames,duration,labels,onsets:onsets.map(<[f32]>::to_vec),consonants:None});
+    let evidence=std::sync::Arc::new(calibration::Evidence{frames,duration,labels,onsets:onsets.map(<[f32]>::to_vec),consonants:None,textgrid:None});
     let mut result=finish_cached(&name,&evidence,options,cancel)?;
     result.analysis=Some(evidence);
     Ok(result)

@@ -10,6 +10,7 @@ pub(super) struct Evidence{
     pub labels:Option<Vec<Label>>,
     pub onsets:Option<Vec<f32>>,
     pub consonants:Option<Vec<f32>>,
+    pub textgrid:Option<Arc<super::textgrid::Alignment>>,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct SegmentationSettings{
@@ -46,6 +47,7 @@ impl VocalTranscription{
         let mut out=finish_cached(name,cache,options,cancel)?;
         out.language=self.language;
         if let Some(noise)=&cache.consonants{out.estimate_vowel_offsets(noise);}
+        if let Some(grid)=&cache.textgrid{out.apply_aligned_phone_boundaries(grid);}
         out.analysis=Some(Arc::clone(cache));
         // Preserve the upstream mixed-stem warning, but regenerate segmentation
         // diagnostics so they never refer to the previous candidate.
