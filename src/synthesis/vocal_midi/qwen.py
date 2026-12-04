@@ -347,7 +347,59 @@ def pitch_lattice(frequency, confidence, activation, eligible, threshold):
             if n==4:break
     return hz,relative
 
-def decode_pitch_lattice(hz, relative, onsets):
+def harmonic_support(mono, hz):
+    """Weak, bounded acoustic corroboration for competing RMVPE candidates.
+    Only examine ambiguous frames. A local harmonic comb compares harmonic
+    bins with inter-harmonic bins; it never creates candidates or voicing.
+    """
+    import numpy as np
+    hz=np.asarray(hz,dtype=np.float32)
+    if hz.ndim!=2 or hz.shape[1]!=4:
+        raise ValueError("Invalid harmonic candidate lattice")
+    result=np.zeros_like(hz)
+    indexes=np.flatnonzero(hz[:,1]>0)
+    if not len(indexes):
+        return result
+    # 64 ms centered Hann window, zero padded to 2048 points. Limit memory
+    # by processing up to 256 ambiguous frames at a time.
+    padded=np.pad(np.asarray(mono,dtype=np.float32),(512,512))
+    window=np.hanning(1024).astype(np.float32)
+    offsets=np.arange(1024)
+    for start in range(0,len(indexes),256):
+        ix=indexes[start:start+256]
+        samples=padded[ix[:,None]*160+offsets[None,:]]*window
+        power=np.abs(np.fft.rfft(samples,n=2048,axis=1))**2
+        candidates=hz[ix].astype(np.float64)
+        active=(candidates>=80)&(candidates<=2000)
+        def sample(freq):
+            bins=np.clip(freq*2048/16000,0,1023.999)
+            lo=np.floor(bins).astype(np.int32)
+            fraction=bins-lo
+            rows=np.arange(len(ix))[:,None,None]
+            return power[rows,lo]*(1-fraction)+power[rows,lo+1]*fraction
+        harmonics=np.arange(1,7,dtype=np.float64)
+        positions=candidates[:,:,None]*harmonics
+        valid=(positions<=6500)&active[:,:,None]
+        weight=valid/np.sqrt(harmonics)
+        # Exclude harmonic-order-dependent amplitude bias as far as possible
+        # by normalizing each comb against its adjacent off-harmonic samples.
+        peaks=sample(positions)
+        sides=.5*(sample(positions-candidates[:,:,None]*.35)+sample(positions+candidates[:,:,None]*.35))
+        floor=np.maximum(1e-12,power.max(axis=1)[:,None,None]*1e-5)
+        contrast=np.clip(np.log((peaks+floor)/(sides+floor)),0,4)/4
+        score=(contrast*weight).sum(axis=2)/np.maximum(weight.sum(axis=2),1e-12)
+        # Missing or nearly absent fundamental provides less evidence for
+        # subharmonics. Do not require a strong fundamental to retain F0.
+        fundamental=np.clip(peaks[:,:,0]/np.maximum(power.max(axis=1)[:,None]*.02,1e-12),0,1)
+        score*=.65+.35*fundamental
+        score=np.where(active,score,0)
+        # Do not penalize candidates below 80 Hz simply for insufficient
+        # frequency resolution; leave the complete frame neutral instead.
+        usable=np.all((candidates==0)|active,axis=1)
+        result[ix]=np.where(usable[:,None],score,0).astype(np.float32)
+    return result
+
+def decode_pitch_lattice(hz, relative, onsets, harmonic=None):
     """Decode globally on the compact lattice. Ambiguous frames favor
     continuity; well-supported attacks permit real changes. No voiced
     path crosses an ineligible frame.
@@ -358,6 +410,10 @@ def decode_pitch_lattice(hz, relative, onsets):
     onsets=np.asarray(onsets,dtype=np.float32)
     if hz.ndim!=2 or hz.shape[1]!=4 or relative.shape!=hz.shape or onsets.shape!=(len(hz),):
         raise ValueError("Invalid pitch lattice")
+    if harmonic is not None:
+        harmonic=np.asarray(harmonic,dtype=np.float32)
+        if harmonic.shape!=hz.shape or not np.isfinite(harmonic).all():
+            raise ValueError("Invalid harmonic support")
     out=np.full(len(hz),np.nan,dtype=np.float32)
     parents=np.zeros(hz.shape,dtype=np.int8)
     valid=hz[:,0]>0
@@ -370,6 +426,11 @@ def decode_pitch_lattice(hz, relative, onsets):
         end=i+1
         while end<len(hz) and valid[end]:
             end+=1
+        # A single-candidate island has no possible alternative path.
+        if not np.any(hz[i:end,1]>0):
+            out[i:end]=hz[i:end,0]
+            i=end
+            continue
         ambiguity=np.max(relative[i:end,1:],axis=1)
         ambiguity=np.clip((ambiguity-.72)/.28,0,1)
         padded=np.pad(ambiguity,(2,2),mode="edge")
@@ -381,6 +442,11 @@ def decode_pitch_lattice(hz, relative, onsets):
             emission=-np.log(np.maximum(relative[k,:n],1e-8))
             emission=emission.astype(np.float64)
             emission[1:]+=.025
+            if harmonic is not None and n>1:
+                # Maximum penalty 0.12: a corroborating cue, not a separate
+                # pitch detector. Salience and continuity remain dominant.
+                support=np.clip(harmonic[k,:n],0,1)
+                emission+=.12*(support.max()-support)
             if last_scores is None:
                 scores=emission
             else:
@@ -592,7 +658,8 @@ def rmvpe_pitch(path, audio, output, device, threshold, mixed="0", labels_path="
         decay=weak_decay_mask(energy,confidence_grid,onsets,protected,threshold)
         lattice[decay]=0
         salience[decay]=0
-        decoded=decode_pitch_lattice(lattice,salience,onsets)
+        harmonic=harmonic_support(mono,lattice)
+        decoded=decode_pitch_lattice(lattice,salience,onsets,harmonic)
         frames=[float(v) if np.isfinite(v) else None for v in decoded]
         print("Global pitch lattice:",count,"frames; weak decay candidates:",int(decay.sum()))
     pathlib.Path(output).write_text(json.dumps({"hz":frames,"onsets":onsets.tolist(),"consonants":consonant_evidence(mono,count).tolist()}, allow_nan=False), encoding="utf-8")

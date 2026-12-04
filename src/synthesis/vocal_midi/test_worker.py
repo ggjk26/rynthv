@@ -5,7 +5,7 @@ import pathlib
 import tempfile
 import unittest
 import zipfile
-from qwen import consonant_evidence, word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch, onset_evidence, track_pitch_candidates, pitch_lattice, decode_pitch_lattice, weak_decay_mask, lyric_support
+from qwen import consonant_evidence, word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch, onset_evidence, track_pitch_candidates, pitch_lattice, decode_pitch_lattice, weak_decay_mask, lyric_support, harmonic_support
 from types import SimpleNamespace
 
 class WorkerTests(unittest.TestCase):
@@ -118,6 +118,29 @@ class WorkerTests(unittest.TestCase):
         np.testing.assert_allclose(whole,grid[a],rtol=.001)
         h[30]=0;r[30]=0
         self.assertTrue(np.isnan(decode_pitch_lattice(h,r,np.zeros(60))[30]))
+
+    def test_harmonic_support_is_bounded_and_requires_candidates(self):
+        import numpy as np
+        t=np.arange(16000)/16000
+        mono=(.5*np.sin(2*np.pi*440*t)+.2*np.sin(2*np.pi*880*t)+.1*np.sin(2*np.pi*1320*t)).astype(np.float32)
+        h=np.zeros((100,4),dtype=np.float32);h[:,0]=440
+        h[30:70,1]=650
+        score=harmonic_support(mono,h)
+        self.assertTrue(np.isfinite(score).all())
+        self.assertTrue(((score>=0)&(score<=1)).all())
+        self.assertFalse(score[:30].any())
+        self.assertGreater(float(score[35:65,0].mean()),float(score[35:65,1].mean()))
+        h[40,1]=60
+        self.assertFalse(harmonic_support(mono,h)[40].any())
+
+    def test_harmonic_support_cannot_create_pitch_or_bridge_silence(self):
+        import numpy as np
+        h=np.zeros((30,4),dtype=np.float32);h[:10,0]=440;h[20:,0]=660
+        r=(h>0).astype(np.float32)
+        out=decode_pitch_lattice(h,r,np.zeros(30),np.ones_like(h))
+        np.testing.assert_allclose(out[:10],440)
+        np.testing.assert_allclose(out[20:],660)
+        self.assertTrue(np.isnan(out[10:20]).all())
 
     def test_weak_decay_preserves_quiet_singing_and_lyrics(self):
         import numpy as np
