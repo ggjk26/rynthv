@@ -146,7 +146,7 @@ mod tests{
         let syllables=BTreeMap::from([(notes[0].onset,Syllable{word:"tonight".into(),phones:"t ah".into(),first:true}),(notes[1].onset,Syllable{word:"tonight".into(),phones:"n ay t".into(),first:false})]);
         let mut pitch_frames=vec![None;80];
         pitch_frames[10..50].fill(Some(60.4));pitch_frames[60..80].fill(Some(59.8));pitch_frames[20]=None;
-        VocalTranscription{midi:MidiFile{time,tracks:vec![MidiTrack{name:"vocal".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes}],warnings:vec![]},pitch_frames,syllables,language:Some(Language::English),vowel_offsets:BTreeMap::new(),analysis:None,options:super::Options::default()}
+        VocalTranscription{midi:MidiFile{time,tracks:vec![MidiTrack{name:"vocal".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes}],warnings:vec![]},pitch_frames,syllables,language:Some(Language::English),vowel_offsets:BTreeMap::new(),analysis:None,options:super::super::Options::default()}
     }
     #[test]
     fn curves_respect_unvoiced_gaps_rests_and_tempo(){

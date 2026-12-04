@@ -45,7 +45,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if let Some(result) = result {
             tool.job = None;
             match result {
-                Ok(file) => {let settings=file.segmentation_settings();tool.options.min_ms=settings.min_ms;tool.options.gap_ms=settings.gap_ms;tool.options.stabilize=settings.stabilize;tool.quick_settings=Some(settings);tool.result = Some(file);tool.evaluation=None;tool.estimated_timing=false;tool.calibration=None;},
+                Ok(file) => {let settings=file.segmentation_settings();tool.options.min_ms=settings.min_ms;tool.options.gap_ms=settings.gap_ms;tool.options.stabilize=settings.stabilize;tool.options.adaptive=settings.adaptive;tool.quick_settings=Some(settings);tool.result = Some(file);tool.evaluation=None;tool.estimated_timing=false;tool.calibration=None;},
                 Err(error) => tool.error = Some(error),
             }
         }
@@ -105,7 +105,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         let known=qwen.enabled && tool.labels.is_none() && !tool.known_text.trim().is_empty();
         if qwen.language!="English"{tool.options.english_syllables=false;}
         let syllables_changed=ui.add_enabled(qwen.language=="English",Checkbox::new(&mut tool.options.english_syllables,t("英文音节分配（显式音素）","English syllable allocation (literal phones)","英語音節配分（音素表記）"))).on_hover_text(t("仅有足够音符或发音起点证据时拆分；部分歌词将显示为显式音素。","Split only with sufficient note or reattack evidence; some lyrics become literal phones.","ノート・再発音の根拠が十分な場合のみ分割。歌詞は音素表記になります。")).changed();
-        let mut changed = syllables_changed | ui.checkbox(&mut tool.options.stabilize,t("稳定音高与歌词边界（推荐）","Stabilize pitch and lyric boundaries (recommended)","音高と歌詞境界を安定化（推奨）")).changed();
+        let mut changed = ui.checkbox(&mut tool.options.adaptive,t("局部自适应分割（实验性）","Local adaptive segmentation (experimental)","局所適応分割（実験的）")).on_hover_text(t("有声学或歌词边界支持时允许短于目标时长的音符，保护真实休止。","Allows shorter notes only with acoustic or lyric boundary evidence; protects rests.","音響・歌詞境界の根拠がある短いノートを保持し、休符を保護します。")).changed() | syllables_changed | ui.checkbox(&mut tool.options.stabilize,t("稳定音高与歌词边界（推荐）","Stabilize pitch and lyric boundaries (recommended)","音高と歌詞境界を安定化（推奨）")).changed();
         changed |= ui.add(Slider::new(&mut tool.options.bpm,30.0..=300.0).step_by(1.0).text("BPM")).changed();
         changed |= ui.add(Slider::new(&mut tool.options.min_ms,30..=500).suffix(" ms").text(t("最短音符","Minimum note","最短ノート"))).changed();
         changed |= ui.add(Slider::new(&mut tool.options.gap_ms,0..=40).step_by(10.0).suffix(" ms").text(t("最大音高断续桥接","Maximum F0 gap bridge","最大 F0 欠落補間"))).changed();
@@ -198,6 +198,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                 ui.add(Slider::new(&mut settings.min_ms,30..=500).step_by(10.0).suffix(" ms").text(t("最短音符","Minimum note","最短ノート")));
                 ui.add(Slider::new(&mut settings.gap_ms,0..=40).step_by(10.0).suffix(" ms").text(t("最大桥接","Max gap bridge","最大補間")));
                 ui.checkbox(&mut settings.stabilize,t("稳定分割","Stable segmentation","安定分割"));
+                ui.checkbox(&mut settings.adaptive,t("局部自适应分割","Local adaptive segmentation","局所適応分割"));
                 if ui.button(t("重新分割","Resegment","再分割")).clicked(){
                     let source=result.clone();let settings=*settings;
                     let (tx,rx)=mpsc::channel();let cancel=Arc::new(AtomicBool::new(false));let worker_cancel=cancel.clone();let ctx=ui.ctx().clone();
@@ -272,7 +273,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     if apply_calibration{
         if let Some(report)=tool.calibration.take(){
             let settings=report.best_settings;
-            tool.options.min_ms=settings.min_ms;tool.options.gap_ms=settings.gap_ms;tool.options.stabilize=settings.stabilize;
+            tool.options.min_ms=settings.min_ms;tool.options.gap_ms=settings.gap_ms;tool.options.stabilize=settings.stabilize;tool.options.adaptive=settings.adaptive;
             tool.quick_settings=Some(settings);tool.result=Some(report.result);tool.evaluation=None;tool.estimated_timing=false;
         }
     }

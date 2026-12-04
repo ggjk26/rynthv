@@ -1,0 +1,165 @@
+//! Local, reference-free segmentation. The user's minimum is a target,
+//! relaxed only where timed text or acoustic reattack corroborates a stable
+//! pitch. Silence is never synthesized and measured F0 is not modified.
+use super::{Label,MidiNote,TimeAxis,median};
+use std::sync::atomic::{AtomicBool,Ordering};
+
+pub(super) struct Boundaries{flags:Vec<bool>}
+impl Boundaries{
+    pub(super) fn new(count:usize,labels:&[Label],onsets:Option<&[f32]>)->Self{
+        let mut flags=vec![false;count];
+        for label in labels{
+            if label.end-label.start>=0.03{
+                let i=(label.start*100.0).round() as usize;
+                if let Some(flag)=flags.get_mut(i){*flag=true;}
+            }
+        }
+        if let Some(onsets)=onsets{
+            // Keep only a local peak, not every sample of a broad onset
+            // cluster. The refractory window is 30 ms.
+            let mut i=0;
+            while i<onsets.len().min(count){
+                if onsets[i]<0.65{i+=1;continue;}
+                let end=(i+4).min(onsets.len()).min(count);
+                let peak=(i..end).max_by(|&a,&b|onsets[a].total_cmp(&onsets[b])).unwrap();
+                flags[peak]=true;
+                i=peak+4;
+            }
+        }
+        Self{flags}
+    }
+    pub(super) fn between(&self,a:usize,b:usize)->bool{
+        if a>=self.flags.len()||a>b{return false;}
+        self.flags[a..=b.min(self.flags.len()-1)].iter().any(|x|*x)
+    }
+    pub(super) fn near(&self,i:usize,radius:usize)->bool{
+        self.between(i.saturating_sub(radius),i.saturating_add(radius))
+    }
+}
+
+fn plateau(frames:&[Option<f32>],max_spread:f32)->Option<f32>{
+    if frames.len()<3||frames.iter().any(Option::is_none){return None;}
+    let mut lo=f32::INFINITY;let mut hi=f32::NEG_INFINITY;
+    for p in frames.iter().flatten(){lo=lo.min(*p);hi=hi.max(*p);}
+    if hi-lo>max_spread{return None;}
+    median(frames.iter().flatten().copied().collect())
+}
+
+/// Similar sustained-pitch rule to the conservative baseline, with an
+/// evidence-supported fast path. A minimum note duration is never relaxed
+/// solely because the audio contains fast vibrato.
+pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration:f64,boundary:&Boundaries,cancel:&AtomicBool)->Result<Vec<MidiNote>,String>{
+    let target=target.max(3);
+    let short=target.div_ceil(2).clamp(3,8).min(target);
+    let fast=target.clamp(3,16);
+    let slow=target.clamp(16,24);
+    let mut notes=Vec::new();
+    let mut i=0;
+    while i<frames.len(){
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+        if frames[i].is_none(){i+=1;continue;}
+        let island=i;
+        while i<frames.len()&&frames[i].is_some(){i+=1;}
+        let end=i;
+        let mut start=island;
+        let mut supported=boundary.near(start,2);
+        while start<end{
+            let initial=(start+if supported{short}else{fast}).min(end);
+            let center=median(frames[start..initial].iter().flatten().copied().collect()).unwrap();
+            let mut cut=end;
+            let mut cut_supported=false;
+            let mut j=(start+if supported{short}else{target}).min(end);
+            // Scan from the shorter window too: a new, corroborated attack
+            // can justify a short preceding plateau even if its onset was
+            // not labeled (e.g. first syllable of a melisma).
+            j=j.min((start+short).min(end));
+            while j+short<=end{
+                if j%1024==0&&cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+                let attack=boundary.near(j,2);
+                if attack&&j-start>=short{
+                    let a=plateau(&frames[j-short..j],0.55);
+                    let b=plateau(&frames[j..j+short],0.55);
+                    if let (Some(a),Some(b))=(a,b){
+                        if (a-b).abs()>=0.85{
+                            cut=j;cut_supported=true;break;
+                        }
+                    }
+                }
+                if j-start<target&&!(supported&&j-start>=short){j+=1;continue;}
+                // Ordinary sharp changes do not require a lyric boundary.
+                if j+fast<=end && j>=start+fast{
+                    let a=plateau(&frames[j-fast..j],0.70);
+                    let b=plateau(&frames[j..j+fast],0.70);
+                    if let (Some(a),Some(b))=(a,b){
+                        if (frames[j].unwrap()-frames[j-1].unwrap()).abs()>=0.8&&(b-a).abs()>=0.85{
+                            cut=j;break;
+                        }
+                    }
+                }
+                if j+slow<=end{
+                    let mut values:Vec<_>=frames[j..j+slow].iter().flatten().copied().collect();
+                    values.sort_by(f32::total_cmp);
+                    let candidate=(values[(values.len()-1)/2]+values[values.len()/2])*0.5;
+                    let direction=(candidate-center).signum();
+                    if (candidate-center).abs()>=0.85&&values[values.len()-1]-values[0]<=1.1
+                        &&values.iter().filter(|&&p|(p-center)*direction>=0.55).count()*5>=slow*4{
+                        let halfway=(candidate+center)*0.5;
+                        let lo=j.saturating_sub(slow/2).max(start+if supported{short}else{target});
+                        cut=(lo..=j).find(|&k|frames[k].is_some_and(|p|(p-halfway)*direction>=0.0)).unwrap_or(j);
+                        break;
+                    }
+                }
+                j+=1;
+            }
+            let length=cut-start;
+            let short_supported=(supported||cut_supported)&&length>=short
+                &&plateau(&frames[start..cut],0.8).is_some();
+            if length>=target||short_supported{
+                let pitch=median(frames[start..cut].iter().flatten().copied().collect()).unwrap().round().clamp(0.0,127.0) as i32;
+                let onset=time.position_at(start as f64*0.01);
+                let finish=time.position_at((cut as f64*0.01).min(duration));
+                if finish>onset{notes.push(MidiNote{onset,duration:finish-onset,pitch,lyrics:None});}
+            }
+            start=cut;
+            supported=cut_supported||boundary.near(start,2);
+        }
+    }
+    Ok(notes)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn short_plateaus_require_evidence(){
+        let mut f=vec![Some(60.0);20];f.extend([None;5]);f.extend([Some(64.0);4]);f.extend([None;5]);
+        let cancel=AtomicBool::new(false);let time=TimeAxis::default();
+        let bare=Boundaries::new(f.len(),&[],None);
+        assert_eq!(segment(&f,8,&time,0.34,&bare,&cancel).unwrap().len(),1);
+        let labels=[Label{start:0.25,end:0.29,text:"a".into()}];
+        let supported=Boundaries::new(f.len(),&labels,None);
+        assert_eq!(segment(&f,8,&time,0.34,&supported,&cancel).unwrap().iter().map(|n|n.pitch).collect::<Vec<_>>(),vec![60,64]);
+    }
+    #[test]
+    fn fast_connected_notes_and_rests(){
+        let mut f=vec![Some(60.0);12];f.extend([Some(64.0);4]);f.extend([Some(62.0);12]);f.extend([None;6]);f.extend([Some(67.0);12]);
+        let mut onset=vec![0.0;f.len()];onset[12]=0.9;onset[16]=0.9;
+        let b=Boundaries::new(f.len(),&[],Some(&onset));
+        let notes=segment(&f,8,&TimeAxis::default(),0.46,&b,&AtomicBool::new(false)).unwrap();
+        assert_eq!(notes.iter().map(|n|n.pitch).collect::<Vec<_>>(),vec![60,64,62,67]);
+        assert!(notes[2].onset+notes[2].duration<notes[3].onset);
+    }
+    #[test]
+    fn boundaries_block_bridging_but_do_not_spread_across_audio(){
+        let b=Boundaries::new(100,&[Label{start:0.25,end:0.4,text:"a".into()}],None);
+        assert!(b.between(24,27));assert!(!b.between(30,40));assert!(!b.between(100,200));
+    }
+    #[test]
+    fn vibrato_without_attack_stays_one_note(){
+        let f:Vec<_>=(0..100).map(|i|Some(60.0+1.1*(i as f32*std::f32::consts::TAU/20.0).sin())).collect();
+        let b=Boundaries::new(f.len(),&[],None);
+        let notes=segment(&f,8,&TimeAxis::default(),1.0,&b,&AtomicBool::new(false)).unwrap();
+        assert_eq!(notes.len(),1);
+        assert_eq!(notes[0].pitch,60);
+    }
+}

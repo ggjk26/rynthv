@@ -8,6 +8,7 @@ mod expression;
 mod timing;
 mod evaluation;
 mod calibration;
+mod adaptive;
 pub use calibration::{CalibrationReport,SegmentationSettings};
 pub use evaluation::{NoteMetrics,PitchMetrics};
 pub use expression::VocalTranscription;
@@ -25,9 +26,10 @@ pub struct Options {
     pub stabilize: bool,
     pub english_syllables: bool,
     pub gap_ms:u32,
+    pub adaptive:bool,
 }
 impl Default for Options {
-    fn default() -> Self { Self { bpm: 120.0, min_ms: 80, confidence: 0.8, stabilize: true, english_syllables: false, gap_ms:20 } }
+    fn default() -> Self { Self { bpm: 120.0, min_ms: 80, confidence: 0.8, stabilize: true, english_syllables: false, gap_ms:20, adaptive:false } }
 }
 
 #[derive(Clone,Debug,Deserialize)]
@@ -125,6 +127,7 @@ fn finish_cached(name:&str,evidence:&calibration::Evidence,options:Options,cance
     let frames=evidence.frames.clone();
     if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
     let mut frames = frames;
+    let boundary=options.adaptive.then(||adaptive::Boundaries::new(frames.len(),labels.unwrap_or(&[]),onsets));
     // The neural path already uses observed salience candidates; do not
     // overwrite unsupported neural pitches with a guessed octave.
     if options.stabilize && onsets.is_none() { repair_octaves(&mut frames); }
@@ -133,7 +136,16 @@ fn finish_cached(name:&str,evidence:&calibration::Evidence,options:Options,cance
     for i in 2..frames.len().saturating_sub(2) {
         if i%1024==0 && cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
         if frames[i].is_none() { continue; }
-        let mut values: Vec<f32> = frames[i-2..=i+2].iter().flatten().copied().collect();
+        // In adaptive mode do not smooth across a plausible rearticulation
+        // or across an actual voicing gap.
+        if boundary.as_ref().is_some_and(|b|b.near(i,2)) {continue;}
+        let mut values: Vec<f32> = if options.adaptive {
+            let mut lo=i;
+            while lo>i-2&&frames[lo-1].is_some(){lo-=1;}
+            let mut hi=i+1;
+            while hi<=i+2&&frames[hi].is_some(){hi+=1;}
+            frames[lo..hi].iter().flatten().copied().collect()
+        }else{frames[i-2..=i+2].iter().flatten().copied().collect()};
         if values.len() >= 3 {
             values.sort_by(f32::total_cmp);
             smooth[i] = Some(values[values.len()/2]);
@@ -145,7 +157,8 @@ fn finish_cached(name:&str,evidence:&calibration::Evidence,options:Options,cance
         if smooth[i].is_some() { i += 1; continue; }
         let start = i;
         while i < smooth.len() && smooth[i].is_none() { i += 1; }
-        if i - start <= (options.gap_ms/10) as usize && i < smooth.len() {
+        if i - start <= (options.gap_ms/10) as usize && i < smooth.len()
+            && !boundary.as_ref().is_some_and(|b|b.between(start.saturating_sub(1),i.saturating_add(1))) {
             if let (Some(a), Some(b)) = (smooth[start-1], smooth[i]) {
                 if (a-b).abs() < 0.75 { smooth[start..i].fill(Some((a+b)*0.5)); }
             }
@@ -154,11 +167,14 @@ fn finish_cached(name:&str,evidence:&calibration::Evidence,options:Options,cance
     let mut time = TimeAxis::default();
     time.tempo[0].bpm = options.bpm;
     let min_frames = options.min_ms.div_ceil(10) as usize;
-    let mut notes = if options.stabilize {
+    let mut notes = if let Some(b)=boundary.as_ref(){
+        adaptive::segment(&smooth,min_frames,&time,duration,b,cancel)?
+    } else if options.stabilize {
         stable_segment(&smooth,min_frames,&time,duration)
     } else { segment(&smooth,min_frames,&time,duration) };
     if notes.is_empty() { return Err("No stable pitched notes detected; try a lower confidence or minimum duration".into()); }
     let mut warnings = Vec::new();
+    if options.adaptive{warnings.push("Adaptive segmentation: minimum duration is a target; evidence-supported notes may be shorter (at least 30 ms). Review rapid passages.".into());}
     let mut syllable_metadata = std::collections::BTreeMap::new();
     if let Some(labels) = labels {
         let matched = align_with_boundaries(&mut notes, &time, labels, options.min_ms);
@@ -179,7 +195,7 @@ fn finish_cached(name:&str,evidence:&calibration::Evidence,options:Options,cance
     }
     let name=name.to_owned();
     // Preserve the measured contour before segmentation smoothing and gap filling.
-    Ok(VocalTranscription { midi:MidiFile { time, warnings, tracks: vec![MidiTrack { name, source_index: 0, channel: Some(0), instrument: "Voice".into(), notes }] }, pitch_frames:frames, syllables:syllable_metadata, language:None, vowel_offsets:Default::default(), analysis:None, options })
+    Ok(VocalTranscription { midi:MidiFile { time, warnings, tracks: vec![MidiTrack { name, source_index: 0, channel: Some(0), instrument: "Voice".into(), notes }] }, pitch_frames:evidence.frames.clone(), syllables:syllable_metadata, language:None, vowel_offsets:Default::default(), analysis:None, options })
 }
 
 fn pitch(frame: &[f32], peak: f32, confidence: f32) -> Option<f32> {

@@ -16,9 +16,10 @@ pub struct SegmentationSettings{
     pub min_ms:u32,
     pub gap_ms:u32,
     pub stabilize:bool,
+    pub adaptive:bool,
 }
 impl From<Options> for SegmentationSettings{
-    fn from(o:Options)->Self{Self{min_ms:o.min_ms,gap_ms:o.gap_ms,stabilize:o.stabilize}}
+    fn from(o:Options)->Self{Self{min_ms:o.min_ms,gap_ms:o.gap_ms,stabilize:o.stabilize,adaptive:o.adaptive}}
 }
 #[derive(Clone,Debug)]
 pub struct CalibrationReport{
@@ -41,7 +42,7 @@ impl VocalTranscription{
     pub fn resegment(&self,settings:SegmentationSettings,cancel:&AtomicBool)->Result<Self,String>{
         let cache=self.analysis.as_ref().ok_or("No reusable analysis data; transcribe again")?;
         let name=self.midi.tracks.first().ok_or("Missing vocal track")?.name.as_str();
-        let options=Options{min_ms:settings.min_ms,gap_ms:settings.gap_ms,stabilize:settings.stabilize,..self.options};
+        let options=Options{min_ms:settings.min_ms,gap_ms:settings.gap_ms,stabilize:settings.stabilize,adaptive:settings.adaptive,..self.options};
         let mut out=finish_cached(name,cache,options,cancel)?;
         out.language=self.language;
         if let Some(noise)=&cache.consonants{out.estimate_vowel_offsets(noise);}
@@ -73,7 +74,7 @@ impl VocalTranscription{
             for gap_ms in [0,10,20]{
                 for stabilize in [true,false]{
                     if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
-                    let settings=SegmentationSettings{min_ms,gap_ms,stabilize};
+                    let settings=SegmentationSettings{min_ms,gap_ms,stabilize,adaptive:base.adaptive};
                     if settings==base{continue;}
                     let candidate=match self.resegment(settings,cancel){
                         Ok(c)=>c,
@@ -120,6 +121,6 @@ mod tests{
     fn no_cache_and_cancel_are_rejected(){
         let cancel=AtomicBool::new(true);
         let r=VocalTranscription::plain(MidiFile{time:TimeAxis::default(),tracks:vec![],warnings:vec![]});
-        assert!(r.resegment(SegmentationSettings{min_ms:80,gap_ms:20,stabilize:true},&cancel).is_err());
+        assert!(r.resegment(SegmentationSettings{min_ms:80,gap_ms:20,stabilize:true,adaptive:false},&cancel).is_err());
     }
 }
