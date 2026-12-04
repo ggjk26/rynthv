@@ -13,6 +13,8 @@
 #include "ara_bridge.h"
 #endif
 #include <windows.h>
+#include <shellapi.h>
+#include "editor_host.h"
 #include <commdlg.h>
 #include <commctrl.h>
 #include <shobjidl.h>
@@ -102,9 +104,9 @@ struct TempDir {
     }
     ~TempDir(){std::error_code e; fs::remove_all(path,e);}
 };
-// Only the bridge's IEEE float32 mono 48 kHz PCM is accepted.
+// Accept native float32 mono or stereo at 48 kHz; normalize to interleaved stereo.
 std::vector<float> readWav(const fs::path& path) {
-    if(fs::file_size(path)>maxSamples*4+65536) throw std::runtime_error("WAV too large");
+    if(fs::file_size(path)>maxSamples*8+65536) throw std::runtime_error("WAV too large");
     std::ifstream f(path,std::ios::binary);
     auto read=[&](void* data,std::streamsize size){
         if(!f.read(static_cast<char*>(data),size)) throw std::runtime_error("Invalid WAV");
@@ -113,6 +115,7 @@ std::vector<float> readWav(const fs::path& path) {
     char id[4];read(id,4); if(std::memcmp(id,"RIFF",4))throw std::runtime_error("Not RIFF");
     word();read(id,4);if(std::memcmp(id,"WAVE",4))throw std::runtime_error("Not WAVE");
     bool fmt=false;
+    uint16_t sourceChannels=0;
     while(f.peek()!=EOF) {
         read(id,4); uint32_t size=word();
         auto start=f.tellg();
@@ -120,11 +123,17 @@ std::vector<float> readWav(const fs::path& path) {
             uint16_t type,channels,bits,align; uint32_t rate,bytes;
             if(size<16)throw std::runtime_error("Short WAV format");
             read(&type,2);read(&channels,2);read(&rate,4);read(&bytes,4);read(&align,2);read(&bits,2);
-            fmt=type==3&&channels==1&&rate==48000&&bits==32&&align==4;
+            fmt=type==3&&(channels==1||channels==2)&&rate==48000&&bits==32&&align==channels*4;
+            sourceChannels=channels;
         } else if(!std::memcmp(id,"data",4)) {
-            if(!fmt||size%4||size/4>maxSamples||!size)throw std::runtime_error("Invalid float WAV data");
+            if(!fmt||!size||size%(4*sourceChannels)||size/(4*sourceChannels)>maxSamples)throw std::runtime_error("Invalid float WAV data");
             std::vector<float> result(size/4);read(result.data(),size);
             for(float v:result)if(!std::isfinite(v))throw std::runtime_error("Nonfinite PCM");
+            if(sourceChannels==1){
+                std::vector<float> stereo(result.size()*2);
+                for(std::size_t i=0;i<result.size();++i)stereo[i*2]=stereo[i*2+1]=result[i];
+                return stereo;
+            }
             return result;
         }
         f.seekg(start+std::streamoff(size)+std::streamoff(size%2));
@@ -189,6 +198,10 @@ class Instrument;
 class View final : public CPluginView {
     Instrument* owner;
     HWND panel=nullptr,status=nullptr;
+    rynthv::daw::EditorHost host;
+    bool ownsEditor=false;
+    std::filesystem::file_time_type observed{};
+    bool seen=false;
     static LRESULT CALLBACK callback(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
 public:
     explicit View(Instrument*);
@@ -198,6 +211,10 @@ public:
     }
     tresult PLUGIN_API attached(void* parent,FIDString type) override;
     tresult PLUGIN_API removed() override;
+    tresult PLUGIN_API canResize() override {return kResultTrue;}
+    tresult PLUGIN_API onSize(ViewRect* rect) override;
+    tresult PLUGIN_API checkSizeConstraint(ViewRect* rect) override;
+    void poll();
 };
 
 class Instrument final : public SingleComponentEffect
@@ -210,6 +227,7 @@ class Instrument final : public SingleComponentEffect
 #endif
     std::shared_ptr<RenderSession> session=std::make_shared<RenderSession>(render,errorText);
     std::atomic<double> rate{48000.0};
+    friend class View;
 #ifdef RYNTHV_WITH_ARA
     bool editorIsOpen=false;
     std::string selectedSource() {
@@ -343,11 +361,11 @@ public:
 #else
         if(!lock||session->pcm.empty())return kResultOk;
         const auto& pcm=session->pcm;
-        const double duration=static_cast<double>(pcm.size())/48000.0;
+        const double duration=static_cast<double>(pcm.size()/2)/48000.0;
         const rynthv::daw::Region region{0.0,duration,0.0,duration};
         bool audible=rynthv::daw::mixRegion(region,pcm.data(),pcm.size(),48000.0,
             rate.load(),data.processContext->projectTimeSamples,data.numSamples,
-            bus.channelBuffers32,bus.numChannels);
+            bus.channelBuffers32,bus.numChannels,2);
         if(audible)bus.silenceFlags=0;
         return kResultOk;
 #endif
@@ -356,55 +374,33 @@ public:
         return name&&!std::strcmp(name,ViewType::kEditor)?new View(this):nullptr;
     }
     std::wstring message(){return session->message();}
-    void cancelRender(){session->cancel();}
-    void openEditor(HWND window){
-        try {
-            const auto path=session->snapshot().project;
-            if(path.empty()){session->setMessage(L"Select a project first.");return;}
-            auto exe=rendererPath().parent_path()/L"rynthv.exe";
-            if(!fs::is_regular_file(exe)){session->setMessage(L"RynthV editor not found. Open it from Start.");return;}
-            const auto args=quote(path);
-            auto result=ShellExecuteW(window,L"open",exe.c_str(),args.c_str(),exe.parent_path().c_str(),SW_SHOWNORMAL);
-            if(reinterpret_cast<INT_PTR>(result)<=32)session->setMessage(L"Cannot open RynthV editor.");
-        } catch(...) {session->setMessage(L"Cannot locate RynthV editor.");}
-    }
-    void chooseProject(HWND window) {
-        wchar_t path[32768]={};
-        OPENFILENAMEW ofn{};ofn.lStructSize=sizeof(ofn);ofn.hwndOwner=window;
-        ofn.lpstrFilter=L"RynthV / SVP projects\0*.rvp;*.svp\0\0";ofn.lpstrFile=path;ofn.nMaxFile=32768;
-        ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
-        if(GetOpenFileNameW(&ofn)){
-            Job next=session->snapshot();next.project=path;
+    fs::path ensureWorkspace(){return rynthv::daw::ensureWorkspace(*session);}
+    void launchEditor(rynthv::daw::EditorHost& host){
+        const auto root=ensureWorkspace();
+        auto next=session->snapshot();
+        auto exe=rendererPath().parent_path()/L"rynthv.exe";
+        if(!fs::is_regular_file(exe))throw std::runtime_error("Full editor missing. Install RynthV with NSIS.");
+        std::wstring cmd=quote(exe.wstring())+L" "+quote(L"--daw-session="+root.wstring());
 #ifdef RYNTHV_WITH_ARA
-            next.sourceId=selectedSource();
-            if(next.sourceId.empty()){session->setMessage(L"Select regions from one ARA audio source before opening a project.");return;}
+        cmd+=L" --daw-mode=ARA2";
+        if(next.sourceId.empty())next.sourceId=selectedSource();
 #endif
-            submit(std::move(next));markProjectDirty();
-        }
+        if(!fs::is_regular_file(root/L"project.rvp")&&!next.project.empty())
+            cmd+=L" "+quote(next.project);
+        host.start(exe,std::move(cmd),root);
     }
-    void chooseVoice(HWND window,bool folder) {
-        std::wstring voice;
-        if(folder) {
-            IFileOpenDialog* dialog=nullptr;
-            if(SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)))) {
-                DWORD options=0;dialog->GetOptions(&options);dialog->SetOptions(options|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM);
-                if(SUCCEEDED(dialog->Show(window))) {
-                    IShellItem* item=nullptr;
-                    if(SUCCEEDED(dialog->GetResult(&item))) {
-                        PWSTR p=nullptr;if(SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&p))){voice=p;CoTaskMemFree(p);}item->Release();
-                    }
-                }
-                dialog->Release();
-            }
-        } else {
-            wchar_t path[32768]={};OPENFILENAMEW ofn{};ofn.lStructSize=sizeof(ofn);ofn.hwndOwner=window;
-            ofn.lpstrFilter=L"Voice bank\0*.nofs\0\0";ofn.lpstrFile=path;ofn.nMaxFile=32768;
-            ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
-            if(GetOpenFileNameW(&ofn))voice=path;
-        }
-        if(!voice.empty()){auto next=session->snapshot();next.voice=voice;submit(std::move(next));markProjectDirty();}
+    void refreshWorkspace(){
+        auto next=session->snapshot();
+#ifdef RYNTHV_WITH_ARA
+        if(next.sourceId.empty())next.sourceId=selectedSource();
+        if(next.sourceId.empty()){session->setMessage(L"Select a single ARA source before rendering.");return;}
+#endif
+        next.project=(ensureWorkspace()/L"project.rvp").wstring();
+        next.voice.clear(); // full editor singer assignments are authoritative
+        submit(std::move(next));
+        markProjectDirty();
     }
-    void refresh(){submit(session->snapshot());}
+    std::vector<char> embeddedState(){return rynthv::daw::snapshot(*session,true);}
     void markProjectDirty(){
         setDirty(true);
 #ifdef RYNTHV_WITH_ARA
@@ -413,74 +409,128 @@ public:
 #endif
     }
     tresult PLUGIN_API getState(IBStream* stream) override {
-        if(!stream)return kResultFalse;Job copy=session->snapshot();
+        if(!stream)return kResultFalse;
+        try {
+        auto embedded=embeddedState();
+        Job copy=session->snapshot();
+        if(!embedded.empty())copy.project.clear();
         auto bytes=[&](void* p,int32 n){int32 written=0;return stream->write(p,n,&written)==kResultOk&&written==n;};
         auto write=[&](const std::wstring& s){
             uint32 n=static_cast<uint32>(s.size());if(n>maxPath)return false;
             return bytes(&n,4)&&(!n||bytes(const_cast<wchar_t*>(s.data()),n*2));
         };
-        uint32 magic=0x32564E52;
+        uint32 magic=0x33564E52;
         uint32 size=static_cast<uint32>(copy.sourceId.size());
+        uint32 payload=static_cast<uint32>(embedded.size());
         return size<=65536&&bytes(&magic,4)&&write(copy.project)&&write(copy.voice)&&bytes(&size,4)
-            &&(!size||bytes(copy.sourceId.data(),size))?kResultOk:kResultFalse;
+            &&(!size||bytes(copy.sourceId.data(),size))&&bytes(&payload,4)
+            &&(!payload||bytes(embedded.data(),payload))?kResultOk:kResultFalse;
+        } catch(...) {return kResultFalse;}
     }
     tresult PLUGIN_API setState(IBStream* stream) override {
         if(!stream)return kResultFalse;
+        try {
         auto read=[&](void* p,int32 n){int32 got=0;return stream->read(p,n,&got)==kResultOk&&got==n;};
         auto str=[&](std::wstring& s){uint32 n=0;if(!read(&n,4)||n>maxPath)return false;s.resize(n);
             return (!n||read(s.data(),n*2))&&s.find(L'\0')==std::wstring::npos;};
         uint32 magic=0;std::wstring project,voice;
-        if(!read(&magic,4)||(magic!=0x31564E52&&magic!=0x32564E52)||!str(project)||!str(voice))return kResultFalse;
+        if(!read(&magic,4)||(magic!=0x31564E52&&magic!=0x32564E52&&magic!=0x33564E52)||!str(project)||!str(voice))return kResultFalse;
         std::string source;
-        if(magic==0x32564E52) {
+        if(magic==0x32564E52||magic==0x33564E52) {
             uint32 size=0;if(!read(&size,4)||size>65536)return kResultFalse;
             source.resize(size);
             if(size&&!read(source.data(),size))return kResultFalse;
             if(source.find('\0')!=std::string::npos)return kResultFalse;
         }
+        std::vector<char> embedded;
+        if(magic==0x33564E52){
+            uint32 size=0;if(!read(&size,4)||size>rynthv::daw::MaxState)return kResultFalse;
+            embedded.resize(size);
+            std::uint32_t native=0;
+            if(size&&(!read(embedded.data(),size)||!rynthv::daw::validState(embedded,native)))return kResultFalse;
+        }
         // DAW projects may store relative paths; accept absolute paths only.
         if((!project.empty()&&!fs::path(project).is_absolute())||(!voice.empty()&&!fs::path(voice).is_absolute()))return kResultFalse;
 #ifdef RYNTHV_WITH_ARA
         // Empty role state must not erase a document's populated session.
-        if(project.empty())return kResultOk;
+        if(project.empty()&&embedded.empty())return kResultOk;
         if(source.empty()){session->setMessage(L"Legacy ARA state: select a source and reopen the project.");return kResultOk;}
         if(auto* doc=araExtension.getDocumentController<rynthv::ara::Controller>()){
             std::lock_guard<std::recursive_mutex> lock(doc->graph);
-            if(doc->archiveRestored)return kResultOk; // archive uses host-remapped source identity
+            // The full-document archive already restored the score and
+            // remapped source identity. Companion state is redundant.
+            if(doc->archiveRestored)return kResultOk;
         }
 #endif
-        submit(Job{std::move(project),std::move(voice),std::move(source),0},false);return kResultOk;
+        if(!embedded.empty()){
+            auto root=ensureWorkspace();
+            // Do not replace an actively edited project underneath the UI.
+            if(session->editorActive.load())return kResultFalse;
+            rynthv::daw::restoreState(root,embedded);
+            project=(root/L"project.rvp").wstring();
+        }
+        submit(Job{std::move(project),std::move(voice),std::move(source),0},!embedded.empty());return kResultOk;
+        } catch(...) {return kResultFalse;}
     }
 };
 
-View::View(Instrument* p):owner(p){owner->addRef();setRect(ViewRect(0,0,620,270));}
+View::View(Instrument* p):owner(p){owner->addRef();setRect(ViewRect(0,0,1200,780));}
 View::~View(){removed();owner->release();}
 tresult View::attached(void* parent,FIDString type) {
     if(panel||!parent||isPlatformTypeSupported(type)!=kResultTrue)return kResultFalse;
-    panel=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE,0,0,620,270,(HWND)parent,nullptr,nullptr,nullptr);
+    panel=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN,0,0,1200,780,(HWND)parent,nullptr,nullptr,nullptr);
     if(!panel)return kResultFalse;
     SetWindowSubclass(panel,callback,1,reinterpret_cast<DWORD_PTR>(this));
-    auto label=[&](const wchar_t* text,int x,int y,int w,int h){
-        return CreateWindowExW(0,L"STATIC",text,WS_CHILD|WS_VISIBLE,x,y,w,h,panel,nullptr,nullptr,nullptr);
-    };
-    auto button=[&](const wchar_t* text,int x,int y,int w,int id){
-        CreateWindowExW(0,L"BUTTON",text,WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,x,y,w,30,panel,(HMENU)(INT_PTR)id,nullptr,nullptr);
-    };
-    label(L"RynthV  |  Project instrument",16,16,520,24);
-    button(L"Open RVP / SVP",16,50,158,1);button(L"Voice file",184,50,104,2);
-    button(L"SV2 folder",298,50,104,3);button(L"Re-render",412,50,132,4);
-    button(L"Cancel render",16,91,148,5);
-    button(L"Open in RynthV",174,91,158,6);
-    status=label(owner->message().c_str(),16,136,588,84);
-    label(L"Timeline-synced cached vocals. Edit in RynthV, save, then Re-render.",16,232,588,32);
-    SetTimer(panel,1,300,nullptr);
+    status=CreateWindowExW(0,L"STATIC",L"Starting full RynthV editor...",WS_CHILD|WS_VISIBLE,18,18,740,50,panel,nullptr,nullptr,nullptr);
     const auto result=CPluginView::attached(parent,type);
+    if(result!=kResultOk){removed();return result;}
 #ifdef RYNTHV_WITH_ARA
-    if(result==kResultOk)owner->editorOpen(true);
+    owner->editorOpen(true);
 #endif
+    bool expected=false;
+    ownsEditor=owner->session->editorActive.compare_exchange_strong(expected,true);
+    if(ownsEditor){
+        try {owner->launchEditor(host);}
+        catch(const std::exception& error){SetWindowTextW(status,errorText(error.what()).c_str());owner->session->editorActive=false;ownsEditor=false;}
+    }else SetWindowTextW(status,L"The full editor is already open in another view of this document.");
+    SetTimer(panel,1,200,nullptr);
     return result;
 }
+void View::poll(){
+    if(!ownsEditor)return;
+    if(!host.poll(panel)){
+        host.close();owner->session->editorActive=false;ownsEditor=false;
+        if(status){ShowWindow(status,SW_SHOW);SetWindowTextW(status,L"Editor stopped. Close and reopen the plug-in view.");}
+        return;
+    }
+    if(host.attached()&&status)ShowWindow(status,SW_HIDE);
+    const auto root=owner->ensureWorkspace();
+    std::error_code ec;
+    const auto stamp=fs::last_write_time(root/L"host-state.bin",ec);
+    if(!ec&&(!seen||stamp!=observed)){
+        observed=stamp;seen=true;
+        owner->refreshWorkspace();
+    }
+}
+tresult View::checkSizeConstraint(ViewRect* rect){
+    if(!rect)return kInvalidArgument;
+    rect->right=rect->left+std::max<int32>(820,rect->getWidth());
+    rect->bottom=rect->top+std::max<int32>(560,rect->getHeight());
+    return kResultOk;
+}
+tresult View::onSize(ViewRect* rect){
+    if(!rect)return kInvalidArgument;
+    if(panel)SetWindowPos(panel,nullptr,0,0,rect->getWidth(),rect->getHeight(),SWP_NOZORDER|SWP_NOACTIVATE);
+    host.resize(panel);
+    return CPluginView::onSize(rect);
+}
 tresult View::removed() {
+    if(ownsEditor){
+        host.close();owner->session->editorActive=false;ownsEditor=false;
+        try{
+            if(fs::exists(owner->ensureWorkspace()/L"host-state.bin"))owner->refreshWorkspace();
+        }catch(...){}
+    }
 #ifdef RYNTHV_WITH_ARA
     if(panel)owner->editorOpen(false);
 #endif
@@ -489,12 +539,11 @@ tresult View::removed() {
 }
 LRESULT CALLBACK View::callback(HWND hwnd,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR ref) {
     auto* view=reinterpret_cast<View*>(ref);
-    if(message==WM_COMMAND&&HIWORD(w)==BN_CLICKED){
-        switch(LOWORD(w)){case 1:view->owner->chooseProject(hwnd);break;case 2:view->owner->chooseVoice(hwnd,false);break;
-        case 3:view->owner->chooseVoice(hwnd,true);break;case 4:view->owner->refresh();break;case 5:view->owner->cancelRender();break;case 6:view->owner->openEditor(hwnd);break;}
+    if(message==WM_TIMER){
+        try {view->poll();}catch(...) {}
         return 0;
     }
-    if(message==WM_TIMER&&view->status){SetWindowTextW(view->status,view->owner->message().c_str());return 0;}
+    if(message==WM_SIZE)view->host.resize(hwnd);
     return DefSubclassProc(hwnd,message,w,l);
 }
 }

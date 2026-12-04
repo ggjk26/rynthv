@@ -27,5 +27,11 @@ int main(){
     check(!mixRegion({2,1,0.5,1},pcm,8,4,4,0,4,invalid,1),"outside region rendered");
     check(!mixRegion({2,1,0.5,1},pcm,8,4,0,8,4,invalid,1),"invalid rate");
     check(silence==std::array<float,4>{},"silence altered");
+    const float stereo[]={1,-1,2,-2,3,-3,4,-4};
+    std::array<float,4> left{},right{};
+    float* outputs[]={left.data(),right.data()};
+    check(mixRegion({0,1,0,1},stereo,8,4,4,0,4,outputs,2,2),"stereo render failed");
+    check(left==std::array<float,4>{1,2,3,4},"left channel mapping");
+    check(right==std::array<float,4>{-1,-2,-3,-4},"right channel mapping");
     std::cout<<"Region timeline tests passed\n";
 }
