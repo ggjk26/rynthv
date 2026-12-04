@@ -74,9 +74,9 @@ impl VocalTranscription{
         // pitch or timing enters segmentation. The baseline wins all ties.
         for min_ms in [40,60,80,100,140]{
             for gap_ms in [0,10,20]{
-                for stabilize in [true,false]{
+                for (stabilize,adaptive) in [(true,false),(true,true),(false,false)]{
                     if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
-                    let settings=SegmentationSettings{min_ms,gap_ms,stabilize,adaptive:base.adaptive};
+                    let settings=SegmentationSettings{min_ms,gap_ms,stabilize,adaptive};
                     if settings==base{continue;}
                     let candidate=match self.resegment(settings,cancel){
                         Ok(c)=>c,
@@ -118,6 +118,22 @@ mod tests{
         assert_eq!(report.result.pitch_frames,result.pitch_frames);
         assert!(Arc::ptr_eq(report.result.analysis.as_ref().unwrap(),result.analysis.as_ref().unwrap()));
         assert_eq!(result.midi.tracks[0].notes.len(),1);
+    }
+    #[test]
+    fn calibration_can_select_acoustic_same_pitch_reattacks(){
+        let cancel=AtomicBool::new(false);
+        let mut onsets=vec![0.0;60];onsets[30]=0.92;
+        let result=super::super::from_f0_with_onsets(std::path::Path::new("test.wav"),vec![Some(440.0);60],0.6,None,Options::default(),&cancel,Some(&onsets)).unwrap();
+        let time=TimeAxis::default();
+        let notes=[(0.0,0.3),(0.3,0.6)].into_iter().map(|(a,b)|{
+            let onset=time.position_at(a);MidiNote{onset,duration:time.position_at(b)-onset,pitch:69,lyrics:None}
+        }).collect();
+        let reference=MidiFile{time,tracks:vec![MidiTrack{name:"ref".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes}],warnings:vec![]};
+        let report=result.calibrate(&reference,&cancel).unwrap();
+        assert!(report.best_settings.adaptive);
+        assert_eq!(report.best.matched,2);
+        assert!(report.best.onset_offset_f1>report.baseline.onset_offset_f1);
+        assert_eq!(report.result.pitch_frames,result.pitch_frames);
     }
     #[test]
     fn no_cache_and_cancel_are_rejected(){

@@ -244,6 +244,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if let Some(report)=&tool.calibration{
             ui.label(format!("{}: {} | {}: {}",t("有效候选","Evaluated candidates","評価候補"),report.evaluated,t("无有效音符","No usable notes","有効ノートなし"),report.rejected));
             ui.monospace(format!("Onset F1: {:.2}% → {:.2}%\nOnset+offset F1: {:.2}% → {:.2}%\nMinimum: {} → {} ms | Gap: {} → {} ms\nStable: {} → {}",report.baseline.onset_f1*100.0,report.best.onset_f1*100.0,report.baseline.onset_offset_f1*100.0,report.best.onset_offset_f1*100.0,report.baseline_settings.min_ms,report.best_settings.min_ms,report.baseline_settings.gap_ms,report.best_settings.gap_ms,report.baseline_settings.stabilize,report.best_settings.stabilize));
+            ui.label(format!("{}: {} → {}",t("自适应分割","Adaptive segmentation","適応分割"),report.baseline_settings.adaptive,report.best_settings.adaptive));
             ui.weak(t("仅对当前参考样本校准，不代表其他歌曲的准确率。","Tuned on this reference only; not a general accuracy estimate.","この参照にのみ校正。一般精度の保証ではありません。"));
             if ui.add_enabled(!busy,Button::new(t("应用最佳候选","Apply best candidate","最良候補を適用"))).clicked(){apply_calibration=true;}
         }

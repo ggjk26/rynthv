@@ -56,3 +56,41 @@ pub(crate) fn recordings(
     }
     Ok(mix)
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::model::{AudioClip,InstrumentalTrack,Track};
+    #[test]
+    fn failed_recording_no_longer_blocks_mix_and_keeps_project_clip(){
+        let path=std::env::temp_dir().join(format!("rynthv-missing-{}.wav",uuid::Uuid::new_v4()));
+        assert!(!path.exists());
+        let clip=AudioClip{path:path.clone(),onset_seconds:1.0,duration_seconds:2.0};
+        let mut project=Project::default();
+        let mut track=Track::new(1);
+        track.instrumental=Some(InstrumentalTrack{clip:Some(clip.clone())});
+        project.tracks.push(track);
+        let mut library=AudioLibrary::default();
+        let ctx=eframe::egui::Context::default();
+        let solo=BTreeSet::new();
+        library.reconcile(&project,&ctx);
+        // Before the worker's completion is polled, the clip is pending.
+        let loading=recordings(&project,&library,&solo).unwrap();
+        assert_eq!(loading.pending,vec![48_000..144_000]);
+        assert!(loading.unavailable.is_empty());
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(5);
+        while library.error(&path).is_none()&&std::time::Instant::now()<deadline{
+            library.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(library.error(&path).is_some());
+        let failed=recordings(&project,&library,&solo).unwrap();
+        assert!(failed.pending.is_empty());
+        assert!(failed.layers.is_empty());
+        assert_eq!(failed.unavailable.len(),1);
+        assert_eq!(failed.end,144_000);
+        assert_eq!(project.tracks[1].audio_clip(),Some(&clip));
+        library.retry(&path,&ctx);
+        assert_eq!(recordings(&project,&library,&solo).unwrap().pending,vec![48_000..144_000]);
+    }
+}

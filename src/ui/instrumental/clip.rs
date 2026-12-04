@@ -71,7 +71,7 @@ pub fn show(app: &mut App, ui: &mut Ui, body: Rect, track: &Track) {
     let error = app.synthesis.instrumentals.error(&clip.path);
     let asset = app.synthesis.instrumentals.asset(&clip.path);
     let title = if error.is_some() {
-        format!("{} · {}", clip.name(), lang.text("加载失败", "Load failed", "読み込み失敗"))
+        format!("{} · {}", clip.name(), lang.text("加载失败 · 已跳过", "Load failed · skipped", "読み込み失敗・除外"))
     } else if asset.is_none() {
         format!("{} · {}", clip.name(), lang.text("加载中…", "Loading…", "読み込み中…"))
     } else {
