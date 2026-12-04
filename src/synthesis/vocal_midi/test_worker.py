@@ -7,6 +7,7 @@ import unittest
 import zipfile
 from qwen import consonant_evidence, word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch, onset_evidence, track_pitch_candidates, pitch_lattice, decode_pitch_lattice, weak_decay_mask, lyric_support, harmonic_support
 from types import SimpleNamespace
+from tifa_bridge import validate_manifest
 from slicing import plan_slices, merge_labels
 from lyrics_match import assign_reference,stitch_reference
 
@@ -92,6 +93,16 @@ class WorkerTests(unittest.TestCase):
         self.assertAlmostEqual(result[2]["start"],10.15)
         with self.assertRaises(ValueError):
             stitch_reference(parts,assigned,{0:aligned[0],1:aligned[1][:1]},320000)
+
+    def test_tifa_manifest_keeps_silence_and_absolute_offsets(self):
+        parts=[dict(start=0,end=16000,text="go"),dict(start=16000,end=32000,text=""),dict(start=32000,end=48000,text="home")]
+        self.assertEqual(validate_manifest(parts,48000),parts)
+        with self.assertRaises(ValueError):
+            validate_manifest([parts[0],parts[2]],48000)
+        with self.assertRaises(ValueError):
+            validate_manifest(parts,48001)
+        with self.assertRaises(ValueError):
+            validate_manifest([dict(start=0,end=31*16000,text="go")],31*16000)
 
     def test_word_durations_include_rests(self):
         result = word_durations([{"start":0.2,"end":0.7},{"start":0.8,"end":1.2}], 1.5)

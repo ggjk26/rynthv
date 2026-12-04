@@ -145,6 +145,52 @@ def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", 
     pathlib.Path(output).write_text(json.dumps(labels,ensure_ascii=False,allow_nan=False),encoding="utf-8")
     print("Timed entries:",len(labels))
 
+def transcribe_for_tifa(asr,audio,output,device,language,min_sec,max_sec,pitch_cache="",reference_path=""):
+    """Text-only ASR: no Qwen ForcedAligner initialization or timestamps.
+    Nonoverlapping phrase cores are intentional because text-only ASR
+    cannot establish timestamp ownership in overlapping context."""
+    if language not in ("English","Chinese","Japanese"):
+        raise ValueError("TiFA requires explicit English, Chinese or Japanese")
+    if reference_path and language!="English":
+        raise ValueError("TiFA known-reference matching currently supports English only")
+    if not pathlib.Path(asr).is_dir():
+        raise FileNotFoundError(asr)
+    os.environ["HF_HUB_OFFLINE"]="1"
+    os.environ["TRANSFORMERS_OFFLINE"]="1"
+    import numpy as np
+    from qwen_asr import Qwen3ASRModel
+    from slicing import plan_slices
+    mono=read_mono_16k(audio)
+    voiced=None
+    if pitch_cache:
+        with np.load(pitch_cache,allow_pickle=False) as cache:
+            voiced=cache["hz"][:,0]>0
+    slices=plan_slices(mono,voiced,float(min_sec),float(max_sec))
+    torch,target,dtype=device_info(device)
+    model=Qwen3ASRModel.from_pretrained(asr,dtype=dtype,device_map=target,
+                                       max_inference_batch_size=1,max_new_tokens=512)
+    parts=[]
+    with torch.inference_mode():
+        for i,(a,b,reason) in enumerate(slices):
+            segment=mono[a:b]
+            text=""
+            if float(np.max(np.abs(segment)))>=1e-5:
+                print("Text-only ASR slice",i+1,"/",len(slices),reason,flush=True)
+                result=model.transcribe(audio=(segment,16000),language=language,return_time_stamps=False)[0]
+                text=str(result.text).strip()
+            parts.append(dict(start=a,end=b,text=text))
+    if reference_path:
+        from lyrics_match import assign_reference
+        reference=pathlib.Path(reference_path).read_text(encoding="utf-8")
+        assigned,anchors,edits=assign_reference(reference,[dict(text=p["text"],part=i) for i,p in enumerate(parts)],len(parts))
+        for i,p in enumerate(parts):p["text"]=assigned.get(i,"")
+        print("Reference anchors:",anchors,"| Token edits:",edits,flush=True)
+    from tifa_bridge import validate_manifest
+    validate_manifest(parts,len(mono))
+    data=json.dumps(parts,ensure_ascii=False,allow_nan=False).encode("utf-8")
+    if len(data)>4*1024*1024:raise ValueError("TiFA manifest exceeds 4 MiB")
+    pathlib.Path(output).write_bytes(data)
+
 def align_text(aligner, audio, transcript, output, device, language):
     if language == "auto":
         raise ValueError("Select the lyrics language for known-text alignment")
@@ -910,6 +956,14 @@ def main():
         transcribe(*args)
     elif action == "align_text":
         align_text(*args)
+    elif action == "transcribe_for_tifa":
+        transcribe_for_tifa(*args)
+    elif action == "tifa_probe":
+        from tifa_bridge import probe as tifa_probe
+        tifa_probe(*args)
+    elif action == "tifa_align":
+        from tifa_bridge import align as tifa_align
+        tifa_align(*args)
     elif action == "install_extra":
         install_extra(*args)
     elif action == "download_demucs":

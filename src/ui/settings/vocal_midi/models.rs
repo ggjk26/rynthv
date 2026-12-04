@@ -57,6 +57,23 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
         }
         ui.checkbox(&mut config.enabled,t("使用 Qwen 自动识别歌词","Automatically recognize lyrics with Qwen","Qwen で歌詞を自動認識"));
         ui.group(|ui|{
+            ui.strong(t("对齐后端（二选一）","Alignment backend (exclusive)","アラインメント（排他選択）"));
+            ui.radio_value(&mut config.aligner,"qwen".into(),"Qwen3-ForcedAligner-0.6B");
+            ui.radio_value(&mut config.aligner,"tifa".into(),"TiFA ONNX");
+            ui.weak(t("Qwen ASR 仍负责歌词识别；仅运行所选对齐器。","Qwen ASR recognizes lyrics; only the selected aligner runs.","Qwen ASR で歌詞認識し、選択したアライナーのみ実行。"));
+        });
+        if config.uses_tifa(){ui.group(|ui|{
+            ui.strong("TiFA ONNX");
+            ui.hyperlink_to("Vocal2Midi","https://github.com/Xiantaidu/Vocal2Midi");
+            ui.weak(t("选择已安装依赖的可信本地 Vocal2Midi 源码与完整 TiFA 模型包；独立 Python 环境。仅中英日，必须切片。","Use a trusted local Vocal2Midi checkout with dependencies and complete TiFA model bundle in a separate Python environment. Chinese/English/Japanese; slicing required.","信頼できるローカル Vocal2Midi と完全な TiFA モデル、独立 Python 環境を指定。中英日・分割必須。"));
+            for (label,path,folder) in [(t("TiFA Python…","TiFA Python…","TiFA Python…"),&mut config.tifa_python,false),(t("Vocal2Midi 源码…","Vocal2Midi checkout…","Vocal2Midi ソース…"),&mut config.tifa_root,true),(t("TiFA 模型目录…","TiFA model folder…","TiFA モデル…"),&mut config.tifa_model,true)]{
+                if ui.button(label).clicked(){let pick=if folder{rfd::FileDialog::new().pick_folder()}else{rfd::FileDialog::new().pick_file()};if let Some(p)=pick{*path=p;}}
+                ui.weak(path.display().to_string());
+            }
+            ComboBox::from_id_salt("tifa-device").selected_text(&config.tifa_device).show_ui(ui,|ui|{for (id,label) in [("cpu","CPU"),("cuda","CUDA"),("dml","DirectML")]{ui.selectable_value(&mut config.tifa_device,id.into(),label);}});
+            if ui.add_enabled(config.tifa_present(),Button::new(t("检测 TiFA 环境","Check TiFA environment","TiFA 環境確認"))).clicked(){manager.start(config,Action::TifaProbe,ui.ctx());}
+        });}
+        ui.group(|ui|{
             ui.strong(t("ASR 智能音频切片","ASR phrase slicing","ASR 音声分割"));
             ui.add_enabled_ui(config.enabled,|ui|{
                 let label=match config.slice_mode.as_str(){"smart"=>t("智能（RMVPE / 能量）","Smart (RMVPE / energy)","スマート（RMVPE / エネルギー）"),"energy"=>t("能量切片","Energy slicing","エネルギー分割"),_=>t("关闭（模型默认）","Off (model default)","無効（モデル既定）")};
@@ -73,7 +90,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
                     ui.add(Slider::new(&mut config.slice_max,config.slice_min..=30).suffix(" s").text(t("最大片段","Maximum core slice","最大コア区間")));
                 });
                 ui.weak(t("智能模式复用 RMVPE 有声掩码；关闭 RMVPE 时回退到能量切片。保留绝对时间轴、短片段和 250 ms 边界上下文。","Smart mode reuses the RMVPE voiced mask, falling back to energy without RMVPE. Preserves absolute time, short slices and 250 ms edge context.","スマート分割は RMVPE の有声マスクを再利用し、無効時はエネルギー分割。絶対時刻・短区間・250 ms の文脈を保持。"));
-                ui.add_enabled(config.slice_mode!="off",Checkbox::new(&mut config.sliced_reference,t("已知英语歌词：ASR 匹配后分片强制对齐（实验性）","Known English lyrics: match ASR then align slices (experimental)","既知の英語歌詞：ASR 照合後に区間アラインメント（実験的）")));
+                ui.add_enabled(!config.uses_tifa()&&config.slice_mode!="off",Checkbox::new(&mut config.sliced_reference,t("已知英语歌词：ASR 匹配后分片强制对齐（实验性）","Known English lyrics: match ASR then align slices (experimental)","既知の英語歌詞：ASR 照合後に区間アラインメント（実験的）")));
                 ui.weak(t("仅英语且启用切片时生效；需完整 ASR 与对齐器模型，匹配不明确则停止。","English and slicing only; requires ASR and aligner models. Ambiguous reference matching stops.","英語・分割有効時のみ。ASR とアライナーが必要。曖昧な照合は中止。"));
             });
         });
@@ -161,8 +178,10 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
         config.asr = config.selected();
         ui.radio_value(&mut config.asr,0,"Qwen3-ASR-1.7B");
         ui.radio_value(&mut config.asr,1,"Qwen3-ASR-0.6B");
-        if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("一键下载所选 ASR + 对齐器","Download selected ASR + aligner","ASR とアライナーを一括取得"))).clicked() { manager.start(config,Action::DownloadPair,ui.ctx()); }
+        let download_label=if config.uses_tifa(){t("下载所选 ASR（TiFA 使用本地模型）","Download selected ASR (local TiFA model)","ASR を取得（TiFA はローカル）")}else{t("一键下载所选 ASR + 对齐器","Download selected ASR + aligner","ASR とアライナーを一括取得")};
+        if ui.add_enabled(python_ok && !manager.busy(),Button::new(download_label)).clicked() { manager.start(config,Action::DownloadPair,ui.ctx()); }
         for (i,name) in MODELS.iter().enumerate() {
+            if i==2&&config.uses_tifa(){continue;}
             ui.group(|ui| {
                 ui.strong(*name);
                 let path = config.model(i);

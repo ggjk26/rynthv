@@ -27,6 +27,11 @@ pub struct Config {
     pub slice_min:u32,
     pub slice_max:u32,
     pub sliced_reference:bool,
+    pub aligner:String,
+    pub tifa_python:PathBuf,
+    pub tifa_root:PathBuf,
+    pub tifa_model:PathBuf,
+    pub tifa_device:String,
     pub rosvot: bool,
     pub rosvot_python: PathBuf,
     pub rosvot_root: PathBuf,
@@ -34,7 +39,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
+        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
     }
 }
 impl Config {
@@ -75,10 +80,15 @@ impl Config {
             && self.rosvot_config().python_path().is_ok()
     }
     pub fn rosvot_config(&self) -> Self { let mut c = self.clone(); c.python = self.rosvot_python.clone(); c }
-    pub fn uses_sliced_reference(&self)->bool{self.sliced_reference&&self.language=="English"&&matches!(self.slice_mode.as_str(),"smart"|"energy")}
+    pub fn uses_tifa(&self)->bool{self.aligner=="tifa"}
+    pub fn tifa_config(&self)->Self{let mut c=self.clone();c.python=self.tifa_python.clone();c}
+    pub fn tifa_present(&self)->bool{self.tifa_config().python_path().is_ok()&&self.tifa_root.is_absolute()&&self.tifa_root.join("inference/TiFA/aligner.py").is_file()&&self.tifa_model.is_absolute()&&["config.json","vocabulary.json","spectrogram.onnx","prepare.onnx","score.onnx","select.onnx","model.onnx"].iter().all(|x|self.tifa_model.join(x).metadata().is_ok_and(|m|m.is_file()&&m.len()>0))}
+    pub fn uses_sliced_reference(&self)->bool{!self.uses_tifa()&&self.sliced_reference&&self.language=="English"&&matches!(self.slice_mode.as_str(),"smart"|"energy")}
     pub fn pipeline_ready(&self, external_labels: bool, known_text: bool) -> bool {
-        (!known_text || (self.enabled && self.python_path().is_ok() && self.language != "auto" && self.model(2).is_ok_and(|p| model_files_present(&p)) && (!self.uses_sliced_reference() || self.ready())))
-            && (!self.enabled || external_labels || known_text || self.ready())
+        (if external_labels||!self.enabled{!known_text||external_labels}else if self.uses_tifa(){self.ready()&&(!known_text||self.language=="English")}else{
+            (!known_text || (self.python_path().is_ok() && self.language != "auto" && self.model(2).is_ok_and(|p| model_files_present(&p)) && (!self.uses_sliced_reference() || self.ready())))
+            && (known_text || self.ready())
+        })
             && (!self.separation || (self.python_path().is_ok() && self.demucs_present()))
             && (!self.mixed_vocals || self.python_path().is_ok())
             && (if self.rosvot { self.rosvot_present() } else { !self.rmvpe || (self.python_path().is_ok() && self.rmvpe_present()) })
@@ -91,7 +101,8 @@ impl Config {
         Ok(path)
     }
     pub fn ready(&self) -> bool {
-        self.python_path().is_ok() && [self.selected(), 2].into_iter().all(|i| self.model(i).is_ok_and(|p| model_files_present(&p)))
+        self.python_path().is_ok() && self.model(self.selected()).is_ok_and(|p|model_files_present(&p))
+            && if self.uses_tifa(){self.tifa_present()&&matches!(self.language.as_str(),"English"|"Chinese"|"Japanese")&&matches!(self.tifa_device.as_str(),"cpu"|"dml"|"cuda")}else{self.model(2).is_ok_and(|p|model_files_present(&p))}
     }
 }
 
@@ -110,7 +121,7 @@ pub fn model_files_present(path: &Path) -> bool {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Action { Probe, Install, Download(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, InstallRmvpe, DownloadRmvpe, RosvotSource, RosvotWeights, RosvotHelper, RosvotProbe }
+pub enum Action { TifaProbe, Probe, Install, Download(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, InstallRmvpe, DownloadRmvpe, RosvotSource, RosvotWeights, RosvotHelper, RosvotProbe }
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -137,6 +148,7 @@ fn run(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duratio
     fs::write(&script,include_bytes!("qwen.py")).map_err(|e|e.to_string())?;
     fs::write(scratch.0.join("slicing.py"),include_bytes!("slicing.py")).map_err(|e|e.to_string())?;
     fs::write(scratch.0.join("lyrics_match.py"),include_bytes!("lyrics_match.py")).map_err(|e|e.to_string())?;
+    fs::write(scratch.0.join("tifa_bridge.py"),include_bytes!("tifa_bridge.py")).map_err(|e|e.to_string())?;
     cmd.arg("-u").arg(&script).args(args)
         .env("PYTHONIOENCODING","utf-8").env_remove("PYTHONPATH").env_remove("PYTHONHOME")
         .stdin(Stdio::null()).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
@@ -173,10 +185,11 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
         Ok(message)
     };
     match action {
+        Action::TifaProbe => run(&config.tifa_config(),&[arg("tifa_probe"),config.tifa_root.as_os_str().to_owned(),config.tifa_model.as_os_str().to_owned(),arg(&config.tifa_device)],cancel,Duration::from_secs(600)),
         Action::Probe => run(config,&[arg("probe"),arg(&config.device)],cancel,Duration::from_secs(120)),
         Action::Install => run(config,&[arg("install")],cancel,Duration::from_secs(1800)),
         Action::Download(i) => download(i),
-        Action::DownloadPair => Ok(format!("{}\n{}",download(config.selected())?,download(2)?)),
+        Action::DownloadPair => if config.uses_tifa(){download(config.selected())}else{Ok(format!("{}\n{}",download(config.selected())?,download(2)?))},
         Action::ProbeExtra => run(config,&[arg("probe_extra")],cancel,Duration::from_secs(120)),
         Action::InstallDemucs => run(config,&[arg("install_extra"),arg("demucs")],cancel,Duration::from_secs(1800)),
         Action::InstallRmvpe => run(config,&[arg("install_extra"),arg("rmvpe")],cancel,Duration::from_secs(1800)),
@@ -191,7 +204,7 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
 
 pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, known_text: Option<&str>, options: super::Options, cancel: &AtomicBool) -> Result<super::VocalTranscription,String> {
     if !config.pipeline_ready(external_labels.is_some(),known_text.is_some()) { return Err("Configure and download the enabled models first.".into()); }
-    let grid=external_labels.filter(|p|super::textgrid::is_textgrid(p)).map(super::textgrid::load).transpose()?;
+    let mut grid=external_labels.filter(|p|super::textgrid::is_textgrid(p)).map(super::textgrid::load).transpose()?;
     let scratch = Scratch::new()?;
     let normalized=scratch.0.join("textgrid-labels.json");
     let external_labels=if let Some(grid)=&grid{
@@ -237,14 +250,35 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     // Smart slicing reuses the actual RMVPE voiced mask. Run ONNX once,
     // release the process, then ASR, then lyric-aware F0 finalization.
     let sliced_reference=known_text.is_some()&&external_labels.is_none()&&config.uses_sliced_reference();
-    let precompute=config.enabled&&(known_text.is_none()||sliced_reference)&&external_labels.is_none()
-        &&config.rmvpe&&!config.rosvot&&slice_mode=="smart";
+    let tifa=config.enabled&&external_labels.is_none()&&config.uses_tifa();
+    let precompute=config.enabled&&(known_text.is_none()||sliced_reference||tifa)&&external_labels.is_none()
+        &&config.rmvpe&&!config.rosvot&&(slice_mode=="smart"||(tifa&&slice_mode=="off"));
     let threshold=if config.rmvpe_threshold.is_finite(){config.rmvpe_threshold.clamp(0.01,0.99)}else{0.03};
     if precompute{
         run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),
             arg(&config.rmvpe_device),arg(&threshold.to_string()),arg(if config.mixed_vocals{"1"}else{"0"}),OsString::new(),pitch_cache.as_os_str().to_owned()],cancel,Duration::from_secs(3600))?;
     }
-    let labels = if sliced_reference {
+    let labels = if tifa {
+        // Separate processes ensure the ASR model is released before TiFA
+        // loads its five graphs. Never initialize Qwen ForcedAligner here.
+        let manifest=scratch.0.join("tifa-manifest.json");
+        let transcript=scratch.0.join("lyrics.txt");
+        let reference=if let Some(text)=known_text{
+            if config.language!="English"||text.trim().is_empty()||text.len()>65536{return Err("TiFA known-reference mode requires 1–65536 UTF-8 bytes of English lyrics".into());}
+            fs::write(&transcript,text).map_err(|e|e.to_string())?;
+            transcript.into_os_string()
+        }else{OsString::new()};
+        run(config,&[arg("transcribe_for_tifa"),config.model(config.selected())?.into_os_string(),source.as_os_str().to_owned(),manifest.as_os_str().to_owned(),arg(&config.device),arg(&config.language),arg(&slice_min.to_string()),arg(&slice_max.to_string()),if precompute{pitch_cache.as_os_str().to_owned()}else{OsString::new()},reference],cancel,Duration::from_secs(3600))?;
+        let aligned=scratch.0.join("tifa.TextGrid");
+        run(&config.tifa_config(),&[arg("tifa_align"),config.tifa_root.as_os_str().to_owned(),config.tifa_model.as_os_str().to_owned(),arg(&config.tifa_device),arg(&config.language),source.as_os_str().to_owned(),manifest.into_os_string(),aligned.as_os_str().to_owned()],cancel,Duration::from_secs(3600))?;
+        let parsed=super::textgrid::load(&aligned)?;
+        parsed.validate_duration(duration)?;
+        let data=serde_json::to_vec(&parsed.labels()).map_err(|e|e.to_string())?;
+        if data.len()>4*1024*1024{return Err("TiFA word labels exceed 4 MiB".into());}
+        fs::write(&output,data).map_err(|e|e.to_string())?;
+        grid=Some(parsed);
+        Some(output.as_path())
+    } else if sliced_reference {
         let text=known_text.ok_or("Missing reference lyrics")?;
         if text.trim().is_empty()||text.len()>65536{return Err("Known lyrics must contain 1–65536 UTF-8 bytes.".into());}
         let transcript=scratch.0.join("lyrics.txt");
