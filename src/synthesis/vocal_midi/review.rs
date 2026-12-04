@@ -1,7 +1,8 @@
 //! Local transcription review. Diagnostics describe observed pitch evidence,
 //! not a calibrated probability of correctness. Edits never change raw F0.
 use super::VocalTranscription;
-use crate::midi::MidiNote;
+use crate::midi::{MidiNote,MidiFile};
+use std::collections::{BTreeMap,BTreeSet,VecDeque};
 
 fn sustain(s:&str)->bool{matches!(s,"-"|"－"|"−"|"ー"|"ｰ")}
 const MIN_EDIT_SECONDS:f64=0.020;
@@ -35,6 +36,54 @@ pub struct RecoveryCandidate{
     pub end:f64,
     pub pitch:i32,
     pub lyric:Option<String>,
+}
+
+// History contains editable score state only. The original F0, source
+// evidence and model cache remain on the current transcription.
+const HISTORY_LIMIT:usize=12;
+struct Snapshot{
+    midi:MidiFile,
+    syllables:BTreeMap<i64,super::expression::Syllable>,
+    vowel_offsets:BTreeMap<i64,super::timing::VowelOffset>,
+    manual_pitch:BTreeSet<i64>,
+}
+impl Snapshot{
+    fn capture(r:&VocalTranscription)->Self{
+        Self{midi:r.midi.clone(),syllables:r.syllables.clone(),
+            vowel_offsets:r.vowel_offsets.clone(),manual_pitch:r.manual_pitch.clone()}
+    }
+    fn swap(mut self,r:&mut VocalTranscription)->Self{
+        std::mem::swap(&mut self.midi,&mut r.midi);
+        std::mem::swap(&mut self.syllables,&mut r.syllables);
+        std::mem::swap(&mut self.vowel_offsets,&mut r.vowel_offsets);
+        std::mem::swap(&mut self.manual_pitch,&mut r.manual_pitch);
+        self
+    }
+}
+#[derive(Default)]
+pub struct ReviewHistory{
+    undo:VecDeque<Snapshot>,
+    redo:VecDeque<Snapshot>,
+}
+impl ReviewHistory{
+    fn push(queue:&mut VecDeque<Snapshot>,snapshot:Snapshot){
+        if queue.len()>=HISTORY_LIMIT{queue.pop_front();}
+        queue.push_back(snapshot);
+    }
+    pub fn record(&mut self,previous:&VocalTranscription){
+        Self::push(&mut self.undo,Snapshot::capture(previous));
+        self.redo.clear();
+    }
+    pub fn undo_count(&self)->usize{self.undo.len()}
+    pub fn redo_count(&self)->usize{self.redo.len()}
+    pub fn undo(&mut self,r:&mut VocalTranscription)->bool{
+        let Some(previous)=self.undo.pop_back()else{return false;};
+        Self::push(&mut self.redo,previous.swap(r));true
+    }
+    pub fn redo(&mut self,r:&mut VocalTranscription)->bool{
+        let Some(next)=self.redo.pop_back()else{return false;};
+        Self::push(&mut self.undo,next.swap(r));true
+    }
 }
 
 impl VocalTranscription{
@@ -229,6 +278,28 @@ mod tests{
     fn sample()->VocalTranscription{
         let mut f=vec![Some(440.0);30];f.extend([None;10]);f.extend([Some(440.0);30]);
         from_f0_with_onsets(Path::new("review.wav"),f,0.7,None,Options::default(),&AtomicBool::new(false),None).unwrap()
+    }
+    #[test]
+    fn bounded_history_restores_structure_and_manual_curve_exclusions(){
+        let mut r=sample();let raw=r.pitch_frames.clone();
+        let mut h=ReviewHistory::default();
+        for i in 0..14{
+            let old=r.clone();let mut edit=r.note_correction(0).unwrap();
+            edit.pitch=70+i;
+            assert!(r.correct_note(0,&edit).unwrap());h.record(&old);
+        }
+        assert_eq!(h.undo_count(),12);
+        let old=r.clone();r.split_note(0,0.15).unwrap();h.record(&old);
+        assert_eq!(r.midi.tracks[0].notes.len(),3);
+        assert!(h.undo(&mut r));assert_eq!(r.midi.tracks[0].notes.len(),2);
+        assert!(h.redo(&mut r));assert_eq!(r.midi.tracks[0].notes.len(),3);
+        assert!(r.note_reviews()[1].manual_pitch);
+        assert!(h.undo(&mut r));
+        let old=r.clone();let mut edit=r.note_correction(0).unwrap();edit.pitch=68;
+        r.correct_note(0,&edit).unwrap();h.record(&old);
+        assert_eq!(h.redo_count(),0);
+        assert_eq!(r.pitch_frames,raw);
+        assert!(std::sync::Arc::ptr_eq(r.analysis.as_ref().unwrap(),old.analysis.as_ref().unwrap()));
     }
     #[test]
     fn correction_is_local_and_raw_pitch_is_preserved(){

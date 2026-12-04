@@ -14,6 +14,7 @@ pub struct Tool {
     known_text: String,
     options: Options,
     job: Option<(Receiver<Result<VocalTranscription,String>>, Arc<AtomicBool>)>,
+    local_job:bool,
     result: Option<VocalTranscription>,
     pitch_strength: Option<f32>,
     midi_literal_phones: bool,
@@ -46,7 +47,14 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         };
         if let Some(result) = result {
             tool.job = None;
+            let local=std::mem::take(&mut tool.local_job);
             match result {
+                Ok(file) if local=>{
+                    if let Some(old)=tool.result.replace(file){
+                        tool.review.record_external(&old,tool.result.as_ref().expect("local result installed"));
+                    }
+                    tool.evaluation=None;tool.calibration=None;tool.error=None;
+                },
                 Ok(file) => {let settings=file.segmentation_settings();tool.options.min_ms=settings.min_ms;tool.options.gap_ms=settings.gap_ms;tool.options.stabilize=settings.stabilize;tool.options.adaptive=settings.adaptive;tool.quick_settings=Some(settings);tool.result = Some(file);tool.review.reset();tool.evaluation=None;tool.estimated_timing=false;tool.calibration=None;},
                 Err(error) => tool.error = Some(error),
             }
@@ -144,7 +152,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     if let Some((_, cancel)) = &tool.job {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(t("正在识别歌词及音高…","Transcribing lyrics and pitch…","歌詞・音高解析中…"));
+            ui.label(if tool.local_job{t("正在局部重新分割…","Resegmenting selected range…","選択範囲を再分割中…")}else{t("正在识别歌词及音高…","Transcribing lyrics and pitch…","歌詞・音高解析中…")});
             if ui.button(t("取消","Cancel","キャンセル")).clicked() { cancel.store(true,Ordering::Relaxed); }
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
@@ -200,7 +208,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             ui.weak(t("原生 SV1 不支持此控制。FA 表示外部对齐的匹配边界；~ 表示清擦音后的估计元音起点。未匹配音素不覆盖。","Native SV1 rejects this control. FA means matched external alignment; ~ means estimated vowel onset after an unvoiced fricative. Unmatched phones are not overridden.","ネイティブ SV1 非対応。FA は外部照合境界、~ は摩擦音後の母音推定。未照合音素は上書きしません。"));
         }
         if result.has_syllables(){ui.checkbox(&mut tool.midi_literal_phones,t("MIDI 歌词使用显式音素（兼容旧方式）","Use literal phoneme lyrics in MIDI (legacy)","MIDI 歌詞に音素表記を使用（旧方式）"));}
-        if ui.add_enabled(app.midi_import.is_none(),Button::new(t("导入当前工程：音符、歌词与音高曲线","Import notes, lyrics and pitch curves","ノート・歌詞・音高曲線をインポート"))).clicked(){native_import=Some((result.clone(),*strength,tool.estimated_timing));}
+        if ui.add_enabled(!busy&&app.midi_import.is_none(),Button::new(t("导入当前工程：音符、歌词与音高曲线","Import notes, lyrics and pitch curves","ノート・歌詞・音高曲線をインポート"))).clicked(){native_import=Some((result.clone(),*strength,tool.estimated_timing));}
         ui.separator();
         if result.can_resegment(){
             ui.label(t("快速重新分割（复用模型结果）","Quick resegmentation (reuse model output)","高速再分割（モデル結果を再利用）"));
@@ -217,7 +225,21 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                 ui.add(Slider::new(&mut settings.gap_ms,0..=40).step_by(10.0).suffix(" ms").text(t("最大桥接","Max gap bridge","最大補間")));
                 ui.checkbox(&mut settings.stabilize,t("稳定分割","Stable segmentation","安定分割"));
                 ui.checkbox(&mut settings.adaptive,t("局部自适应分割","Local adaptive segmentation","局所適応分割"));
-                if ui.button(t("重新分割","Resegment","再分割")).clicked(){
+                let (start,end)=tool.review.local_range();
+                ui.label(format!("{}: {start:.3}–{end:.3}s",t("局部范围","Local range","局所範囲")));
+                if ui.add_enabled(start.is_finite()&&end.is_finite()&&end-start>=0.05,Button::new(t("仅重新分割选定范围","Resegment selected range only","選択範囲のみ再分割"))).clicked(){
+                    let source=result.clone();let settings=*settings;
+                    let(tx,rx)=mpsc::channel();let cancel=Arc::new(AtomicBool::new(false));let worker_cancel=cancel.clone();let ctx=ui.ctx().clone();
+                    match std::thread::Builder::new().name("vocal-local-resegment".into()).spawn(move||{
+                        let r=source.resegment_range(start,end,settings,&worker_cancel);
+                        let r=if worker_cancel.load(Ordering::Relaxed){Err("Cancelled".into())}else{r};
+                        let _=tx.send(r);ctx.request_repaint();
+                    }){
+                        Ok(_)=>{tool.job=Some((rx,cancel));tool.local_job=true;tool.error=None;tool.calibration=None;},
+                        Err(e)=>tool.error=Some(e.to_string()),
+                    }
+                }
+                if ui.add_enabled(tool.job.is_none(),Button::new(t("全曲重新分割","Resegment whole song","全曲再分割"))).clicked(){
                     let source=result.clone();let settings=*settings;
                     let (tx,rx)=mpsc::channel();let cancel=Arc::new(AtomicBool::new(false));let worker_cancel=cancel.clone();let ctx=ui.ctx().clone();
                     match std::thread::Builder::new().name("vocal-resegment".into()).spawn(move||{let r=source.resegment(settings,&worker_cancel);let r=if worker_cancel.load(Ordering::Relaxed){Err("Cancelled".into())}else{r};let _=tx.send(r);ctx.request_repaint();}){
@@ -232,7 +254,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if ui.add_enabled(!busy,Button::new(t("选择参考 MIDI…","Select reference MIDI…","参照 MIDI を選択…"))).clicked(){tool.reference_midi=rfd::FileDialog::new().add_filter("MIDI",&["mid","midi"]).pick_file();tool.calibration=None;tool.evaluation=None;}
         if let Some(path)=&tool.reference_midi{
             ui.weak(path.display().to_string());
-            if ui.add_enabled(!busy&&!model_busy&&result.can_resegment(),Button::new(t("自动校准分割参数","Calibrate segmentation","分割パラメータを校正"))).clicked(){
+            if ui.add_enabled(!busy&&!model_busy&&tool.job.is_none()&&result.can_resegment(),Button::new(t("自动校准分割参数","Calibrate segmentation","分割パラメータを校正"))).clicked(){
                 let source=result.clone();let path=path.clone();let (tx,rx)=mpsc::channel();
                 let cancel=Arc::new(AtomicBool::new(false));let worker_cancel=cancel.clone();let ctx=ui.ctx().clone();
                 match std::thread::Builder::new().name("vocal-calibration".into()).spawn(move||{
@@ -256,7 +278,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             ui.monospace(format!("Onset F1: {:.2}% → {:.2}%\nOnset+offset F1: {:.2}% → {:.2}%\nMinimum: {} → {} ms | Gap: {} → {} ms\nStable: {} → {}",report.baseline.onset_f1*100.0,report.best.onset_f1*100.0,report.baseline.onset_offset_f1*100.0,report.best.onset_offset_f1*100.0,report.baseline_settings.min_ms,report.best_settings.min_ms,report.baseline_settings.gap_ms,report.best_settings.gap_ms,report.baseline_settings.stabilize,report.best_settings.stabilize));
             ui.label(format!("{}: {} → {}",t("自适应分割","Adaptive segmentation","適応分割"),report.baseline_settings.adaptive,report.best_settings.adaptive));
             ui.weak(t("仅对当前参考样本校准，不代表其他歌曲的准确率。","Tuned on this reference only; not a general accuracy estimate.","この参照にのみ校正。一般精度の保証ではありません。"));
-            if ui.add_enabled(!busy,Button::new(t("应用最佳候选","Apply best candidate","最良候補を適用"))).clicked(){apply_calibration=true;}
+            if ui.add_enabled(!busy&&tool.job.is_none(),Button::new(t("应用最佳候选","Apply best candidate","最良候補を適用"))).clicked(){apply_calibration=true;}
         }
         if ui.button(t("选择参考 F0 CSV…","Select reference F0 CSV…","参照 F0 CSV を選択…")).clicked(){tool.reference_f0=rfd::FileDialog::new().add_filter("CSV",&["csv"]).pick_file();}
         if let Some(path)=&tool.reference_f0{
@@ -284,7 +306,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                 }
             }
         }
-        if ui.add_enabled(app.midi_import.is_none(),Button::new(t("仅导入 MIDI 音符","Import MIDI notes only","MIDI ノートのみ追加"))).clicked() {
+        if ui.add_enabled(!busy&&tool.job.is_none()&&app.midi_import.is_none(),Button::new(t("仅导入 MIDI 音符","Import MIDI notes only","MIDI ノートのみ追加"))).clicked() {
             let file = vocal_midi::at_project_time(&result.midi_for_export(tool.midi_literal_phones),&app.editor.project.time);
             import = Some(MidiImport { path: tool.audio.clone().unwrap_or_default(), mode: MidiImportMode::Tracks, phase: MidiImportPhase::Ready { file, selected:vec![true] }, validation_error: None });
         }

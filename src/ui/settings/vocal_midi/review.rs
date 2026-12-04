@@ -1,4 +1,4 @@
-use crate::{synthesis::vocal_midi::{VocalTranscription,NoteCorrection,NoteReview,RecoveryCandidate},ui::settings::UiLanguage};
+use crate::{synthesis::vocal_midi::{VocalTranscription,NoteCorrection,NoteReview,RecoveryCandidate,ReviewHistory},ui::settings::UiLanguage};
 use eframe::egui::*;
 
 #[derive(Default)]
@@ -8,16 +8,25 @@ pub(super) struct Review{
     draft:Option<NoteCorrection>,
     flagged_only:bool,
     zoom:f32,
-    undo:Option<VocalTranscription>,
+    history:ReviewHistory,
+    range_start:f64,
+    range_end:f64,
     recovery:Vec<RecoveryCandidate>,
     recover_index:usize,
     split_at:f64,
 }
 impl Review{
     pub fn reset(&mut self){*self=Self::default();}
+    pub fn local_range(&self)->(f64,f64){(self.range_start,self.range_end)}
+    pub fn record_external(&mut self,old:&VocalTranscription,result:&VocalTranscription){
+        self.history.record(old);self.refresh(result);
+        let nearest=result.midi.tracks.first().and_then(|t|t.notes.iter().enumerate().find(|(i,_)|result.note_correction(*i).is_some_and(|n|n.end>self.range_start)).map(|(i,_)|i));
+        if let Some(i)=nearest{self.select(result,i);}else{self.selected=None;self.draft=None;}
+    }
+    fn refresh(&mut self,result:&VocalTranscription){self.rows=result.note_reviews();self.recovery=result.recovery_candidates();self.recover_index=self.recover_index.min(self.recovery.len().saturating_sub(1));}
     fn select(&mut self,result:&VocalTranscription,index:usize){
         self.selected=Some(index);self.draft=result.note_correction(index);
-        if let Some(d)=&self.draft{self.split_at=(d.start+d.end)*0.5;}
+        if let Some(d)=&self.draft{self.split_at=(d.start+d.end)*0.5;self.range_start=d.start;self.range_end=d.end;}
     }
     pub fn show(&mut self,result:&mut VocalTranscription,ui:&mut Ui,lang:UiLanguage,enabled:bool)->Result<bool,String>{
         let t=|zh:&'static str,en:&'static str,ja:&'static str|lang.text(zh,en,ja);
@@ -44,7 +53,8 @@ impl Review{
                 if let Some(i)=self.rows.iter().enumerate().filter(|(_,r)|r.needs_review()).map(|(i,_)|i).find(|&i|self.selected.is_none_or(|s|i>s))
                     .or_else(||self.rows.iter().position(NoteReview::needs_review)){self.select(result,i);}
             }
-            if ui.add_enabled(enabled&&self.undo.is_some(),Button::new(t("撤销上次修正","Undo last correction","直前の修正を戻す"))).clicked(){action=2;}
+            if ui.add_enabled(enabled&&self.history.undo_count()>0,Button::new(format!("{} ({})",t("撤销","Undo","元に戻す"),self.history.undo_count()))).clicked(){action=2;}
+            if ui.add_enabled(enabled&&self.history.redo_count()>0,Button::new(format!("{} ({})",t("重做","Redo","やり直す"),self.history.redo_count()))).clicked(){action=7;}
         });
         if !self.recovery.is_empty(){
             ui.separator();
@@ -87,15 +97,32 @@ impl Review{
             }
             ui.weak(t("音高手动修正后该音符不再导入原始 F0 曲线。修改会清除该音符旧音素边界；重新分割会覆盖手动修正。","Corrected pitches omit raw F0 curves on that note. Edits clear its previous phone boundaries; resegmentation replaces manual edits.","手動音高修正ノートは元 F0 曲線を除外。旧音素境界を消去し、再分割で手動修正を置換します。"));
         }
+        if result.can_resegment(){
+            ui.separator();
+            ui.label(t("局部重新分割范围","Local resegmentation range","局所再分割範囲"));
+            ui.add_enabled_ui(enabled,|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    ui.label(t("起点","Start","開始"));ui.add(DragValue::new(&mut self.range_start).speed(0.01).fixed_decimals(3).suffix(" s"));
+                    ui.label(t("终点","End","終了"));ui.add(DragValue::new(&mut self.range_end).speed(0.01).fixed_decimals(3).suffix(" s"));
+                });
+                if ui.button(t("使用当前音符范围","Use selected note range","選択ノート範囲を使用")).clicked(){
+                    if let Some(n)=self.selected.and_then(|i|result.note_correction(i)){self.range_start=n.start;self.range_end=n.end;}
+                }
+            });
+            ui.weak(t("在下方快速重新分割中应用局部范围。建议边界放在休止区，范围内手动修改将被替换，范围外不变。","Apply this range in Quick resegmentation below. Prefer rest boundaries; edits inside are replaced, outside preserved.","下の高速再分割から適用。休符を境界に推奨。範囲内のみ置換。"));
+        }
         match action{
             1=>{
                 let (Some(i),Some(draft))=(self.selected,self.draft.as_ref())else{return Ok(false);};
                 let old=result.clone();
                 if result.correct_note(i,draft)?{
-                    self.undo=Some(old);self.rows=result.note_reviews();self.recovery=result.recovery_candidates();self.select(result,i);return Ok(true);
+                    self.history.record(&old);self.refresh(result);self.select(result,i);return Ok(true);
                 }
             }
-            2=>if let Some(old)=self.undo.take(){*result=old;self.rows=result.note_reviews();self.recovery=result.recovery_candidates();if let Some(i)=self.selected{if self.rows.is_empty(){self.selected=None;self.draft=None;}else{self.select(result,i.min(self.rows.len()-1));}}return Ok(true);},
+            2|7=>{
+                let changed=if action==2{self.history.undo(result)}else{self.history.redo(result)};
+                if changed{self.refresh(result);if let Some(i)=self.selected{if self.rows.is_empty(){self.selected=None;self.draft=None;}else{self.select(result,i.min(self.rows.len()-1));}}return Ok(true);}
+            },
             3=>if let Some(i)=self.selected{self.select(result,i);},
             4|5|6=>{
                 let old=result.clone();
@@ -104,7 +131,7 @@ impl Review{
                     5=>result.merge_next(self.selected.ok_or("Select a note")?)?,
                     _=>result.recover_note(self.recovery.get(self.recover_index).ok_or("Select a recovery candidate")?)?,
                 };
-                self.undo=Some(old);self.rows=result.note_reviews();self.recovery=result.recovery_candidates();self.select(result,index);return Ok(true);
+                self.history.record(&old);self.refresh(result);self.select(result,index);return Ok(true);
             },
             _=>{}
         }

@@ -54,6 +54,69 @@ impl VocalTranscription{
         out.midi.warnings.extend(self.midi.warnings.iter().filter(|s|s.starts_with("Mixed-vocal conditioning")).cloned());
         Ok(out)
     }
+    /// Recompute from cached full-song evidence (retaining context), then
+    /// replace only complete notes inside the requested interval. This is
+    /// local score replacement, not a new ASR/RMVPE inference.
+    pub fn resegment_range(&self,start:f64,end:f64,settings:SegmentationSettings,cancel:&AtomicBool)->Result<Self,String>{
+        let cache=self.analysis.as_ref().ok_or("No reusable analysis data; transcribe again")?;
+        if !start.is_finite()||!end.is_finite()||start<0.0||end>cache.duration+1e-7||end-start<0.05{
+            return Err("Local range must be at least 50 ms and within the source audio".into());
+        }
+        let end=end.min(cache.duration);
+        let original=self.range_indices(start,end)?;
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+        let candidate=self.resegment(settings,cancel)?;
+        let replacement=candidate.range_indices(start,end)?;
+        if replacement.is_empty(){
+            return Err("No supported notes in this candidate range; choose different parameters or a wider range".into());
+        }
+        let mut out=self.clone();
+        let old_notes=&self.midi.tracks[0].notes;
+        let new_notes=&candidate.midi.tracks[0].notes;
+        // Verify exact tick geometry at both seams, not merely the
+        // floating-point tolerance used for selecting interval boundaries.
+        if original.start.checked_sub(1).is_some_and(|i|old_notes[i].onset+old_notes[i].duration>new_notes[replacement.start].onset)
+            ||old_notes.get(original.end).is_some_and(|n|{
+                let last=&new_notes[replacement.end-1];last.onset+last.duration>n.onset
+            }){
+            return Err("Local result overlaps a protected neighboring note; expand the range to rests".into());
+        }
+        for n in &old_notes[original.clone()]{
+            out.syllables.remove(&n.onset);
+            out.vowel_offsets.remove(&n.onset);
+            out.manual_pitch.remove(&n.onset);
+        }
+        for n in &new_notes[replacement.clone()]{
+            if let Some(v)=candidate.vowel_offsets.get(&n.onset){out.vowel_offsets.insert(n.onset,v.clone());}
+        }
+        let old_count=original.len();let new_count=replacement.len();
+        out.midi.tracks[0].notes.splice(original,new_notes[replacement].iter().cloned());
+        out.midi.warnings.retain(|w|!w.starts_with("Local resegmentation:"));
+        out.midi.warnings.push(format!("Local resegmentation: {start:.3}–{end:.3}s, {old_count} → {new_count} notes; other notes preserved. Earlier whole-song diagnostics describe initial segmentation."));
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+        Ok(out)
+    }
+    fn range_indices(&self,start:f64,end:f64)->Result<std::ops::Range<usize>,String>{
+        let time=&self.midi.time;
+        let notes=&self.midi.tracks.first().ok_or("Missing vocal track")?.notes;
+        let a=|n:&crate::midi::MidiNote|time.seconds_at(n.onset)-time.start_time_seconds;
+        let b=|n:&crate::midi::MidiNote|time.seconds_at(n.onset+n.duration)-time.start_time_seconds;
+        let first=notes.partition_point(|n|b(n)<=start+1e-7);
+        let last=notes.partition_point(|n|a(n)<end-1e-7);
+        if first>last||notes.get(first).is_some_and(|n|first<last&&a(n)<start-1e-7)
+            ||last.checked_sub(1).is_some_and(|i|i>=first&&b(&notes[i])>end+1e-7){
+            return Err("A note crosses the selected range boundary; expand to complete notes or rests".into());
+        }
+        let sustain=|n:&crate::midi::MidiNote|n.lyrics.as_deref().is_some_and(|s|matches!(s.trim(),"-"|"－"|"−"|"ー"|"ｰ"));
+        // Never replace part of an explicit syllable group, nor a phrase
+        // whose continuation may inherit a vowel across either splice.
+        if notes[first..last].iter().any(|n|self.syllables.contains_key(&n.onset))
+            ||(first<last&&notes.get(first).is_some_and(sustain))
+            ||notes.get(last).is_some_and(sustain){
+            return Err("Range touches an explicit syllable or continuation boundary; select a complete simple phrase or edit in the project".into());
+        }
+        Ok(first..last)
+    }
     pub fn calibrate(&self,reference:&MidiFile,cancel:&AtomicBool)->Result<CalibrationReport,String>{
         let cache=self.analysis.as_ref().ok_or("No reusable analysis data")?;
         let mut tracks=reference.tracks.iter().filter(|t|!t.notes.is_empty());
@@ -134,6 +197,29 @@ mod tests{
         assert_eq!(report.best.matched,2);
         assert!(report.best.onset_offset_f1>report.baseline.onset_offset_f1);
         assert_eq!(report.result.pitch_frames,result.pitch_frames);
+    }
+    #[test]
+    fn local_resegmentation_recovers_short_note_and_preserves_other_edits(){
+        let cancel=AtomicBool::new(false);
+        let mut hz=vec![Some(440.0);30];hz.extend([None;10]);hz.extend([Some(523.2511);6]);hz.extend([None;10]);hz.extend([Some(440.0);30]);
+        let mut original=super::super::from_f0_with_onsets(std::path::Path::new("local.wav"),hz,0.86,None,Options::default(),&cancel,None).unwrap();
+        assert_eq!(original.midi.tracks[0].notes.len(),2);
+        let mut edit=original.note_correction(0).unwrap();edit.pitch=71;edit.lyric="keep".into();
+        original.correct_note(0,&edit).unwrap();
+        let settings=SegmentationSettings{min_ms:40,gap_ms:0,stabilize:true,adaptive:false};
+        let revised=original.resegment_range(0.35,0.54,settings,&cancel).unwrap();
+        assert_eq!(revised.midi.tracks[0].notes.len(),3);
+        assert_eq!(revised.midi.tracks[0].notes[0].pitch,71);
+        assert_eq!(revised.midi.tracks[0].notes[0].lyrics.as_deref(),Some("keep"));
+        assert!(revised.note_reviews()[0].manual_pitch);
+        assert_eq!(revised.midi.tracks[0].notes[1].pitch,72);
+        assert_eq!(revised.midi.tracks[0].notes[2].onset,original.midi.tracks[0].notes[1].onset);
+        assert_eq!(revised.pitch_frames,original.pitch_frames);
+        assert_eq!(revised.segmentation_settings(),original.segmentation_settings());
+        assert!(original.resegment_range(0.1,0.25,settings,&cancel).is_err());
+        assert!(original.resegment_range(0.35,0.54,settings,&AtomicBool::new(true)).is_err());
+        original.split_note(0,0.15).unwrap();
+        assert!(original.resegment_range(0.15,0.30,settings,&cancel).is_err());
     }
     #[test]
     fn no_cache_and_cancel_are_rejected(){
