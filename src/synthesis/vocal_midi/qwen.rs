@@ -26,6 +26,7 @@ pub struct Config {
     pub slice_mode:String,
     pub slice_min:u32,
     pub slice_max:u32,
+    pub sliced_reference:bool,
     pub rosvot: bool,
     pub rosvot_python: PathBuf,
     pub rosvot_root: PathBuf,
@@ -33,7 +34,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
+        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
     }
 }
 impl Config {
@@ -74,8 +75,9 @@ impl Config {
             && self.rosvot_config().python_path().is_ok()
     }
     pub fn rosvot_config(&self) -> Self { let mut c = self.clone(); c.python = self.rosvot_python.clone(); c }
+    pub fn uses_sliced_reference(&self)->bool{self.sliced_reference&&self.language=="English"&&matches!(self.slice_mode.as_str(),"smart"|"energy")}
     pub fn pipeline_ready(&self, external_labels: bool, known_text: bool) -> bool {
-        (!known_text || (self.enabled && self.python_path().is_ok() && self.language != "auto" && self.model(2).is_ok_and(|p| model_files_present(&p))))
+        (!known_text || (self.enabled && self.python_path().is_ok() && self.language != "auto" && self.model(2).is_ok_and(|p| model_files_present(&p)) && (!self.uses_sliced_reference() || self.ready())))
             && (!self.enabled || external_labels || known_text || self.ready())
             && (!self.separation || (self.python_path().is_ok() && self.demucs_present()))
             && (!self.mixed_vocals || self.python_path().is_ok())
@@ -134,6 +136,7 @@ fn run(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duratio
     let script=scratch.0.join("qwen.py");
     fs::write(&script,include_bytes!("qwen.py")).map_err(|e|e.to_string())?;
     fs::write(scratch.0.join("slicing.py"),include_bytes!("slicing.py")).map_err(|e|e.to_string())?;
+    fs::write(scratch.0.join("lyrics_match.py"),include_bytes!("lyrics_match.py")).map_err(|e|e.to_string())?;
     cmd.arg("-u").arg(&script).args(args)
         .env("PYTHONIOENCODING","utf-8").env_remove("PYTHONPATH").env_remove("PYTHONHOME")
         .stdin(Stdio::null()).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
@@ -223,14 +226,22 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     let slice_max=config.slice_max.clamp(slice_min,30);
     // Smart slicing reuses the actual RMVPE voiced mask. Run ONNX once,
     // release the process, then ASR, then lyric-aware F0 finalization.
-    let precompute=config.enabled&&known_text.is_none()&&external_labels.is_none()
+    let sliced_reference=known_text.is_some()&&external_labels.is_none()&&config.uses_sliced_reference();
+    let precompute=config.enabled&&(known_text.is_none()||sliced_reference)&&external_labels.is_none()
         &&config.rmvpe&&!config.rosvot&&slice_mode=="smart";
     let threshold=if config.rmvpe_threshold.is_finite(){config.rmvpe_threshold.clamp(0.01,0.99)}else{0.03};
     if precompute{
         run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),
             arg(&config.rmvpe_device),arg(&threshold.to_string()),arg(if config.mixed_vocals{"1"}else{"0"}),OsString::new(),pitch_cache.as_os_str().to_owned()],cancel,Duration::from_secs(3600))?;
     }
-    let labels = if let Some(text)=known_text.filter(|_|external_labels.is_none()) {
+    let labels = if sliced_reference {
+        let text=known_text.ok_or("Missing reference lyrics")?;
+        if text.trim().is_empty()||text.len()>65536{return Err("Known lyrics must contain 1–65536 UTF-8 bytes.".into());}
+        let transcript=scratch.0.join("lyrics.txt");
+        fs::write(&transcript,text).map_err(|e|e.to_string())?;
+        run(config,&[arg("transcribe"),config.model(config.selected())?.into_os_string(),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language),arg(slice_mode),arg(&slice_min.to_string()),arg(&slice_max.to_string()),if precompute{pitch_cache.as_os_str().to_owned()}else{OsString::new()},transcript.into_os_string()],cancel,Duration::from_secs(3600))?;
+        Some(output.as_path())
+    } else if let Some(text)=known_text.filter(|_|external_labels.is_none()) {
         if duration>280.0 {return Err("Known-lyrics alignment supports up to 280 seconds; split longer recordings.".into());}
         if text.trim().is_empty() || text.len()>65536 {return Err("Known lyrics must contain 1–65536 UTF-8 bytes.".into());}
         let transcript=scratch.0.join("lyrics.txt");

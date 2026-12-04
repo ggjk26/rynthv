@@ -71,37 +71,123 @@ def plan_slices(mono, voiced=None, min_sec=8, max_sec=22):
     return slices
 
 
-def merge_labels(parts, total_samples, rate=16000):
-    """parts: (core start, core end, context start, context end, local labels).
-    A timestamp is owned by the core containing its center. Adjacent chunks
-    can repeat a boundary token; merge only matching, overlapping tokens
-    from different chunks, not legitimate consecutive repeated lyrics.
-    """
+def normalized(s):
+    return unicodedata.normalize("NFKC",s).casefold().replace("’","'").strip()
+
+
+def absolute_labels(parts,total_samples,rate=16000):
     duration=total_samples/rate
-    candidates=[]
+    groups=[]
     for idx,(a,b,left,right,labels) in enumerate(parts):
+        if not 0<=left<=a<b<=right<=total_samples:
+            raise ValueError("Invalid slice coordinates")
+        group=[]
         for label in labels:
-            start=max(left/rate,min(right/rate,left/rate+float(label["start"])))
-            end=max(start,min(right/rate,left/rate+float(label["end"])))
-            center=(start+end)*.5
-            if end<=start or not (a/rate<=center<b/rate or (b==total_samples and center==duration)):
+            t0,t1=float(label["start"]),float(label["end"])
+            if not math.isfinite(t0) or not math.isfinite(t1):
                 continue
+            start=max(left/rate,min(right/rate,left/rate+t0))
+            end=max(start,min(right/rate,left/rate+t1))
             word=str(label["text"]).strip()
-            if word:
-                candidates.append(dict(start=start,end=end,text=word,part=idx))
-    candidates.sort(key=lambda x:(x["start"],x["end"],x["part"]))
+            if end<=start or not word:
+                continue
+            center=(start+end)*.5
+            group.append(dict(start=start,end=end,text=word,part=idx,
+                              owned=a/rate<=center<b/rate or (b==total_samples and center==duration),
+                              complete=start>left/rate+.015 and end<right/rate-.015))
+        groups.append(group)
+    return groups
+
+
+def _overlap(a,b):
+    return max(0.0,min(a["end"],b["end"])-max(a["start"],b["start"]))
+
+
+def _boundary_pairs(left,right):
+    """Maximum-weight monotone one-to-one matches. Repeated words remain
+    distinct unless their actual time intervals overlap substantially."""
+    n,m=len(left),len(right)
+    if n*m>4096:
+        return []
+    cost=[[0.0]*(m+1) for _ in range(n+1)]
+    back=[bytearray(m+1) for _ in range(n+1)]
+    for i in range(1,n+1):
+        for j in range(1,m+1):
+            a,b=left[i-1],right[j-1]
+            best,op=cost[i-1][j],1
+            if cost[i][j-1]>best:
+                best,op=cost[i][j-1],2
+            overlap=_overlap(a,b)
+            shortest=min(a["end"]-a["start"],b["end"]-b["start"])
+            centers=abs((a["start"]+a["end"]-b["start"]-b["end"])*.5)
+            if (normalized(a["text"])==normalized(b["text"]) and overlap>=.5*shortest
+                    and centers<=.18):
+                score=cost[i-1][j-1]+overlap/max(shortest,1e-9)
+                if score>=best:
+                    best,op=score,3
+            cost[i][j]=best
+            back[i][j]=op
+    pairs=[]
+    i,j=n,m
+    while i and j:
+        op=back[i][j]
+        if op==3:
+            pairs.append((left[i-1],right[j-1]))
+            i-=1;j-=1
+        elif op==1:i-=1
+        else:j-=1
+    return pairs[::-1]
+
+
+def merge_labels(parts,total_samples,rate=16000,with_owners=False):
+    """Reconcile boundary observations before core ownership filtering.
+    An unowned token is rescued only when both slices observed it, or
+    a complete crossing token has no competing owned observation."""
+    groups=absolute_labels(parts,total_samples,rate)
+    consumed=set()
+    merged=[]
+    for i in range(len(groups)-1):
+        a,b,_,right,_=parts[i]
+        next_a,_,left,_,_=parts[i+1]
+        if b!=next_a:continue
+        lo,hi=left/rate,right/rate
+        left_items=[x for x in groups[i] if x["end"]>lo and x["start"]<hi and id(x) not in consumed]
+        right_items=[x for x in groups[i+1] if x["end"]>lo and x["start"]<hi and id(x) not in consumed]
+        for x,y in _boundary_pairs(left_items,right_items):
+            consumed.update((id(x),id(y)))
+            # Prefer the observation with full context, then core ownership.
+            choice=max((x,y),key=lambda p:(p["complete"],p["owned"],p["end"]-p["start"]))
+            item=dict(choice)
+            # Owner follows the chosen complete observation's absolute
+            # midpoint, not the slice that happened to recognize it.
+            item["part"]=i if (item["start"]+item["end"])*.5<b/rate else i+1
+            item["owned"]=True
+            merged.append(item)
+    owned=merged+[x for g in groups for x in g if id(x) not in consumed and x["owned"]]
+    # Rescue a complete token which crosses a core boundary but whose center
+    # falls in the neighboring core. Never rescue a wholly context-only word.
+    for i,g in enumerate(groups):
+        a,b,_,_,_=parts[i]
+        for x in g:
+            if id(x) in consumed or x["owned"] or not x["complete"]:continue
+            boundary=a/rate if x["end"]<=b/rate else b/rate
+            if not x["start"]<boundary<x["end"] or x["end"]-x["start"]<.04:continue
+            if any(_overlap(x,y)>.02 for y in owned if y["end"]>x["start"] and y["start"]<x["end"]):continue
+            item=dict(x)
+            center=(x["start"]+x["end"])*.5
+            j=i-1 if center<a/rate else i+1
+            if j<0 or j>=len(parts):continue
+            if not parts[j][0]/rate<=center<parts[j][1]/rate:continue
+            item["part"]=j;item["owned"]=True
+            owned.append(item)
+    owned.sort(key=lambda x:(x["start"],x["end"],x["part"]))
     result=[]
-    def normalized(s):
-        return unicodedata.normalize("NFKC",s).casefold()
-    for item in candidates:
+    for item in owned:
+        item=dict(item)
         if result:
             prev=result[-1]
-            overlap=min(item["end"],prev["end"])-max(item["start"],prev["start"])
-            if (prev["part"]!=item["part"] and normalized(prev["text"])==normalized(item["text"])
-                    and overlap>=.5*min(prev["end"]-prev["start"],item["end"]-item["start"])):
-                prev["end"]=max(prev["end"],item["end"])
-                continue
             item["start"]=max(item["start"],prev["end"])
         if item["end"]>item["start"]:
-            result.append(item)
-    return [{k:v for k,v in item.items() if k!="part"} for item in result]
+            keep=("start","end","text","part") if with_owners else ("start","end","text")
+            result.append({k:item[k] for k in keep})
+    return result

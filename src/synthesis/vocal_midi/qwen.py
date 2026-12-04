@@ -73,7 +73,7 @@ def intervals(result):
             result_labels.append(label)
     return result_labels
 
-def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", min_sec="8", max_sec="22", pitch_cache=""):
+def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", min_sec="8", max_sec="22", pitch_cache="", reference_path=""):
     # Only local paths are accepted. Do not resolve any remote model or audio.
     for path in (asr, aligner):
         if not pathlib.Path(path).is_dir():
@@ -91,6 +91,8 @@ def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", 
         forced_aligner_kwargs=dict(dtype=dtype, device_map=target),
     )
     selected_language=None if language=="auto" else language
+    if reference_path and (language!="English" or slice_mode=="off"):
+        raise ValueError("Sliced reference alignment requires English and enabled slicing")
     if slice_mode=="off":
         with torch.inference_mode():
             result=model.transcribe(audio=audio,language=selected_language,return_time_stamps=True)[0]
@@ -113,6 +115,7 @@ def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", 
                 # Skip only near-digital silence. Never trim time or
                 # discard a short audible fragment.
                 if float(np.max(np.abs(segment)))<1e-5:
+                    parts.append((a,b,left,right,[]))
                     continue
                 print("ASR slice",i+1,"/",len(slices),f"{a/16000:.3f}-{b/16000:.3f}s",reason,flush=True)
                 result=model.transcribe(audio=(segment,16000),language=selected_language,return_time_stamps=True)[0]
@@ -120,7 +123,22 @@ def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", 
                 if not local and str(getattr(result,"text","")).strip():
                     raise RuntimeError(f"Slice {i+1} returned text without usable alignment")
                 parts.append((a,b,left,right,local))
-        labels=merge_labels(parts,len(mono))
+        if reference_path:
+            from lyrics_match import assign_reference,stitch_reference
+            reference=pathlib.Path(reference_path).read_text(encoding="utf-8")
+            owned=merge_labels(parts,len(mono),with_owners=True)
+            assigned,anchors,edits=assign_reference(reference,owned,len(parts))
+            print("Reference anchors:",anchors,"| Token edits:",edits,flush=True)
+            aligned={}
+            with torch.inference_mode():
+                for i,text in sorted(assigned.items()):
+                    a,b,left,right,_=parts[i]
+                    print("Reference alignment",i+1,"/",len(parts),flush=True)
+                    result=model.forced_aligner.align(audio=(mono[left:right],16000),text=text,language="English")[0]
+                    aligned[i]=intervals(result)
+            labels=stitch_reference(parts,assigned,aligned,len(mono))
+        else:
+            labels=merge_labels(parts,len(mono))
         print("ASR slices:",len(slices),"| RMVPE-assisted:",voiced is not None)
     if not labels:
         raise RuntimeError("No timed lyrics detected. Use pitch-only mode or external JSON.")

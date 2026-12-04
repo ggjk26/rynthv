@@ -8,6 +8,7 @@ import zipfile
 from qwen import consonant_evidence, word_durations, unpack_rosvot, intervals, center_focus, resolve_ambiguous_pitch, onset_evidence, track_pitch_candidates, pitch_lattice, decode_pitch_lattice, weak_decay_mask, lyric_support, harmonic_support
 from types import SimpleNamespace
 from slicing import plan_slices, merge_labels
+from lyrics_match import assign_reference,stitch_reference
 
 class WorkerTests(unittest.TestCase):
     def test_slicing_prefers_joint_quiet_unvoiced_gap(self):
@@ -42,6 +43,55 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual([r["text"] for r in result],["go","now","go","go"])
         self.assertAlmostEqual(result[2]["start"],10.25)
         self.assertTrue(all(a["end"]<=b["start"] for a,b in zip(result,result[1:])))
+
+    def test_boundary_matching_recovers_two_non_owned_observations(self):
+        def label(a,b,text):return dict(start=a,end=b,text=text)
+        parts=[(0,160000,0,164000,[label(9.97,10.13,"hello")]),
+               (160000,320000,156000,320000,[label(.10,.33,"Hello")])]
+        result=merge_labels(parts,320000)
+        self.assertEqual(len(result),1)
+        self.assertEqual(result[0]["text"].casefold(),"hello")
+
+    def test_boundary_matching_keeps_distinct_repeated_words(self):
+        def label(a,b,text):return dict(start=a,end=b,text=text)
+        parts=[(0,160000,0,164000,[label(9.65,9.85,"go"),label(9.90,10.08,"go")]),
+               (160000,320000,156000,320000,[label(.15,.33,"go"),label(.36,.55,"go")])]
+        result=merge_labels(parts,320000)
+        self.assertEqual([r["text"] for r in result],["go","go","go"])
+
+    def test_reference_matches_repeated_chorus_in_global_order(self):
+        text="we go home tonight we go home tonight"
+        labels=[dict(text=w,part=i//4) for i,w in enumerate(text.split())]
+        assigned,anchors,edits=assign_reference(text,labels,2)
+        self.assertEqual(assigned,{0:"we go home tonight",1:"we go home tonight"})
+        self.assertEqual(anchors,8)
+        self.assertEqual(edits,0)
+
+    def test_reference_restores_missed_word_inside_slice(self):
+        text="we will go home tonight then sing again"
+        labels=[dict(text=w,part=p) for p,chunk in enumerate(["we go home tonight","then sing again"]) for w in chunk.split()]
+        assigned,anchors,edits=assign_reference(text,labels,2)
+        self.assertEqual(assigned[0],"we will go home tonight")
+        self.assertEqual(edits,1)
+
+    def test_reference_rejects_uncertain_cut_and_ambiguous_repeat(self):
+        labels=[dict(text=w,part=p) for p,chunk in enumerate(["we go","home tonight again"]) for w in chunk.split()]
+        with self.assertRaises(ValueError):
+            assign_reference("we go back home tonight again",labels,2)
+        with self.assertRaises(ValueError):
+            assign_reference("go go go go go", [dict(text="go",part=0)]*4,1)
+
+    def test_reference_stitch_uses_measured_time_and_keeps_repetitions(self):
+        def label(a,b,text):return dict(start=a,end=b,text=text)
+        parts=[(0,160000,0,164000,[]),(160000,320000,156000,320000,[])]
+        assigned={0:"go now",1:"go now"}
+        aligned={0:[label(1,1.2,"go"),label(9.7,9.9,"now")],
+                 1:[label(.4,.6,"go"),label(.7,.9,"now")]}
+        result=stitch_reference(parts,assigned,aligned,320000)
+        self.assertEqual([r["text"] for r in result],["go","now","go","now"])
+        self.assertAlmostEqual(result[2]["start"],10.15)
+        with self.assertRaises(ValueError):
+            stitch_reference(parts,assigned,{0:aligned[0],1:aligned[1][:1]},320000)
 
     def test_word_durations_include_rests(self):
         result = word_durations([{"start":0.2,"end":0.7},{"start":0.8,"end":1.2}], 1.5)

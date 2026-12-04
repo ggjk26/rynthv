@@ -72,7 +72,9 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
                     config.slice_max=config.slice_max.max(config.slice_min);
                     ui.add(Slider::new(&mut config.slice_max,config.slice_min..=30).suffix(" s").text(t("最大片段","Maximum core slice","最大コア区間")));
                 });
-                ui.weak(t("智能模式复用 RMVPE 有声掩码；关闭 RMVPE 时回退到能量切片。保留绝对时间轴，短片段不丢弃，边界额外保留 250 ms 上下文。仅自动 ASR 生效。","Smart mode reuses the RMVPE voiced mask, falling back to energy without RMVPE. Preserves absolute time, short slices and 250 ms edge context. Automatic ASR only.","スマート分割は RMVPE の有声マスクを再利用し、無効時はエネルギー分割。絶対時刻・短区間・250 ms の文脈を保持。自動 ASR のみ。"));
+                ui.weak(t("智能模式复用 RMVPE 有声掩码；关闭 RMVPE 时回退到能量切片。保留绝对时间轴、短片段和 250 ms 边界上下文。","Smart mode reuses the RMVPE voiced mask, falling back to energy without RMVPE. Preserves absolute time, short slices and 250 ms edge context.","スマート分割は RMVPE の有声マスクを再利用し、無効時はエネルギー分割。絶対時刻・短区間・250 ms の文脈を保持。"));
+                ui.add_enabled(config.slice_mode!="off",Checkbox::new(&mut config.sliced_reference,t("已知英语歌词：ASR 匹配后分片强制对齐（实验性）","Known English lyrics: match ASR then align slices (experimental)","既知の英語歌詞：ASR 照合後に区間アラインメント（実験的）")));
+                ui.weak(t("仅英语且启用切片时生效；需完整 ASR 与对齐器模型，匹配不明确则停止。","English and slicing only; requires ASR and aligner models. Ambiguous reference matching stops.","英語・分割有効時のみ。ASR とアライナーが必要。曖昧な照合は中止。"));
             });
         });
         ui.group(|ui|{

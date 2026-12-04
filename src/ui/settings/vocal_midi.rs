@@ -98,8 +98,8 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if let Some(path) = &tool.labels { ui.label(path.display().to_string()); }
         ui.weak(r#"[{"start":0.12,"end":0.42,"text":"la"}]"#);
         ui.add_enabled_ui(qwen.enabled && tool.labels.is_none(),|ui|{
-            ui.label(t("已知歌词（可选，直接强制对齐）","Known lyrics (optional, force alignment)","既知の歌詞（任意、強制アラインメント）"));
-            ui.weak(t("填写正确歌词并指定语言，跳过 ASR；限 280 秒。","Enter correct lyrics and select a language to bypass ASR; up to 280 seconds.","正しい歌詞と言語を指定すると ASR を省略。最大280秒。"));
+            ui.label(t("已知歌词（可选）","Known lyrics (optional)","既知の歌詞（任意）"));
+            if qwen.uses_sliced_reference(){ui.weak(t("按演唱顺序输入完整英语歌词（含重复副歌）；先 ASR 匹配，再分片对齐，最长 15 分钟。","Enter complete English lyrics in sung order, including repeats; ASR matching then sliced alignment, up to 15 minutes.","繰り返しを含む歌唱順の英語歌詞を入力。ASR 照合後に分割アラインメント。最大15分。"));}else{ui.weak(t("填写正确歌词并指定语言，跳过 ASR；限 280 秒。","Enter correct lyrics and select a language to bypass ASR; up to 280 seconds.","正しい歌詞と言語を指定すると ASR を省略。最大280秒。"));}
             if ui.add(TextEdit::multiline(&mut tool.known_text).desired_rows(4).desired_width(f32::INFINITY)).changed(){tool.result=None;}
         });
         let known=qwen.enabled && tool.labels.is_none() && !tool.known_text.trim().is_empty();
