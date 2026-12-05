@@ -41,6 +41,7 @@ pub fn context(tree: &PreparedTree, index: usize) -> Result<Context> {
         | PreparedModule::Affine(_)
         | PreparedModule::Embedding(_)
         | PreparedModule::LayerNorm(_)
+        | PreparedModule::RmsNorm(_)
         | PreparedModule::ChannelAffine(_) => Ok(Context::default()),
         PreparedModule::Convolution(op) => {
             let config = op.config;
