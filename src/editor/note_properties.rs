@@ -7,9 +7,12 @@ impl Editor {
         self.begin("编辑音素");
         if let Some(group) = self.project.group_mut(group_id) {
             for note in &mut group.notes {
-                if notes.contains(&note.id) && note.phonemes != value {
-                    note.phonemes.clone_from(&value);
-                    note.attributes.remove("phonemes");
+                if notes.contains(&note.id) {
+                    if note.phonemes != value {
+                        note.phonemes.clone_from(&value);
+                        note.attributes.remove("phonemes");
+                    }
+                    note.automatic_phonemes = false;
                 }
             }
         }

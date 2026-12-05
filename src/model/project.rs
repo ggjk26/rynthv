@@ -16,6 +16,8 @@ pub struct Note {
     pub lyrics: String,
     #[serde(default)]
     pub phonemes: String,
+    #[serde(default, rename = "rynthvAutomaticPhonemes", skip_serializing_if = "default_value")]
+    pub automatic_phonemes: bool,
     #[serde(default = "default_musical_type")]
     pub musical_type: String,
     #[serde(default)]
@@ -37,6 +39,7 @@ impl Note {
             pitch,
             lyrics: "la".into(),
             phonemes: String::new(),
+            automatic_phonemes: false,
             musical_type: "singing".into(),
             attributes: BTreeMap::from([
                 ("evenSyllableDuration".into(), json!(true)),
@@ -199,6 +202,8 @@ pub struct Track {
     pub effects: VocalEffects,
     #[serde(default, rename = "rynthvUnison", skip_serializing_if = "default_value")]
     pub unison: Unison,
+    #[serde(default, rename = "rynthvSingingStyle", skip_serializing_if = "default_value")]
+    pub singing_style: SingingStyleSettings,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -226,6 +231,7 @@ impl Track {
             instrumental: None,
             effects: VocalEffects::default(),
             unison: Unison::default(),
+            singing_style: SingingStyleSettings::default(),
         }
     }
     pub fn references(&self) -> impl Iterator<Item = &GroupRef> {

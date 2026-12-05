@@ -15,6 +15,21 @@ pub struct VocalEffects {
     pub reverb: f32,
     pub decay: f32,
     pub pre_delay_ms: f32,
+    pub reverb_character: ReverbCharacter,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReverbCharacter {
+    #[default]
+    Standard,
+    Gramophone,
+    Rooftop,
+    Plaza,
+    Auditorium,
+    Stairwell,
+    Plate,
+    Cathedral,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -62,6 +77,7 @@ impl Default for VocalEffects {
             reverb: 0.0,
             decay: 1.2,
             pre_delay_ms: 0.0,
+            reverb_character: ReverbCharacter::Standard,
         }
     }
 }

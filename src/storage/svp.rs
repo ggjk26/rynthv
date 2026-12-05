@@ -51,6 +51,7 @@ pub(super) fn encode(mut project: Project) -> Result<Vec<u8>, String> {
     for track in &mut project.tracks {
         track.effects = Default::default();
         track.unison = Default::default();
+        track.singing_style = Default::default();
         track.extra.retain(|key, _| !key.starts_with("rynthv"));
         if let Some(instrumental) = track.instrumental.take() {
             track
@@ -83,6 +84,9 @@ pub(super) fn encode(mut project: Project) -> Result<Vec<u8>, String> {
         .iter_mut()
         .chain(project.tracks.iter_mut().map(|track| &mut track.main_group))
     {
+        for note in &mut group.notes {
+            note.automatic_phonemes = false;
+        }
         for control in &mut group.pitch_controls {
             if let PitchControl::Curve(curve) = control {
                 curve.extra.remove("rynthvDecorationNote");

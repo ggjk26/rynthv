@@ -1,9 +1,10 @@
 mod dictionary;
+pub(in crate::synthesis) mod english;
 mod japanese;
 mod mandarin;
 
 use crate::{
-    model::Language,
+    model::{Language, PronunciationDictionary},
     synthesis::{
         plan::{NoteInput, OwnerInput},
         voice::{Result, VoiceError},
@@ -70,19 +71,68 @@ impl LyricFrontend {
         Ok(language)
     }
 
-    pub(super) fn note_language(&self, note: &NoteInput, inherited: Language) -> Result<Language> {
+    pub(super) fn note_language(
+        &self,
+        note: &NoteInput,
+        inherited: Language,
+        dictionary: Option<&PronunciationDictionary>,
+        joined: bool,
+    ) -> Result<Language> {
         let language = super::options::note_language(note, inherited)?;
         if !self.dictionaries.contains_key(&language) {
-            return Err(VoiceError::new(format!(
-                "当前声库不支持{}",
-                language.label()
-            )));
+            return Err(VoiceError::new(format!("当前声库不支持{}", language.label())));
+        }
+        let lyric = note.lyrics.trim();
+        if lyric.is_empty()
+            || matches!(lyric.to_ascii_lowercase().as_str(), "-" | "+" | "sil" | "pau" | "br")
+            || lyric.starts_with('.')
+            || (!note.automatic_phonemes && !note.phonemes.trim().is_empty())
+            || ["languageOverride", "phonesetOverride"].iter().any(|key| {
+                note.attributes.get(*key).and_then(serde_json::Value::as_str)
+                    .is_some_and(|value| !value.is_empty())
+            })
+            || dictionary.is_some_and(|dict| {
+                dict.language == language && dict.entries.contains_key(lyric)
+            })
+        {
+            return Ok(language);
+        }
+
+        if language != Language::English
+            && self.dictionaries.contains_key(&Language::English)
+            && english::word(lyric).is_some()
+            && (joined || lyric.starts_with('-') || lyric.ends_with('-'))
+        {
+            return Ok(Language::English);
+        }
+        // Han characters are shared with Japanese and Cantonese. Keep the
+        // inherited reading if it works, including valid rōmaji or pinyin.
+        let candidate = if lyric.chars().any(mandarin::is_han) {
+            Language::Mandarin
+        } else if lyric.is_ascii() && lyric.bytes().any(|ch| ch.is_ascii_alphabetic()) {
+            Language::English
+        } else {
+            return Ok(language);
+        };
+        if language != candidate
+            && self.dictionaries.contains_key(&candidate)
+            && self.resolve(language, lyric).is_err()
+            && self.resolve(candidate, lyric).is_ok()
+        {
+            return Ok(candidate);
         }
         Ok(language)
     }
 
-    pub(crate) fn resolve(&self, language: Language, lyrics: &str) -> Result<Vec<Vec<String>>> {
-        let dictionary = self
+    pub(super) fn english_reading(&self, word: &str) -> Option<Vec<Vec<String>>> {
+        match self.lexicon(Language::English).ok()? {
+            Lexicon::Dictionary(dictionary) => dictionary.english_reading(word),
+            _ => None,
+        }
+    }
+
+    fn lexicon(&self, language: Language) -> Result<&Lexicon> {
+        self
             .dictionaries
             .get(&language)
             .ok_or_else(|| VoiceError::new(format!("当前声库不支持{}", language.label())))?
@@ -99,6 +149,9 @@ impl LyricFrontend {
                     };
                     Ok(Lexicon::Japanese(dictionary))
                 },
+                (Some(directory), Language::English) => Ok(Lexicon::Dictionary(Arc::new(
+                    self.english_dictionary(directory)
+                ))),
                 (Some(directory), language) =>
                     Dictionary::load(directory, language).map(Arc::new).map(Lexicon::Dictionary),
                 (None, Language::Mandarin) => Ok(Lexicon::Mandarin(Arc::clone(
@@ -116,8 +169,21 @@ impl LyricFrontend {
                 ))),
             })
             .as_ref()
-            .map_err(Clone::clone)?;
-        let result = match dictionary {
+            .map_err(Clone::clone)
+    }
+
+    fn english_dictionary(&self, directory: &Path) -> Dictionary {
+        // Retain bundled pronunciations even when the external directory is
+        // missing its English dictionary or only supplies a few overrides.
+        let mut dictionary = Dictionary::builtin_english();
+        if let Err(error) = dictionary.overlay_english(directory) {
+            eprintln!("RynthV: English dictionary: {error}");
+        }
+        dictionary
+    }
+
+    pub(crate) fn resolve(&self, language: Language, lyrics: &str) -> Result<Vec<Vec<String>>> {
+        let result = match self.lexicon(language)? {
             Lexicon::Mandarin(dictionary) => dictionary.resolve(lyrics),
             Lexicon::Japanese(dictionary) => dictionary.resolve(lyrics),
             Lexicon::Dictionary(dictionary) => dictionary.resolve(lyrics),

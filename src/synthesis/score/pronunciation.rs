@@ -14,17 +14,20 @@ pub(super) fn resolve_note(
     language: Language,
     frontend: &LyricFrontend,
     dictionary: Option<&PronunciationDictionary>,
+    word_part: Option<&[String]>,
+    keep_older_initials: bool,
     tree: &PreparedTree,
 ) -> Result<Syllables> {
     let lyric = note.lyrics.trim();
     let explicit = note.phonemes.trim();
-    if explicit.is_empty() && lyric.eq_ignore_ascii_case("br") {
-        let phone = tree.resolve_phone(language.id(), "br")?;
+    if explicit.is_empty() && matches!(lyric.to_ascii_lowercase().as_str(), "br" | "sil" | "pau") {
+        let token = lyric.to_ascii_lowercase();
+        let phone = tree.resolve_phone(language.id(), &token)?;
         return Ok(vec![vec![
             if phone.used_silence_fallback {
                 "sil"
             } else {
-                "br"
+                &token
             }
             .to_owned(),
         ]]);
@@ -33,16 +36,37 @@ pub(super) fn resolve_note(
     let dictionary_reading = dictionary
         .filter(|dict| dict.language == language)
         .and_then(|dict| dict.entries.get(lyric).map(String::as_str));
-    let mut resolved = None;
-    for reading in std::iter::once(explicit).chain(dictionary_reading) {
-        if let Some(syllables) = split_phones(reading, language, tree)? {
-            resolved = Some(syllables);
-            break;
+    let mut resolved = if keep_older_initials
+        && language == Language::Mandarin
+        && note.automatic_phonemes
+        && !note.attributes.contains_key("phonemes")
+        && dictionary_reading.is_none()
+        && super::singing_style::guoyin::has_older_initial(lyric)
+    {
+        read_lyric(lyric, language, frontend, true, tree)?
+    } else {
+        None
+    };
+    if resolved.is_none() {
+        for reading in std::iter::once(explicit).chain(dictionary_reading) {
+            if let Some(syllables) = split_phones(reading, language, tree)? {
+                resolved = Some(syllables);
+                break;
+            }
+        }
+    }
+    if resolved.is_none() && let Some(phones) = word_part {
+        let mut supported = true;
+        for phone in phones {
+            supported &= !tree.resolve_phone(language.id(), phone)?.used_silence_fallback;
+        }
+        if supported {
+            resolved = Some(vec![phones.to_vec()]);
         }
     }
     let syllables = match resolved {
         Some(syllables) => syllables,
-        None => read_lyric(lyric, language, frontend, tree)?
+        None => read_lyric(lyric, language, frontend, keep_older_initials, tree)?
             .unwrap_or_else(|| vec![vec!["sil".to_owned()]]),
     };
     if note
@@ -61,6 +85,7 @@ fn read_lyric(
     lyric: &str,
     language: Language,
     frontend: &LyricFrontend,
+    keep_older_initials: bool,
     tree: &PreparedTree,
 ) -> Result<Option<Syllables>> {
     let mut result = Vec::new();
@@ -87,7 +112,7 @@ fn read_lyric(
             part
         };
         if !lyric.is_empty() {
-            let syllables = match frontend.resolve(language, lyric) {
+            let mut syllables = match frontend.resolve(language, lyric) {
                 Ok(syllables) => syllables,
                 Err(error) => {
                     eprintln!("RynthV: unresolved {} lyric {lyric:?}: {error}", language.id());
@@ -102,6 +127,9 @@ fn read_lyric(
                     eprintln!("RynthV: {} lyric {lyric:?} maps to unsupported voice phoneme {token:?}", language.id());
                     return Ok(None);
                 }
+            }
+            if keep_older_initials && language == Language::Mandarin {
+                super::singing_style::guoyin::restore_initials(lyric, &mut syllables, tree)?;
             }
             result.extend(syllables);
         }

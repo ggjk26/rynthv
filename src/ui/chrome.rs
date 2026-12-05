@@ -39,6 +39,7 @@ fn localized_undo_label<'a>(lang: crate::ui::settings::UiLanguage, label: &'a st
         "切换歌声语言" | "Change voice language" | "歌声の言語を変更" => lang.text("切换歌声语言", "Change voice language", "歌声の言語を変更"),
         "调整调音参数" | "Adjust tuning" | "チューニングを調整" => lang.text("调整调音参数", "Adjust tuning", "チューニングを調整"),
         "调整歌声参数" | "Adjust voice parameters" | "歌声パラメーターを調整" => lang.text("调整歌声参数", "Adjust voice parameters", "歌声パラメーターを調整"),
+        "调整 RynthV 演唱风格" => lang.text("调整 RynthV 演唱风格", "Adjust RynthV performance style", "RynthV 演唱スタイルを調整"),
         "调整唱法" | "Adjust vocal modes" | "歌唱スタイルを調整" => lang.text("调整唱法", "Adjust vocal modes", "歌唱スタイルを調整"),
         "重置不支持的唱法参数" | "Reset unsupported vocal modes" | "未対応の歌唱スタイル設定をリセット" => lang.text("重置不支持的唱法参数", "Reset unsupported vocal modes", "未対応の歌唱スタイル設定をリセット"),
         "删除曲速" | "Delete tempo" | "テンポを削除" => lang.text("删除曲速", "Delete tempo", "テンポを削除"),

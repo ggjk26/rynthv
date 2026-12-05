@@ -192,11 +192,9 @@ pub fn draw_notes(app: &App, ui: &Ui, canvas: Rect, references: &[GroupRef]) {
                     ));
                 }
             }
-            if r.width() <= 10.0 || note.lyrics.is_empty() {
+            if r.width() <= 4.0 || note.lyrics.is_empty() {
                 continue;
             }
-            // Short notes hide text instead of letting lyrics spill into
-            // adjacent note rectangles. Long notes center their labels.
             let ink = if drawing_pitch || (note.muted() && active) {
                 TEXT
             } else if active {
@@ -206,16 +204,12 @@ pub fn draw_notes(app: &App, ui: &Ui, canvas: Rect, references: &[GroupRef]) {
             };
             let label =
                 painter.layout_no_wrap(note.lyrics.clone(), FontId::proportional(12.0), ink);
-            if label.size().x + 10.0 <= r.width() && label.size().y <= r.height() {
-                painter.galley(
-                    pos2(
-                        r.center().x - label.size().x * 0.5,
-                        r.center().y - label.size().y * 0.5,
-                    ),
-                    label,
-                    ink,
-                );
-            }
+            let x = (r.center().x - label.size().x * 0.5).max(r.left() + 2.0);
+            painter.with_clip_rect(r).galley(
+                pos2(x, r.center().y - label.size().y * 0.5),
+                label,
+                ink,
+            );
         }
     }
 }

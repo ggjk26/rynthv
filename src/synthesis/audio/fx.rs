@@ -1,12 +1,14 @@
 mod de_esser;
 mod filter;
+mod reverb;
 mod space;
 mod unison;
 
 use crate::model::{Unison, VocalEffects};
 use de_esser::DeEsser;
 use filter::Biquad;
-use space::Space;
+use reverb::Reverb;
+use space::Room;
 use std::sync::{
     RwLock,
     atomic::{AtomicU64, Ordering},
@@ -60,7 +62,8 @@ pub(crate) struct VocalChain {
     choir: Choir,
     de_esser: DeEsser,
     eq: [Biquad; 4],
-    space: Space,
+    room: Room,
+    reverb: Reverb,
     envelope: f32,
     compressor: Compressor,
     reduction: f32,
@@ -71,7 +74,8 @@ impl VocalChain {
     pub(crate) fn new(settings: VocalEffects, unison: Unison) -> Self {
         Self {
             settings,
-            space: Space::new(settings.decay, settings.pre_delay_ms),
+            room: Room::new(),
+            reverb: Reverb::new(settings),
             choir: Choir::new(unison),
             de_esser: DeEsser::new(settings.de_ess_db),
             eq: std::array::from_fn(|i| Biquad::new(settings.eq[i], i == 0)),
@@ -99,15 +103,9 @@ impl VocalChain {
             }
         }
         if (effects.room == 0.0) != (self.settings.room == 0.0) {
-            self.space.clear_room();
+            self.room.clear();
         }
-        self.space.set_pre_delay(effects.pre_delay_ms);
-        if (effects.reverb == 0.0) != (self.settings.reverb == 0.0) {
-            self.space.clear_reverb();
-        }
-        if effects.decay != self.settings.decay {
-            self.space.set_decay(effects.decay);
-        }
+        self.reverb.set(self.settings, effects);
         if effects.compressor
             && (!self.settings.compressor
                 || effects.threshold != self.settings.threshold
@@ -128,7 +126,8 @@ impl VocalChain {
         for band in &mut self.eq {
             band.clear();
         }
-        self.space.clear();
+        self.room.clear();
+        self.reverb.clear();
         (self.envelope, self.reduction, self.peak) = (0.0, 0.0, 0.0);
     }
 
@@ -139,7 +138,7 @@ impl VocalChain {
             frame = self.de_esser.process(frame);
         }
         if settings.room > 0.0 {
-            frame = self.space.room(frame, settings.room);
+            frame = self.room.process(frame, settings.room);
         }
         if settings.eq_enabled {
             for filter in &mut self.eq {
@@ -172,7 +171,7 @@ impl VocalChain {
             self.reduction = 0.0;
         }
         if settings.reverb > 0.0 {
-            frame = self.space.reverb(frame, settings.reverb);
+            frame = self.reverb.process(frame, settings.reverb);
         }
         frame
     }
@@ -203,7 +202,8 @@ impl Compressor {
 
 pub(crate) fn tail(effects: VocalEffects, voices: Unison) -> usize {
     let fx = if effects.reverb > 0.0 {
-        (effects.decay * 48_000.0 + effects.pre_delay_ms * 48.0).ceil() as usize
+        let room_tail = if effects.room > 0.0 { space::ROOM_TAIL_FRAMES } else { 0 };
+        reverb::tail(effects) + room_tail
     } else if effects.eq_enabled || effects.room > 0.0 {
         9_600
     } else if effects.de_ess_db > 0.0 {

@@ -77,6 +77,7 @@ impl PreparedVoiceControls {
             ]
             .into_iter()
             .all(|parameter| !self.has_curve(parameter))
+            && self.singing_style.is_none()
         {
             return Ok(None);
         }
@@ -93,9 +94,15 @@ impl PreparedVoiceControls {
         let mut values = control_buffer(frames)?;
         let mut active = false;
         for i in 0..frames {
-            let loudness = loudness[i];
-            let tension = tension[i];
-            let breathiness = breathiness[i];
+            let mut loudness = loudness[i];
+            let mut tension = tension[i];
+            let mut breathiness = breathiness[i];
+            if let Some(style) = &self.singing_style {
+                let shape = style.voice_shape(start_seconds + i as f64 * frame_seconds);
+                loudness += shape.loudness;
+                tension = (tension + shape.tension).clamp(-1.0, 1.0);
+                breathiness = (breathiness + shape.breathiness).clamp(-1.0, 1.0);
+            }
             let gender = gender[i];
             let value = VoiceControl {
                 tension: -tension.clamp(-1.0, 1.0) as f32,

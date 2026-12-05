@@ -129,7 +129,9 @@ impl MandarinLexicon {
             return self.resolve_word(lyrics);
         }
         let mut result = Vec::new();
-        for token in lyrics.split(|ch: char| ch.is_whitespace() || ch == '\'' || ch == '’') {
+        for token in lyrics.split(|ch: char| {
+            ch.is_whitespace() || ",.!?;，。！？；：、…（）「」“”\"'’".contains(ch)
+        }) {
             if token.is_empty() {
                 continue;
             }
@@ -190,7 +192,7 @@ fn unknown(text: &str) -> VoiceError {
     ))
 }
 
-fn is_han(ch: char) -> bool {
+pub(super) fn is_han(ch: char) -> bool {
     matches!(ch, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
         | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
 }
