@@ -84,6 +84,30 @@ mod reference_tests {
     use crate::synthesis::stages::timbre::records::{AcousticNote, AcousticPhone};
 
     #[test]
+    fn retained_cadence_preserves_absolute_seed_events_and_crop(){
+        let notes=[AcousticNote{frames:5,timbre_seed:Some(12),kind:0,factor:None},
+            AcousticNote{frames:19,timbre_seed:Some(34),kind:0,factor:None}];
+        let phones=[AcousticPhone{frames:3,token:"sil",impulse:None},
+            AcousticPhone{frames:6,token:"a",impulse:None},
+            AcousticPhone{frames:15,token:"k",impulse:None}];
+        let pitch=[60.0;24];
+        let input=RecordsInput{notes:&notes,phones:&phones,midi_pitch:&pitch,controls:None,requested_frame:0};
+        for salt in ["pingpongpingpong","non terrae plus ultra"]{
+            let legacy=RecordsConfig{stride:4,..Default::default()};
+            let retained=RecordsConfig{retained_noise_only:true,..legacy};
+            let full=generate(&retained,&input,0,3,1.0,salt).unwrap();
+            assert_eq!(full.len(),18);
+            assert_ne!(full,generate(&legacy,&input,0,3,1.0,salt).unwrap());
+            assert_eq!(generate(&retained,&input,8,3,1.0,salt).unwrap(),full[6..]);
+            assert_eq!(generate(&retained,&input,16,3,1.0,salt).unwrap(),full[12..]);
+            // At stride one every frame is retained, so both policies agree.
+            let a=RecordsConfig{stride:1,..legacy};
+            let b=RecordsConfig{retained_noise_only:true,..a};
+            assert_eq!(generate(&a,&input,0,3,1.0,salt).unwrap(),generate(&b,&input,0,3,1.0,salt).unwrap());
+        }
+    }
+
+    #[test]
     fn dual_noise_streams_match_trainsv2_seeded_rows_and_absolute_crop() {
         let notes = [7, 9, 8].into_iter().zip([0,12345,u32::MAX]).map(|(frames,seed)| AcousticNote {
             frames, timbre_seed: Some(seed), kind: 0, factor: None,
