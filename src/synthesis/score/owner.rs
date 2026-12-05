@@ -1,10 +1,11 @@
 use super::{
-    ExplicitScore, FRAME_SECONDS, LyricFrontend, PreparedPhrase, ScoreNote, ScorePhone, options,
+    ExplicitScore, FRAME_SECONDS, LyricFrontend, PreparedPhrase, ScoreNote, ScorePhone,
+    joins_english_word, options,
 };
 use crate::{
-    model::QUARTER,
+    model::{Language, PronunciationDictionary, QUARTER},
     synthesis::{
-        plan::{GlobalBlick, OwnerInput, TempoMapping},
+        plan::{GlobalBlick, NoteInput, OwnerInput, TempoMapping},
         voice::{PreparedTree, Result, VoiceError, VoiceFamily},
     },
 };
@@ -67,14 +68,36 @@ impl ExplicitScore {
             let end = begin
                 .checked_add(note.duration)
                 .ok_or_else(|| VoiceError::new("Global note end overflows"))?;
-            sources.push((begin, end, note));
+            sources.push(SourceNote {
+                begin,
+                end,
+                note,
+                language,
+            });
         }
-        sources.sort_by_key(|(begin, _, note)| (*begin, note.id));
-        if sources.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        sources.sort_by_key(|source| (source.begin, source.note.id));
+        if sources.windows(2).any(|pair| pair[0].end > pair[1].begin) {
             return Err(VoiceError::new(
                 "Overlapping notes within one synthesis owner are not supported",
             ));
         }
+        let dictionary = input.voice.dictionary.as_ref();
+        for index in 0..sources.len() {
+            let source = &sources[index];
+            let previous = index.checked_sub(1).map(|index| &sources[index]);
+            let joined = previous.is_some_and(|previous| previous.joins(source))
+                || sources.get(index + 1).is_some_and(|next| source.joins(next));
+            let inherited = if source.note.lyrics.trim() == "-" {
+                previous
+                    .filter(|previous| previous.end == source.begin)
+                    .map_or(language, |previous| previous.language)
+            } else {
+                language
+            };
+            sources[index].language =
+                lexicon.note_language(source.note, inherited, dictionary, joined)?;
+        }
+        let word_parts = split_english_words(&sources, lexicon, dictionary);
         let visible_begin_seconds = seconds_at(&input.tempo, input.visible_begin)?;
         let visible_end_seconds = input
             .visible_end
@@ -82,7 +105,7 @@ impl ExplicitScore {
             .transpose()?;
         let start_seconds = sources
             .first()
-            .map(|(begin, _, _)| seconds_at(&input.tempo, GlobalBlick(*begin)))
+            .map(|source| seconds_at(&input.tempo, GlobalBlick(source.begin)))
             .transpose()?
             .unwrap_or(visible_begin_seconds);
         let mut score = Self {
@@ -94,7 +117,13 @@ impl ExplicitScore {
         let mut previous_time = 0.0;
         let mut previous_end_seconds = start_seconds;
         let mut previous_pitch = 60.0;
-        for (begin, end, note) in sources {
+        for (source, word_part) in sources.into_iter().zip(word_parts) {
+            let SourceNote {
+                begin,
+                end,
+                note,
+                language: note_language,
+            } = source;
             let begin_seconds = seconds_at(&input.tempo, GlobalBlick(begin))?;
             let end_seconds = seconds_at(&input.tempo, GlobalBlick(end))?;
             let begin_time = relative_time(begin_seconds - start_seconds, family)?;
@@ -154,7 +183,6 @@ impl ExplicitScore {
                 .ok_or_else(|| {
                     VoiceError::new(format!("Note {} pitch is outside MIDI range", note.id))
                 })? as f32;
-            let note_language = lexicon.note_language(note, language)?;
             // "-" is an extension of the preceding *sounding* phoneme,
             // not a dictionary entry. Prefer its last vowel/diphthong, but
             // permit a consonant-only note to carry a consonant as well.
@@ -175,7 +203,8 @@ impl ExplicitScore {
                     note,
                     note_language,
                     lexicon,
-                    input.voice.dictionary.as_ref(),
+                    dictionary,
+                    word_part.as_deref(),
                     duration_tree,
                 )?
             };
@@ -248,6 +277,72 @@ impl ExplicitScore {
         // and moves leading consonants into the preceding temporal record.
         Ok(score)
     }
+}
+
+struct SourceNote<'a> {
+    begin: i64,
+    end: i64,
+    note: &'a NoteInput,
+    language: Language,
+}
+
+impl SourceNote<'_> {
+    fn joins(&self, next: &Self) -> bool {
+        self.end == next.begin && joins_english_word(&self.note.lyrics, &next.note.lyrics)
+    }
+
+    fn english_fragment(&self, dictionary: Option<&PronunciationDictionary>) -> Option<&str> {
+        let lyric = self.note.lyrics.trim();
+        if self.language != Language::English
+            || matches!(lyric.to_ascii_lowercase().as_str(), "br" | "sil" | "pau")
+            || !self.note.phonemes.trim().is_empty()
+            || dictionary.is_some_and(|dict| {
+                dict.language == Language::English && dict.entries.contains_key(lyric)
+            })
+        {
+            return None;
+        }
+        super::lyrics::english::word(lyric)
+    }
+}
+
+fn split_english_words(
+    sources: &[SourceNote<'_>],
+    lexicon: &LyricFrontend,
+    dictionary: Option<&PronunciationDictionary>,
+) -> Vec<Option<Vec<String>>> {
+    let mut parts = vec![None; sources.len()];
+    let mut start = 0;
+    while start + 1 < sources.len() {
+        let current = &sources[start];
+        if !current.joins(&sources[start + 1]) {
+            start += 1;
+            continue;
+        }
+        let Some(first) = current.english_fragment(dictionary) else {
+            start += 1;
+            continue;
+        };
+        let mut word = first.to_owned();
+        let mut end = start + 1;
+        while end < sources.len() && sources[end - 1].joins(&sources[end]) {
+            let Some(fragment) = sources[end].english_fragment(dictionary) else {
+                break;
+            };
+            word.push_str(fragment);
+            end += 1;
+        }
+        if end > start + 1
+            && let Some(syllables) = lexicon.english_reading(&word)
+            && syllables.len() == end - start
+        {
+            for (slot, phones) in parts[start..end].iter_mut().zip(syllables) {
+                *slot = Some(phones);
+            }
+        }
+        start = end;
+    }
+    parts
 }
 
 /// Select the last vowel nucleus of a source note when present. When there

@@ -369,6 +369,7 @@ impl App {
                 id: note.id,
                 text: note.lyrics.clone(),
                 focus: true,
+                composing: false,
             });
         }
     }

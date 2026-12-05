@@ -21,6 +21,7 @@ mod voice_controls;
 
 pub use automation::PreparedAutomations;
 pub use lyrics::LyricFrontend;
+pub(in crate::synthesis) use lyrics::english::joins as joins_english_word;
 pub use owner::prepare_owner;
 pub use performance::PreparedPerformanceControls;
 pub use pitch::PreparedPitchControls;

@@ -43,6 +43,7 @@ pub struct LyricEdit {
     pub id: EntityId,
     pub text: String,
     pub focus: bool,
+    pub composing: bool,
 }
 pub struct PhonemeTextEdit {
     pub id: EntityId,

@@ -25,11 +25,34 @@ pub(super) fn lyric(app: &mut App, ui: &mut Ui, rect: Rect, reference: &GroupRef
     };
     let clip = crate::ui::group_geometry::clip_rect(reference, rect, &app.view.piano);
     r.max.x = r.max.x.max(r.min.x + 130.0).min(clip.right());
+    let ime_consumes_keys = ui.input(|input| {
+        let mut consumes_keys = edit.composing;
+        for event in &input.raw.events {
+            match event {
+                Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                    edit.composing = !text.is_empty();
+                    consumes_keys = true;
+                }
+                Event::Ime(ImeEvent::Commit(_)) => {
+                    edit.composing = false;
+                    consumes_keys = true;
+                }
+                _ => {}
+            }
+        }
+        consumes_keys
+    });
     let mut edit_ui = child(ui, r, ("lyric", edit.id));
     let response = edit_ui.add_sized(
         r.size(),
         TextEdit::singleline(&mut edit.text)
             .id(Id::new(("lyric-input", edit.id)))
+            .return_key(None)
+            .event_filter(EventFilter {
+                tab: true,
+                escape: true,
+                ..Default::default()
+            })
             .margin(vec2(4.0, 1.0))
             .vertical_align(Align::Center),
     );
@@ -45,9 +68,11 @@ pub(super) fn lyric(app: &mut App, ui: &mut Ui, rect: Rect, reference: &GroupRef
         edit.focus = false;
         ui.ctx().request_repaint();
     }
-    let escape = ui.input(|i| i.key_pressed(Key::Escape));
-    let tab = ui.input(|i| i.key_pressed(Key::Tab));
-    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    // Enter, Tab and Escape may belong to the IME candidate window.
+    let (escape, tab, enter) = ui.input(|input| {
+        let pressed = |key| !ime_consumes_keys && input.key_pressed(key);
+        (pressed(Key::Escape), pressed(Key::Tab), pressed(Key::Enter))
+    });
     if escape {
         response.surrender_focus();
     } else if enter || tab || response.lost_focus() {
@@ -70,6 +95,7 @@ pub(super) fn lyric(app: &mut App, ui: &mut Ui, rect: Rect, reference: &GroupRef
                     id: next.id,
                     text: next.lyrics.clone(),
                     focus: true,
+                    composing: false,
                 });
                 app.editor.selected = BTreeSet::from([next.id]);
             }

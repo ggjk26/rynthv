@@ -14,17 +14,19 @@ pub(super) fn resolve_note(
     language: Language,
     frontend: &LyricFrontend,
     dictionary: Option<&PronunciationDictionary>,
+    word_part: Option<&[String]>,
     tree: &PreparedTree,
 ) -> Result<Syllables> {
     let lyric = note.lyrics.trim();
     let explicit = note.phonemes.trim();
-    if explicit.is_empty() && lyric.eq_ignore_ascii_case("br") {
-        let phone = tree.resolve_phone(language.id(), "br")?;
+    if explicit.is_empty() && matches!(lyric.to_ascii_lowercase().as_str(), "br" | "sil" | "pau") {
+        let token = lyric.to_ascii_lowercase();
+        let phone = tree.resolve_phone(language.id(), &token)?;
         return Ok(vec![vec![
             if phone.used_silence_fallback {
                 "sil"
             } else {
-                "br"
+                &token
             }
             .to_owned(),
         ]]);
@@ -38,6 +40,15 @@ pub(super) fn resolve_note(
         if let Some(syllables) = split_phones(reading, language, tree)? {
             resolved = Some(syllables);
             break;
+        }
+    }
+    if resolved.is_none() && let Some(phones) = word_part {
+        let mut supported = true;
+        for phone in phones {
+            supported &= !tree.resolve_phone(language.id(), phone)?.used_silence_fallback;
+        }
+        if supported {
+            resolved = Some(vec![phones.to_vec()]);
         }
     }
     let syllables = match resolved {

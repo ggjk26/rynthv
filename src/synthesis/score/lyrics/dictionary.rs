@@ -1,5 +1,4 @@
-//! Exact installed dictionary lookups. This does not implement the editor's
-//! statistical pronunciation models or choose between ambiguous word readings.
+//! Pronunciation tables, lexical lookup and English fragment syllabification.
 
 use crate::{
     model::Language,
@@ -168,14 +167,20 @@ impl Dictionary {
         }
     }
 
+    pub(super) fn overlay_english(&mut self, directory: &Path) -> Result<()> {
+        self.phones.overlay(PhoneTable::load(&directory.join("cmudict-07b.txt"), true)?);
+        Ok(())
+    }
+
+    pub(super) fn english_reading(&self, word: &str) -> Option<Vec<Phones>> {
+        let word = word.to_ascii_lowercase();
+        let phones = self.phones.entries.get(&word)?.first()?.clone();
+        Some(split_nuclei(phones, &self.nuclei))
+    }
+
     pub(super) fn load(directory: &Path, language: Language) -> Result<Self> {
-        let english = language == Language::English;
-        let name = if english {
-            "cmudict-07b.txt".into()
-        } else {
-            format!("{}-dict.txt", language.phone_set())
-        };
-        let phones = PhoneTable::load(&directory.join(name), english)?;
+        let name = format!("{}-dict.txt", language.phone_set());
+        let phones = PhoneTable::load(&directory.join(name), false)?;
         let words = if language == Language::Cantonese {
             WordReadings::load(&directory.join("cedict-canto.txt"))?
         } else {
@@ -217,7 +222,21 @@ impl Dictionary {
     fn romanized(&self, token: &str) -> Result<Vec<Phones>> {
         let token = token.to_lowercase();
         match self.language {
-            Language::English => Ok(split_nuclei(self.phones.get(&token)?, &self.nuclei)),
+            Language::English => {
+                let normalized = token.replace('’', "'");
+                let trimmed = normalized.trim_matches(|ch: char| {
+                    (ch.is_ascii_punctuation() && ch != '\'' && ch != '-')
+                        || "，。！？；：、…（）「」“”".contains(ch)
+                });
+                // Marked fragments can be consonant-only (e.g. "s-").
+                if !trimmed.starts_with('-') && !trimmed.ends_with('-')
+                    && let Some(syllables) = self.english_reading(trimmed)
+                {
+                    return Ok(syllables);
+                }
+                let word = super::english::word(trimmed).ok_or_else(|| unknown(&token))?;
+                Ok(split_nuclei(super::english::approximate(word), &self.nuclei))
+            }
             Language::Cantonese => {
                 Ok(vec![self.phones.get(
                     token.trim_end_matches(['1', '2', '3', '4', '5', '6']),
