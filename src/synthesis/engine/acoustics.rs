@@ -101,7 +101,7 @@ pub fn synthesize_acoustics(
         PreparedModelFeatures::Sv2 { timbre, .. } => {
             let controls = AcousticControls::sample(
                 &render,
-                &voice.style_names,
+                &voice.acoustic_style_names()?,
                 crate::synthesis::score::FRAME_SECONDS,
                 render.pitch.pitch.len(),
             )?;

@@ -254,6 +254,15 @@ impl PreparedTree {
         })
     }
 
+    /// Read an explicit descriptor resource for diagnostics. This is not
+    /// an executable node and must not be routed through categorical input.
+    pub fn phonetic_map(&self,index:usize)->Result<super::PhoneticMap>{
+        if !self.node(index)?.children.is_empty(){
+            return Err(VoiceError::new("Phonetic descriptor resource is not a leaf"));
+        }
+        super::PhoneticMap::parse(&self.resource_bytes(index)?)
+    }
+
     pub fn tensor(&self, index: usize) -> Result<&TensorStorage> {
         match &self.node(index)?.module {
             PreparedModule::Tensor(tensor) => Ok(tensor),

@@ -128,6 +128,7 @@ impl PreparedVoice {
                 )?;
                 F0Stage::prepare(self.model("f0")?)?;
                 let timbre = self.model("timbre")?;
+                self.acoustic_style_names()?;
                 if LegacyTimbreNetwork::matches(timbre)? {
                     LegacyTimbreNetwork::prepare(timbre)?;
                 } else {
@@ -137,6 +138,16 @@ impl PreparedVoice {
         }
         VocoderStage::prepare(self.model("vocoder")?)?;
         Ok(())
+    }
+
+    /// SV2 acoustic coefficients follow the model's serialized basis order,
+    /// not the presentation order of the public voice configuration.
+    /// DDS keeps its existing style mapping (including Flat profiles).
+    pub(crate) fn acoustic_style_names(&self) -> Result<Vec<String>> {
+        if self.family != VoiceFamily::Sv2 {
+            return Ok(self.style_names.clone());
+        }
+        model_acoustic_style_names(self.model("timbre")?,&self.style_names)
     }
 
     pub(crate) fn sv1_duration(&self) -> Result<Sv1DurationStage<'_>> {
@@ -209,5 +220,64 @@ impl PreparedVoice {
         input: &[f32],
     ) -> Result<Vec<f32>> {
         self.tree(file, tree)?.execute_node(node, input)
+    }
+}
+
+fn model_acoustic_style_names(tree:&PreparedTree,configured:&[String])->Result<Vec<String>>{
+    use crate::synthesis::stages::f0::style::{STYLE_TYPE,parse_style_names};
+    let root=tree.node(tree.root_index())?;
+    let slot=*root.children.get(1).ok_or_else(||VoiceError::new("Missing acoustic vocal-mode slot"))?;
+    let node=tree.node(slot)?;
+    if node.children.len()!=2{
+        return Err(VoiceError::new("Acoustic vocal-mode slot has invalid ownership"));
+    }
+    let rows=tree.node(node.children[0])?.children.len();
+    let count=rows.checked_sub(1).ok_or_else(||VoiceError::new("Acoustic vocal-mode basis lacks its neutral row"))?;
+    if node.type_id==STYLE_TYPE{
+        let names=parse_style_names(&tree.payload(slot)?)?;
+        if names.len()!=count{
+            return Err(VoiceError::new("Acoustic vocal-mode names differ from vector count"));
+        }
+        Ok(names)
+    }else{
+        // Older unnamed layouts only use declared order when the column
+        // count agrees. Unknown model-owned names must never be guessed.
+        if configured.len()!=count{
+            return Err(VoiceError::new("Unnamed acoustic basis differs from configured vocal modes"));
+        }
+        Ok(configured.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod acoustic_style_tests{
+    use super::*;
+    use crate::synthesis::voice::embedded::Record;
+    use crate::synthesis::stages::f0::style::STYLE_TYPE;
+
+    fn fixture(named:bool,labels:&[&str])->PreparedTree{
+        let plain=|children:Vec<usize>|Record{bytes:vec![0;16],children};
+        let mut bytes=if named{STYLE_TYPE.to_vec()}else{vec![0;16]};
+        bytes.extend((labels.len() as u32).to_le_bytes());
+        for name in labels{bytes.extend((name.len() as u32).to_le_bytes());bytes.extend(name.as_bytes());}
+        let records=vec![plain(vec![]),plain(vec![]),plain(vec![]),
+            plain(vec![0,1,2]),plain(vec![]),Record{bytes,children:vec![3,4]},
+            plain(vec![0,5])];
+        PreparedTree::prepare_embedded_records(records.into()).unwrap()
+    }
+    #[test]
+    fn acoustic_basis_order_wins_over_display_order(){
+        let tree=fixture(true,&["Powerful","Soft"]);
+        let catalogue=vec!["Soft".into(),"Powerful".into()];
+        assert_eq!(model_acoustic_style_names(&tree,&catalogue).unwrap(),["Powerful","Soft"]);
+        assert_eq!(model_acoustic_style_names(&tree,&[]).unwrap(),["Powerful","Soft"]);
+    }
+    #[test]
+    fn malformed_named_and_incompatible_unnamed_bases_are_rejected(){
+        assert!(model_acoustic_style_names(&fixture(true,&["Soft"]),&["Soft".into(),"Powerful".into()]).is_err());
+        assert!(model_acoustic_style_names(&fixture(true,&["Soft","Soft"]),&[]).is_err());
+        let legacy=fixture(false,&[]);
+        assert!(model_acoustic_style_names(&legacy,&[]).is_err());
+        assert_eq!(model_acoustic_style_names(&legacy,&["Soft".into(),"Powerful".into()]).unwrap(),["Soft","Powerful"]);
     }
 }
