@@ -62,6 +62,11 @@ pub(super) fn generate(
         if note_event.is_some() || text_event.is_some() {
             normal.reseed(current_note ^ current_text);
         }
+        // Always consume the seed events above, even on skipped frames.
+        // Only the draw cadence changes for the newer voice revisions.
+        if config.retained_noise_only && frame % config.stride != config.stride - 1 {
+            continue;
+        }
         let retain = frame >= first_frame && frame % config.stride == config.stride - 1;
         for _ in 0..width {
             let sample = normal.next_sample() * scale;
