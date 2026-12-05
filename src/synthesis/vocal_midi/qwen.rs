@@ -11,6 +11,16 @@ mod python_discovery;
 pub struct WorkerProgress{
     pub stage:String,
     pub detail:String,
+    pub metrics:Vec<StageMetric>,
+    pub elapsed_seconds:f64,
+}
+#[derive(Clone,Debug)]
+pub struct StageMetric{
+    pub stage:String,
+    pub seconds:f64,
+    pub cache_hit:Option<bool>,
+    pub success:bool,
+    pub memory:String,
 }
 pub type ProgressSink=std::sync::Arc<std::sync::Mutex<WorkerProgress>>;
 thread_local!{
@@ -22,7 +32,25 @@ pub fn with_progress<T>(sink:ProgressSink,work:impl FnOnce()->T)->T{
         fn drop(&mut self){PROGRESS.with(|p|{p.replace(self.0.take());});}
     }
     let _restore=Restore(PROGRESS.with(|p|p.replace(Some(sink))));
-    work()
+    let started=Instant::now();
+    let result=work();
+    PROGRESS.with(|p|{
+        if let Some(sink)=p.borrow().as_ref(){
+            if let Ok(mut state)=sink.lock(){state.elapsed_seconds=started.elapsed().as_secs_f64();}
+        }
+    });
+    result
+}
+fn record_metric(stage:String,started:Instant,cache_hit:Option<bool>,success:bool,memory:String){
+    PROGRESS.with(|p|{
+        if let Some(sink)=p.borrow().as_ref(){
+            if let Ok(mut state)=sink.lock(){
+                if state.metrics.len()<128{
+                    state.metrics.push(StageMetric{stage,seconds:started.elapsed().as_secs_f64(),cache_hit,success,memory});
+                }
+            }
+        }
+    });
 }
 fn publish(stage:&str,detail:&str){
     PROGRESS.with(|p|{
@@ -69,6 +97,7 @@ pub struct Config {
     pub auto_download:bool,
     pub reuse_models:bool,
     pub reuse_idle_seconds:u32,
+    pub asr_batch_size:u32,
     pub asr: usize,
     pub device: String,
     pub language: String,
@@ -98,7 +127,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), auto_download:true, reuse_models:true, reuse_idle_seconds:300, asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
+        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), auto_download:true, reuse_models:true, reuse_idle_seconds:300, asr_batch_size:2, asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
     }
 }
 impl Config {
@@ -372,7 +401,17 @@ fn arg(s: &str) -> OsString { s.into() }
 mod resident;
 
 fn run(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duration) -> Result<String,String> {
-    resident::run(config,args,cancel,timeout)
+    let start=Instant::now();
+    let result=resident::run(config,args,cancel,timeout);
+    let action=args.first().and_then(|s|s.to_str()).unwrap_or("");
+    if action!="rmvpe"{
+        let eligible=matches!(action,"separate"|"transcribe"|"align_text"|"probe_runtime");
+        let message=result.as_ref().map(String::as_str).unwrap_or("");
+        let hit=eligible.then(||message.starts_with("Reused ")||message.starts_with("Reusing recent successful runtime check"));
+        let memory=message.lines().rev().find_map(|line|line.strip_prefix("RYNTHV_METRICS ")).unwrap_or("").chars().take(240).collect();
+        record_metric(worker_stage(args),start,hit,result.is_ok(),memory);
+    }
+    result
 }
 
 fn write_worker_scripts(scratch:&Scratch)->Result<PathBuf,String>{
@@ -590,6 +629,13 @@ fn fingerprint(path:&Path,cancel:&AtomicBool)->Result<[u8;32],String>{
     Ok(hash.finalize().into())
 }
 fn cached_rmvpe(config:&Config,source:&Path,f0:&Path,cache:&Path,threshold:f32,cancel:&AtomicBool)->Result<(),String>{
+    let started=Instant::now();
+    let result=cached_rmvpe_inner(config,source,f0,cache,threshold,cancel);
+    let hit=result.as_ref().ok().copied();
+    record_metric("RMVPE: pitch analysis".into(),started,hit,result.is_ok(),String::new());
+    result.map(|_|())
+}
+fn cached_rmvpe_inner(config:&Config,source:&Path,f0:&Path,cache:&Path,threshold:f32,cancel:&AtomicBool)->Result<bool,String>{
     let model=config.rmvpe_path()?;
     let key=PitchKey{audio:fingerprint(source,cancel)?,model:fingerprint(&model,cancel)?,python:config.python_path()?,
         provider:config.rmvpe_device.clone(),threshold:threshold.to_bits(),mixed:config.mixed_vocals};
@@ -599,7 +645,7 @@ fn cached_rmvpe(config:&Config,source:&Path,f0:&Path,cache:&Path,threshold:f32,c
                 if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
                 fs::write(cache,bytes).map_err(|e|e.to_string())?;
                 publish("RMVPE: cached pitch evidence","Reused identical input/model/settings; no model reload");
-                return Ok(());
+                return Ok(true);
             }
         }
     }
@@ -613,7 +659,7 @@ fn cached_rmvpe(config:&Config,source:&Path,f0:&Path,cache:&Path,threshold:f32,c
     if bytes.len()<=8*1024*1024{
         if let Ok(mut slot)=PITCH_CACHE.lock(){*slot=Some((key,bytes));}
     }
-    Ok(())
+    Ok(false)
 }
 pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, known_text: Option<&str>, options: super::Options, cancel: &AtomicBool) -> Result<super::VocalTranscription,String> {
     if !config.pipeline_can_start(external_labels.is_some(),known_text.is_some()) { return Err("Configure the required environment/models first.".into()); }
@@ -666,6 +712,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     let slice_mode=match config.slice_mode.as_str(){"smart"=>"smart","energy"=>"energy",_=>"off"};
     let slice_min=config.slice_min.clamp(2,30);
     let slice_max=config.slice_max.clamp(slice_min,30);
+    let batch=config.asr_batch_size.clamp(1,4).to_string();
     // Smart slicing reuses the actual RMVPE voiced mask. Run ONNX once,
     // release the process, then ASR, then lyric-aware F0 finalization.
     let sliced_reference=known_text.is_some()&&external_labels.is_none()&&config.uses_sliced_reference();
@@ -701,7 +748,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         if text.trim().is_empty()||text.len()>65536{return Err("Known lyrics must contain 1–65536 UTF-8 bytes.".into());}
         let transcript=scratch.0.join("lyrics.txt");
         fs::write(&transcript,text).map_err(|e|e.to_string())?;
-        run(config,&[arg("transcribe"),config.model(config.selected())?.into_os_string(),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language),arg(slice_mode),arg(&slice_min.to_string()),arg(&slice_max.to_string()),if precompute{pitch_cache.as_os_str().to_owned()}else{OsString::new()},transcript.into_os_string()],cancel,Duration::from_secs(3600))?;
+        run(config,&[arg("transcribe"),config.model(config.selected())?.into_os_string(),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language),arg(slice_mode),arg(&slice_min.to_string()),arg(&slice_max.to_string()),if precompute{pitch_cache.as_os_str().to_owned()}else{OsString::new()},transcript.into_os_string(),arg(&batch)],cancel,Duration::from_secs(3600))?;
         Some(output.as_path())
     } else if let Some(text)=known_text.filter(|_|external_labels.is_none()) {
         if duration>280.0 {return Err("Known-lyrics alignment supports up to 280 seconds; split longer recordings.".into());}
@@ -711,7 +758,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         run(config,&[arg("align_text"),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),transcript.into_os_string(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language)],cancel,Duration::from_secs(3600))?;
         Some(output.as_path())
     } else if config.enabled && external_labels.is_none() {
-        run(config,&[arg("transcribe"),config.model(config.selected())?.into_os_string(),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language),arg(slice_mode),arg(&slice_min.to_string()),arg(&slice_max.to_string()),if precompute{pitch_cache.as_os_str().to_owned()}else{OsString::new()}],cancel,Duration::from_secs(3600))?;
+        run(config,&[arg("transcribe"),config.model(config.selected())?.into_os_string(),config.model(2)?.into_os_string(),source.as_os_str().to_owned(),output.as_os_str().to_owned(),arg(&config.device),arg(&config.language),arg(slice_mode),arg(&slice_min.to_string()),arg(&slice_max.to_string()),if precompute{pitch_cache.as_os_str().to_owned()}else{OsString::new()},OsString::new(),arg(&batch)],cancel,Duration::from_secs(3600))?;
         Some(output.as_path())
     } else { external_labels };
     let mut consonant_evidence=None;

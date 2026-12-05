@@ -91,6 +91,9 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
                     ui.add(Slider::new(&mut config.slice_min,2..=30).suffix(" s").text(t("目标最短片段","Target minimum slice","目標最短区間")));
                     config.slice_max=config.slice_max.max(config.slice_min);
                     ui.add(Slider::new(&mut config.slice_max,config.slice_min..=30).suffix(" s").text(t("最大片段","Maximum core slice","最大コア区間")));
+                    config.asr_batch_size=config.asr_batch_size.clamp(1,4);
+                    ui.add_enabled(!config.uses_tifa(),Slider::new(&mut config.asr_batch_size,1..=4).text(t("ASR 批量推理上限","ASR maximum batch","ASR 最大バッチ")));
+                    ui.weak(t("CUDA 显存不足时自动缩小批次；CPU 与未切片模式保持单条。1 为原有逐片行为。","CUDA allocation failures reduce batch size; CPU and unsliced mode use one item. 1 preserves single-slice behavior.","CUDA メモリ不足時はバッチ縮小。CPU・非分割時は1件。1は従来の逐次処理。"));
                 });
                 ui.weak(t("智能模式复用 RMVPE 有声掩码；关闭 RMVPE 时回退到能量切片。保留绝对时间轴、短片段和 250 ms 边界上下文。","Smart mode reuses the RMVPE voiced mask, falling back to energy without RMVPE. Preserves absolute time, short slices and 250 ms edge context.","スマート分割は RMVPE の有声マスクを再利用し、無効時はエネルギー分割。絶対時刻・短区間・250 ms の文脈を保持。"));
                 ui.add_enabled(!config.uses_tifa()&&config.slice_mode!="off",Checkbox::new(&mut config.sliced_reference,t("已知英语歌词：ASR 匹配后分片强制对齐（实验性）","Known English lyrics: match ASR then align slices (experimental)","既知の英語歌詞：ASR 照合後に区間アラインメント（実験的）")));
@@ -133,7 +136,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
             config.reuse_idle_seconds=config.reuse_idle_seconds.clamp(30,600);
             ui.add(Slider::new(&mut config.reuse_idle_seconds,30..=600).suffix(" s").text(t("模型空闲保留时间","Model idle retention","モデルの待機保持時間")));
         });
-        ui.weak(t("Qwen / Demucs 各保留一个模型；GPU 推理后尝试转存至 RAM。相同输入复用最近一次分离与歌词结果（最多 128 + 4 MiB）。释放模型内存同时清除结果缓存。","Keep one model bundle per backend and park GPU weights in RAM when safe. Identical inputs reuse the latest stem and lyrics (up to 128 + 4 MiB). Release also clears result caches.","各バックエンドのモデルを1つ保持し、可能な場合は RAM に退避。同一入力では直近の分離・歌詞結果を再利用（最大128 + 4 MiB）。解放で結果キャッシュも消去。"));
+        ui.weak(t("Qwen / Demucs 各保留一个模型；GPU 推理后尝试转存至 RAM。相同输入复用最近一次分离与歌词结果（最多 384 + 4 MiB）。释放模型内存同时清除结果缓存。","Keep one model bundle per backend and park GPU weights in RAM when safe. Identical inputs reuse the latest stem and lyrics (up to 384 + 4 MiB). Release also clears result caches.","各バックエンドのモデルを1つ保持し、可能な場合は RAM に退避。同一入力では直近の分離・歌詞結果を再利用（最大384 + 4 MiB）。解放で結果キャッシュも消去。"));
         ComboBox::from_id_salt("qwen-language").selected_text(&config.language).show_ui(ui,|ui| {
             for id in ["auto","Chinese","Cantonese","English","Japanese","Korean","Spanish","French","German","Russian","Italian","Portuguese"] { ui.selectable_value(&mut config.language,id.into(),id); }
         });
@@ -235,6 +238,25 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
     }
 }
 
+pub(super) fn show_metrics(ui:&mut Ui,sink:&qwen::ProgressSink,lang:UiLanguage){
+    let t=|zh:&'static str,en:&'static str,ja:&'static str|lang.text(zh,en,ja);
+    let Some(state)=sink.lock().ok().map(|s|s.clone())else{return;};
+    if state.metrics.is_empty(){return;}
+    ui.collapsing(t("转换性能统计","Conversion performance","変換性能統計"),|ui|{
+        let eligible=state.metrics.iter().filter(|m|m.success&&m.cache_hit.is_some()).count();
+        let hits=state.metrics.iter().filter(|m|m.success&&m.cache_hit==Some(true)).count();
+        ui.label(format!("{}: {:.2} s | {}: {}/{}",t("总耗时","Total time","総時間"),state.elapsed_seconds,t("本任务缓存命中","Job cache hits","キャッシュ命中"),hits,eligible));
+        for m in &state.metrics{
+            ui.horizontal_wrapped(|ui|{
+                ui.label(format!("{} · {:.2} s",m.stage,m.seconds));
+                if !m.success{ui.colored_label(Color32::LIGHT_RED,t("失败","Failed","失敗"));}
+                else if m.cache_hit==Some(true){ui.strong(t("缓存","Cache hit","キャッシュ"));}
+                if !m.memory.is_empty(){ui.weak(&m.memory);}
+            });
+        }
+        ui.weak(t("RAM 为 worker 采样 RSS；CUDA 为 PyTorch 分配器峰值，不是整卡显存。","RAM is sampled worker RSS; CUDA is PyTorch allocator peak, not total GPU VRAM.","RAM はワーカーの RSS、CUDA は PyTorch アロケータのピーク（GPU 全体ではない）。"));
+    });
+}
 pub(super) fn show_progress(ui:&mut Ui,sink:&qwen::ProgressSink){
     let state=sink.lock().ok().map(|s|s.clone());
     if let Some(state)=state.filter(|s|!s.stage.is_empty()){

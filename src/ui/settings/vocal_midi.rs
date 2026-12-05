@@ -172,6 +172,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
     }
     if let Some(error) = &tool.error { ui.colored_label(Color32::LIGHT_RED,error); }
+    if !busy { models::show_metrics(ui,&tool.progress,lang); }
     if tool.result.is_none(){tool.calibration=None;tool.quick_settings=None;tool.review.reset();}
     if let Some((_,cancel))=&tool.calibration_job{
         ui.horizontal(|ui|{ui.spinner();ui.label(t("正在比较分割参数…","Comparing segmentation parameters…","分割パラメータを比較中…"));if ui.button(t("取消","Cancel","キャンセル")).clicked(){cancel.store(true,Ordering::Relaxed);}});

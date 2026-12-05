@@ -12,6 +12,40 @@ from slicing import plan_slices, merge_labels
 from lyrics_match import assign_reference,stitch_reference
 
 class WorkerTests(unittest.TestCase):
+    def test_qwen_components_independently_reused(self):
+        import qwen
+        from unittest.mock import patch, Mock
+        asr, aligner=object(),object()
+        a,b=Mock(return_value=asr),Mock(return_value=aligner)
+        with patch.object(qwen,"_RESIDENT",True), patch.object(qwen,"_QWEN_SLOTS",{}):
+            self.assertIs(qwen.qwen_component("asr",("asr",),"cpu",a),asr)
+            self.assertIs(qwen.qwen_component("aligner",("aligner",),"cpu",b),aligner)
+            self.assertIs(qwen.qwen_component("aligner",("aligner",),"cpu",b),aligner)
+            a.assert_called_once()
+            b.assert_called_once()
+            with self.assertRaisesRegex(RuntimeError,"identity changed"):
+                qwen.qwen_component("aligner",("different",),"cpu",b)
+
+    def test_batch_retry_preserves_order_and_does_not_hide_other_errors(self):
+        import qwen
+        from unittest.mock import Mock
+        class OOM(RuntimeError):
+            pass
+        torch=SimpleNamespace(cuda=SimpleNamespace(OutOfMemoryError=OOM,empty_cache=Mock()))
+        batches=[]
+        def invoke(items):
+            batches.append(list(items))
+            if len(items)>2:
+                raise OOM("mock GPU allocation")
+            return [x*10 for x in items]
+        self.assertEqual(qwen.qwen_batch_call(torch,4,[1,2,3,4,5],invoke),[10,20,30,40,50])
+        self.assertEqual(batches,[[1,2,3,4],[1,2],[3,4],[5]])
+        torch.cuda.empty_cache.assert_called_once()
+        with self.assertRaisesRegex(ValueError,"real error"):
+            qwen.qwen_batch_call(torch,2,[1,2],lambda _: (_ for _ in ()).throw(ValueError("real error")))
+        with self.assertRaisesRegex(RuntimeError,"result count"):
+            qwen.qwen_batch_call(torch,2,[1,2],lambda _: [1])
+
     def test_resident_slot_reuses_factory_and_rejects_changed_identity(self):
         import qwen
         from unittest.mock import patch, Mock

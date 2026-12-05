@@ -66,7 +66,16 @@ fn worker_key(config:&Config,args:&[OsString])->Option<Key>{
     let path=|i:usize|args.get(i).map(|value|PathBuf::from(value.as_os_str()));
     let (backend,roots,device_idx)=match action{
         "transcribe"=>(Backend::Qwen,vec![path(1)?,path(2)?],5),
-        "align_text"=>(Backend::Qwen,vec![path(1)?],5),
+        "align_text"=>{
+            // Include the selected ASR identity when already installed so
+            // direct alignment can share the ASR worker without loading ASR.
+            let aligner=path(1)?;
+            let roots=match config.model(config.selected()){
+                Ok(asr) if super::model_files_present(&asr)=>vec![asr,aligner],
+                _=>vec![aligner],
+            };
+            (Backend::Qwen,roots,5)
+        },
         "separate"=>{
             let root=path(1)?;
             let repo=match args.get(2)?.to_str()?{
@@ -93,8 +102,31 @@ fn worker_key(config:&Config,args:&[OsString])->Option<Key>{
 // Output reuse is independent of the lifetime of the heavyweight workers.
 // Only a single successful result per backend is retained in RAM. No
 // persistent user-audio files or lyrics are written outside job scratch.
-const STEM_LIMIT:u64=128*1024*1024;
+const STEM_LIMIT:u64=384*1024*1024;
 const LABEL_LIMIT:u64=4*1024*1024;
+// Large stems remain RAM-only. Require known physical memory headroom
+// before reserving more than the original 128 MiB budget.
+#[cfg(target_os="linux")]
+fn available_memory()->Option<u64>{
+    let text=fs::read_to_string("/proc/meminfo").ok()?;
+    text.lines().find_map(|line|line.strip_prefix("MemAvailable:")?
+        .split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024))
+}
+#[cfg(windows)]
+fn available_memory()->Option<u64>{
+    #[repr(C)]
+    struct MemoryStatus{length:u32,load:u32,total_phys:u64,avail_phys:u64,total_page:u64,avail_page:u64,total_virtual:u64,avail_virtual:u64,avail_extended:u64}
+    #[link(name="kernel32")]
+    unsafe extern "system"{fn GlobalMemoryStatusEx(buffer:*mut MemoryStatus)->i32;}
+    let mut status=MemoryStatus{length:std::mem::size_of::<MemoryStatus>() as u32,load:0,total_phys:0,avail_phys:0,total_page:0,avail_page:0,total_virtual:0,avail_virtual:0,avail_extended:0};
+    // SAFETY: the initialized C-compatible buffer is valid for the call.
+    if unsafe{GlobalMemoryStatusEx(&mut status)}==0{None}else{Some(status.avail_phys.min(status.avail_page))}
+}
+#[cfg(not(any(windows,target_os="linux")))]
+fn available_memory()->Option<u64>{None}
+fn allow_stem_size(size:u64,available:Option<u64>)->bool{
+    size<=128*1024*1024||available.is_some_and(|free|free>=size.saturating_add(1024*1024*1024))
+}
 #[derive(Debug,PartialEq,Eq)]
 struct StageKey{
     model:Key,
@@ -114,7 +146,7 @@ fn stage_spec(model:&Key,args:&[OsString],cancel:&AtomicBool)->Result<Option<Sta
     let (audio,output,settings,extra)=match model.action.as_str(){
         "separate" if args.len()==6=>(3,4,&args[6..6],vec![]),
         "align_text" if args.len()==7=>(2,4,&args[6..7],vec![args.get(3)]),
-        "transcribe" if (10..=12).contains(&args.len())=>(3,4,&args[6..10],vec![args.get(10),args.get(11)]),
+        "transcribe" if (10..=13).contains(&args.len())=>(3,4,&args[6..10],vec![args.get(10),args.get(11)]),
         _=>return Ok(None),
     };
     let mut auxiliary=Vec::new();
@@ -124,9 +156,11 @@ fn stage_spec(model:&Key,args:&[OsString],cancel:&AtomicBool)->Result<Option<Sta
             None=>None,
         });
     }
+    let mut settings=settings.to_vec();
+    if model.action=="transcribe"{settings.push(args.get(12).cloned().unwrap_or_else(||"2".into()));}
     Ok(Some(StageSpec{
         key:StageKey{model:model.clone(),audio:fingerprint(Path::new(&args[audio]),cancel)?,
-            settings:settings.to_vec(),auxiliary},
+            settings,auxiliary},
         output:PathBuf::from(args[output].as_os_str()),
     }))
 }
@@ -135,6 +169,9 @@ fn store_stage(spec:StageSpec,cancel:&AtomicBool)->Option<StageMemo>{
     let mut file=fs::File::open(&spec.output).ok()?;
     let size=file.metadata().ok()?.len();
     if size==0||size>limit{return None;}
+    if spec.key.model.backend==Backend::Demucs&&!allow_stem_size(size,available_memory()){
+        return None;
+    }
     // Validate timed lyrics with the same parser used by final synthesis.
     if spec.key.model.backend==Backend::Qwen&&super::super::read_labels(&spec.output).ok()?.is_empty(){
         return None;
@@ -166,6 +203,11 @@ fn restore_stage(memo:&StageMemo,output:&Path,cancel:&AtomicBool)->Result<(),Str
     }
     if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
     Ok(())
+}
+
+fn same_worker(a:&Key,b:&Key)->bool{
+    a.backend==b.backend&&a.python==b.python&&a.python_path==b.python_path&&a.device==b.device
+        &&a.roots==b.roots&&a.models==b.models&&(a.backend==Backend::Qwen||a.action==b.action)
 }
 
 struct ProbeMemo{
@@ -257,7 +299,9 @@ impl Worker{
             &&matches!(self.child.try_wait(),Ok(None))
     }
     fn reusable(&mut self,key:&Key,idle_seconds:u32)->bool{
-        &self.key==key&&self.idle_seconds==idle_seconds&&self.alive()
+        // Qwen uses independent lazy ASR and aligner components. Model
+        // identities still must match; action mode alone is not a mismatch.
+        same_worker(&self.key,key)&&self.idle_seconds==idle_seconds&&self.alive()
     }
     fn execute(&mut self,args:&[OsString],cancel:&AtomicBool,timeout:Duration)->Result<Outcome,String>{
         let log=self.scratch.0.join("resident.log");
@@ -356,7 +400,7 @@ pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Dur
             if let Some(memo)=pool.probe.as_ref(){
                 if memo.python==python&&memo.args.as_slice()==args&&memo.checked.elapsed()<Duration::from_secs(60){
                     publish("Python environment","Reusing recent successful runtime check");
-                    return Ok(memo.message.clone());
+                    return Ok(format!("Reused successful runtime probe: {}",memo.message));
                 }
             }
             let message=run_once(config,args,cancel,timeout)?;
@@ -440,6 +484,24 @@ mod tests{
         fs::write(&python,b"test").unwrap();
         Key{backend,action:action.into(),python:stamp(&python).unwrap(),python_path:python,
             device:"cpu".into(),roots:vec![],models:vec![]}
+    }
+    #[test]
+    fn qwen_modes_share_worker_but_not_result_identity(){
+        let scratch=Scratch::new().unwrap();
+        let a=fake_key(&scratch,Backend::Qwen,"transcribe");
+        let mut b=a.clone();
+        b.action="align_text".into();
+        assert!(same_worker(&a,&b));
+        assert_ne!(a,b);
+        b.device="cuda".into();
+        assert!(!same_worker(&a,&b));
+    }
+    #[test]
+    fn large_stem_requires_known_headroom(){
+        assert!(allow_stem_size(128*1024*1024,None));
+        assert!(!allow_stem_size(256*1024*1024,None));
+        assert!(!allow_stem_size(256*1024*1024,Some(1024*1024*1024)));
+        assert!(allow_stem_size(384*1024*1024,Some(2*1024*1024*1024)));
     }
     #[test]
     fn stage_identity_ignores_scratch_paths_but_tracks_actual_inputs(){
