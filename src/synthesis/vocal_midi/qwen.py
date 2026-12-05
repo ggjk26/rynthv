@@ -197,6 +197,52 @@ def park_model():
         print("Model parking unavailable; releasing worker:", error, flush=True)
         return False
 
+def memory_metrics():
+    """Best-effort worker RSS and PyTorch allocator peaks (not total GPU VRAM)."""
+    values = []
+    try:
+        if sys.platform.startswith("linux"):
+            with open("/proc/self/status", encoding="ascii") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        values.append(f"RAM RSS {int(line.split()[1])/1024:.0f} MiB")
+                        break
+        elif sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+            class Counters(ctypes.Structure):
+                _fields_ = [("cb",wintypes.DWORD),("faults",wintypes.DWORD)] + [
+                    (name,ctypes.c_size_t) for name in
+                    ("peak_working","working","quota_peak_paged","quota_paged",
+                     "quota_peak_nonpaged","quota_nonpaged","pagefile","peak_pagefile")]
+            counter=Counters()
+            counter.cb=ctypes.sizeof(counter)
+            current=ctypes.windll.kernel32.GetCurrentProcess
+            current.restype=wintypes.HANDLE
+            query=ctypes.windll.psapi.GetProcessMemoryInfo
+            query.argtypes=[wintypes.HANDLE,ctypes.POINTER(Counters),wintypes.DWORD]
+            if query(current(),ctypes.byref(counter),counter.cb):
+                values.append(f"RAM RSS {counter.working/2**20:.0f} MiB")
+    except Exception:
+        pass
+    try:
+        torch=sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_initialized():
+            values.append(f"CUDA peak allocated {torch.cuda.max_memory_allocated()/2**20:.0f} MiB")
+            values.append(f"peak reserved {torch.cuda.max_memory_reserved()/2**20:.0f} MiB")
+    except Exception:
+        pass
+    if values:
+        print("RYNTHV_METRICS " + " | ".join(values),flush=True)
+
+def reset_memory_metrics():
+    try:
+        torch=sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_initialized():
+            torch.cuda.reset_peak_memory_stats()
+    except Exception:
+        pass
+
 def resident_loop(directory, idle_seconds=120):
     import queue
     import threading
@@ -234,8 +280,10 @@ def resident_loop(directory, idle_seconds=120):
         reusable = False
         retry_cold = False
         try:
+            reset_memory_metrics()
             allowed[args[0]](*args[1:])
             success = True
+            memory_metrics()
             reusable = park_model()
         except ResidentRestoreError:
             retry_cold = True
@@ -448,8 +496,12 @@ def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", 
     # Batching is opt-in/configurable and limited to sliced jobs.
     if target=="cpu" or slice_mode=="off":
         batch_size=1
-    elif torch.cuda.mem_get_info()[0] < 3*1024**3:
-        batch_size=1
+    else:
+        try:
+            if torch.cuda.mem_get_info()[0] < 3*1024**3:
+                batch_size=1
+        except Exception:
+            batch_size=1
     model.max_inference_batch_size=1
     selected_language=None if language=="auto" else language
     if reference_path and (language!="English" or slice_mode=="off"):
@@ -1433,6 +1485,8 @@ def main():
         subprocess.check_call([sys.executable, "-m", "pip", "install", "gdown", "soundfile"])
     else:
         raise ValueError("Unknown worker action")
+    if action in ("transcribe","align_text","separate","rmvpe","finalize_rmvpe"):
+        memory_metrics()
 
 if __name__ == "__main__":
     main()
