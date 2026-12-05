@@ -45,8 +45,9 @@ pub struct FeatureNetwork<'a> {
     children: [usize; 10],
     configuration: FeatureConfiguration,
     note_input_channels: usize,
-    phone_embedding: Embedding,
-    language_embedding: Embedding,
+    phone_embedding: Option<Embedding>,
+    language_embedding: Option<Embedding>,
+    phonetic_projection: Option<phonetic_projection::PhoneticProjection<'a>>,
 }
 
 pub struct FeatureInputs<'a> {
@@ -87,6 +88,12 @@ pub struct FrameConditioning {
 }
 
 impl FeatureNetwork<'_> {
+    pub fn uses_phonetic_descriptors(&self)->bool{self.phonetic_projection.is_some()}
+    pub fn phone_is_vowel(&self,phone:&super::TimedPhone)->Result<bool>{
+        if let Some(projection)=&self.phonetic_projection{return projection.is_vowel(phone);}
+        let resolved=self.tree.resolve_phone(&phone.language,&phone.token)?;
+        Ok(matches!(resolved.source_class,Some("vowel"|"diphthong")))
+    }
     pub fn configuration(&self) -> FeatureConfiguration {
         self.configuration
     }
