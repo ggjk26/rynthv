@@ -139,6 +139,49 @@ mod tests{
         out
     }
     #[test]
+    fn descriptor_projection_runs_real_affine_and_language_embedding(){
+        use crate::synthesis::{
+            inference::{affine::AFFINE_TYPE_ID,ops::{embedding::EMBEDDING_TYPE_ID,range_normalizer::RANGE_NORMALIZER_TYPE_ID}},
+            stages::f0::{TimedPhone,features::phonetic_projection::{PhoneticProjection,PHONETIC_FEATURE_TYPE_ID,PHONETIC_NOTE_FRONTEND_TYPE_ID}},
+            voice::{PreparedTree,embedded::Record},
+        };
+        fn node(id:[u8;16],children:Vec<usize>,payload:Vec<u8>)->Record{
+            let mut bytes=id.to_vec();bytes.extend(payload);Record{bytes,children}
+        }
+        fn vector(values:&[f32])->Record{
+            let mut payload=(values.len() as u32).to_le_bytes().to_vec();
+            for value in values{payload.extend(value.to_le_bytes());}
+            node([0x19,0xd7,0x8b,0x4c,0x9d,0x82,0x95,0xbe,0x5d,0x83,0x3b,0x1e,0x99,0x97,0x82,0x44],vec![],payload)
+        }
+        fn matrix(rows:u32,columns:u32,values:&[f32])->Record{
+            let mut payload=rows.to_le_bytes().to_vec();payload.extend(columns.to_le_bytes());
+            for value in values{payload.extend(value.to_le_bytes());}
+            node([0x16,0xff,0x49,0x6e,0xfa,0x84,0x6a,0x4f,0xd8,0xf6,0xcb,0xce,0x85,0x85,0x6b,0x3d],vec![],payload)
+        }
+        let mut weights=[0.0;73];weights[0]=2.0;
+        let words=[0u16,0,1,1,1,1,1,1].into_iter().flat_map(u16::to_le_bytes).collect();
+        let records=vec![
+            Record{bytes:fixture(),children:vec![]},
+            vector(&[0.0]),vector(&[1.0]),vector(&[-1.0,1.0]),
+            node(RANGE_NORMALIZER_TYPE_ID,vec![1,2,3],vec![]),
+            node(PHONETIC_NOTE_FRONTEND_TYPE_ID,vec![0,4,4],vec![]),
+            matrix(1,73,&weights),node(AFFINE_TYPE_ID,vec![6],vec![]),
+            matrix(1,2,&[10.0,20.0]),node(EMBEDDING_TYPE_ID,vec![8],vec![]),
+            node([0;16],vec![],vec![]),
+            node(PHONETIC_FEATURE_TYPE_ID,vec![7,9,10,10,10,10,10,10,10,10],words),
+            node([0;16],vec![5,11],vec![]),
+        ];
+        let tree=PreparedTree::prepare_embedded_records(records.into()).unwrap();
+        let p=PhoneticProjection::prepare(&tree,11).unwrap();
+        let phone=|lang:&str,token:&str|TimedPhone{note_index:0,language:lang.into(),token:token.into(),frames:4};
+        let result=p.encode(&[phone("english","a"),phone("japanese-romaji","a")]).unwrap();
+        assert_eq!(result.phone_embeddings.values,[1.0,2.0]);
+        assert_eq!(result.language_embeddings.values,[10.0,20.0]);
+        assert_eq!(result.vowels,[true,true]);
+        assert!(p.encode(&[phone("english","unknown")]).is_err());
+        assert!(PhoneticProjection::prepare(&tree,10).is_err());
+    }
+    #[test]
     fn exact_language_wins_and_common_row_falls_back(){
         let map=PhoneticMap::parse(&fixture()).unwrap();
         assert_eq!(map.len(),2);
