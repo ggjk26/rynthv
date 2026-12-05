@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 use std::{ffi::OsString, fs, io::{Read, Seek, SeekFrom}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
 
+#[path="../inference/affine/device/python.rs"]
+mod python_discovery;
+
 /// Latest worker stage and bounded log excerpt. A job owns its own sink;
 /// simultaneous editors never share a global progress stream.
 #[derive(Clone,Debug,Default)]
@@ -170,12 +173,12 @@ impl Config {
         self.rosvot_path().is_ok_and(|root| root.is_absolute() && root.join("inference/rosvot.py").is_file()
             && ["rosvot","rwbd","rmvpe"].iter().all(|name| root.join("checkpoints").join(name).join("model.pt").metadata().is_ok_and(|m|m.len()>0))
             && ["rosvot","rwbd"].iter().all(|name| root.join("checkpoints").join(name).join("config.yaml").is_file()))
-            && self.rosvot_config().python_path().is_ok()
+            && !self.rosvot_python.as_os_str().is_empty() && self.rosvot_config().python_path().is_ok()
     }
     pub fn rosvot_config(&self) -> Self { let mut c = self.clone(); c.python = self.rosvot_python.clone(); c }
     pub fn uses_tifa(&self)->bool{self.aligner=="tifa"}
     pub fn tifa_config(&self)->Self{let mut c=self.clone();c.python=self.tifa_python.clone();c}
-    pub fn tifa_present(&self)->bool{self.tifa_config().python_path().is_ok()&&self.tifa_root.is_absolute()&&self.tifa_root.join("inference/TiFA/aligner.py").is_file()&&self.tifa_model.is_absolute()&&["config.json","vocabulary.json","spectrogram.onnx","prepare.onnx","score.onnx","select.onnx","model.onnx"].iter().all(|x|self.tifa_model.join(x).metadata().is_ok_and(|m|m.is_file()&&m.len()>0))}
+    pub fn tifa_present(&self)->bool{!self.tifa_python.as_os_str().is_empty()&&self.tifa_config().python_path().is_ok()&&self.tifa_root.is_absolute()&&self.tifa_root.join("inference/TiFA/aligner.py").is_file()&&self.tifa_model.is_absolute()&&["config.json","vocabulary.json","spectrogram.onnx","prepare.onnx","score.onnx","select.onnx","model.onnx"].iter().all(|x|self.tifa_model.join(x).metadata().is_ok_and(|m|m.is_file()&&m.len()>0))}
     pub fn uses_sliced_reference(&self)->bool{!self.uses_tifa()&&self.sliced_reference&&self.language=="English"&&matches!(self.slice_mode.as_str(),"smart"|"energy")}
     fn required_qwen(&self,external_labels:bool,known_text:bool)->Vec<usize>{
         if external_labels||!self.enabled{return vec![];}
@@ -215,10 +218,9 @@ impl Config {
     }
     pub fn selected(&self) -> usize { self.asr.min(1) }
     pub fn python_path(&self) -> Result<PathBuf, String> {
-        let path = &self.python;
-        let path = if path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("pythonw.exe")) { path.with_file_name("python.exe") } else { path.clone() };
-        if !path.is_absolute() || !path.is_file() { return Err("Select an existing absolute Python executable (prefer a dedicated Python 3.12 virtual environment).".into()); }
-        Ok(path)
+        python_discovery::candidates_for(&self.python, &self.device).into_iter()
+            .find(|p|p.is_absolute()&&p.is_file())
+            .ok_or_else(||"No Python executable found. Select Python 3.10–3.13 or install a dedicated environment.".into())
     }
     pub fn ready(&self) -> bool {
         self.python_path().is_ok() && self.model(self.selected()).is_ok_and(|p|model_files_present(&p))
@@ -411,12 +413,72 @@ fn run(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duratio
     if !status.success() { Err(format!("Qwen worker failed ({status}):\n{message}")) } else { Ok(message) }
 }
 
+fn requirements(config:&Config, external_labels:bool,known_text:bool)->String{
+    let mut req=Vec::new();
+    if !config.required_qwen(external_labels,known_text).is_empty(){req.push("qwen");}
+    if config.separation{req.push("demucs");}
+    if config.rmvpe&&!config.rosvot{req.push("rmvpe_onnx");}
+    if config.mixed_vocals||config.separation||config.rmvpe{req.extend(["soundfile","scipy"]);}
+    if config.auto_download&&!config.missing_models(external_labels,known_text).is_empty(){req.push("huggingface_hub");}
+    req.join(",")
+}
+fn resolve_runtime(config:&Config,required:&str,cancel:&AtomicBool)->Result<Config,String>{
+    let mut errors=Vec::new();
+    for path in python_discovery::candidates_for(&config.python,&config.device){
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+        if !path.is_absolute()||!path.is_file(){continue;}
+        let mut selected=config.clone();
+        selected.python=path.clone();
+        publish("Discover Python",&path.display().to_string());
+        match run(&selected,&[arg("probe_runtime"),arg(&config.device),arg(&config.rmvpe_device),arg(required)],cancel,Duration::from_secs(30)){
+            Ok(message)=>{publish("Python environment",&message);return Ok(selected);}
+            Err(error)=>errors.push(format!("{}: {}",path.display(),error.chars().take(500).collect::<String>())),
+        }
+    }
+    Err(format!("No compatible Python environment (requirements: {required}). Select a compatible Python 3.10–3.13 executable.\n{}",errors.join("\n")))
+}
 pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<String,String> {
+    let resolved;
+    let config=if config.python.as_os_str().is_empty(){
+        let required=match action{
+            Action::PrepareEnabled=>return prepare_models(config,false,false,cancel),
+            Action::TifaProbe|Action::RosvotSource|Action::RosvotWeights|Action::RosvotHelper|Action::RosvotProbe=>None,
+            Action::Probe=>Some("qwen"),
+            Action::Install|Action::InstallDemucs=>Some("torch"),
+            Action::Download(_)|Action::DownloadPair|Action::DownloadRmvpe=>Some("huggingface_hub"),
+            Action::DownloadDemucs=>Some("demucs,huggingface_hub"),
+            Action::ProbeExtra=>Some(""),
+            Action::InstallRmvpe=>Some(""),
+        };
+        if let Some(required)=required{resolved=resolve_runtime(config,required,cancel)?;&resolved}else{config}
+    }else{config};
     let download = |index: usize| -> Result<String,String> {
         let found=config.model(index)?;
-        if model_files_present(&found){publish(&format!("Verify: {}",MODELS[index]),"");verify_qwen(&found,cancel)?;return Ok(format!("Model structure verified: {}",found.display()));}
         let path=config.qwen_destination(index)?;
         let name = MODELS.get(index).ok_or("Unknown model")?;
+        if model_files_present(&found){
+            publish(&format!("Verify: {name}"),"");
+            match verify_qwen(&found,cancel){
+                Ok(())=>return Ok(format!("Model structure verified: {}",found.display())),
+                Err(error)=>{
+                    if cancel.load(Ordering::Relaxed)||found!=path||!config.overrides[index].as_os_str().is_empty()
+                        ||fs::symlink_metadata(&path).map_or(true,|m|!m.is_dir()||m.file_type().is_symlink()){return Err(error);}
+                    // Repair only the default managed destination; never rewrite external caches.
+                    let staging=path.with_file_name(format!("{name}.repair"));
+                    if fs::symlink_metadata(&staging).is_ok_and(|m|!m.is_dir()||m.file_type().is_symlink()){return Err("Unsafe repair staging directory".into());}
+                    run(config,&[arg("download"),arg(name),staging.as_os_str().to_owned()],cancel,Duration::from_secs(7200))?;
+                    verify_qwen(&staging,cancel)?;
+                    if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+                    let backup=path.with_file_name(format!("{name}.corrupt-{}",uuid::Uuid::new_v4()));
+                    fs::rename(&path,&backup).map_err(|e|e.to_string())?;
+                    if let Err(e)=fs::rename(&staging,&path){
+                        let restored=fs::rename(&backup,&path);
+                        return Err(format!("Repair publication failed: {e}; rollback: {restored:?}; backup: {}",backup.display()));
+                    }
+                    return Ok(format!("Repaired {name}; original preserved at {}",backup.display()));
+                }
+            }
+        }
         let message = run(config, &[arg("download"),arg(name),path.as_os_str().to_owned()],cancel,Duration::from_secs(7200))?;
         if !model_files_present(&path) { return Err("Download ended but model weights/config are incomplete".into()); }
         publish(&format!("Verify: {name}"),"");
@@ -434,7 +496,11 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
         Action::InstallDemucs => run(config,&[arg("install_extra"),arg("demucs")],cancel,Duration::from_secs(1800)),
         Action::InstallRmvpe => run(config,&[arg("install_extra"),arg("rmvpe")],cancel,Duration::from_secs(1800)),
         Action::DownloadDemucs => run(config,&[arg("download_demucs"),config.demucs_path()?.into_os_string(),arg(config.demucs_name())],cancel,Duration::from_secs(7200)),
-        Action::DownloadRmvpe => run(config,&[arg("download_rmvpe"),config.rmvpe_path()?.into_os_string()],cancel,Duration::from_secs(7200)),
+        Action::DownloadRmvpe => {
+            let path=config.rmvpe_path()?;
+            let managed=config.rmvpe_model.as_os_str().is_empty()&&path==config.model_root()?.join("rmvpe").join("rmvpe.onnx");
+            run(config,&[arg("download_rmvpe"),path.into_os_string(),arg(if managed{"1"}else{"0"})],cancel,Duration::from_secs(7200))
+        },
         Action::RosvotSource => run(&config.rosvot_config(),&[arg("rosvot_setup"),config.rosvot_path()?.into_os_string(),arg("source")],cancel,Duration::from_secs(1800)),
         Action::RosvotWeights => run(&config.rosvot_config(),&[arg("rosvot_setup"),config.rosvot_path()?.into_os_string(),arg("weights")],cancel,Duration::from_secs(7200)),
         Action::RosvotHelper => run(&config.rosvot_config(),&[arg("rosvot_install_helper")],cancel,Duration::from_secs(1800)),
@@ -444,11 +510,17 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
 
 pub fn prepare_models(config:&Config,external_labels:bool,known_text:bool,cancel:&AtomicBool)->Result<String,String>{
     if !config.environment_ready(external_labels,known_text){return Err("Configure the selected Python environment/language and any manually managed backend first.".into());}
+    let resolved;
+    let req=requirements(config,external_labels,known_text);
+    let config=if config.python.as_os_str().is_empty()&&!req.is_empty(){
+        resolved=resolve_runtime(config,&req,cancel)?;&resolved
+    }else{config};
     let mut messages=Vec::new();
     let check=||if cancel.load(Ordering::Relaxed){Err("Cancelled".to_owned())}else{Ok(())};
     for i in config.required_qwen(external_labels,known_text){
         check()?;
-        if !config.model(i).is_ok_and(|p|model_files_present(&p)){messages.push(manage(config,Action::Download(i),cancel)?);}
+        let found=config.model(i)?;
+        if !model_files_present(&found)||verify_qwen(&found,cancel).is_err(){messages.push(manage(config,Action::Download(i),cancel)?);}
     }
     check()?;
     if config.separation&&!config.demucs_present(){
@@ -456,7 +528,8 @@ pub fn prepare_models(config:&Config,external_labels:bool,known_text:bool,cancel
         if !config.demucs_present(){return Err("Demucs download finished but its cache is incomplete".into());}
     }
     check()?;
-    if config.rmvpe&&!config.rosvot&&!config.rmvpe_present(){
+    if config.rmvpe&&!config.rosvot&&(!config.rmvpe_present()||
+        (config.rmvpe_model.as_os_str().is_empty()&&config.rmvpe_path()?==config.model_root()?.join("rmvpe").join("rmvpe.onnx"))){
         messages.push(manage(config,Action::DownloadRmvpe,cancel)?);
         if !config.rmvpe_present(){return Err("RMVPE download finished but the ONNX file is missing".into());}
     }
@@ -469,6 +542,9 @@ pub fn prepare_models(config:&Config,external_labels:bool,known_text:bool,cancel
 pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, known_text: Option<&str>, options: super::Options, cancel: &AtomicBool) -> Result<super::VocalTranscription,String> {
     if !config.pipeline_can_start(external_labels.is_some(),known_text.is_some()) { return Err("Configure the required environment/models first.".into()); }
     if !path.is_file(){return Err("Input audio file is missing".into());}
+    let resolved;
+    let req=requirements(config,external_labels.is_some(),known_text.is_some());
+    let config=if !req.is_empty(){resolved=resolve_runtime(config,&req,cancel)?;&resolved}else{config};
     let mut grid=external_labels.filter(|p|super::textgrid::is_textgrid(p)).map(super::textgrid::load).transpose()?;
     let scratch = Scratch::new()?;
     let normalized=scratch.0.join("textgrid-labels.json");
