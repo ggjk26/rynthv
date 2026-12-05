@@ -187,6 +187,11 @@ impl<'a> ModelRuntime<'a> {
                     .map_err(error)?;
                 output
             }
+            PreparedModule::RmsNorm(operator) => {
+                let mut output=Sequence::zeros(input.frames,input.channels)?;
+                operator.execute_batch(&input.values,&mut output.values,input.frames).map_err(error)?;
+                output
+            }
             PreparedModule::ChannelAffine(operator) => {
                 let mut output = Sequence::zeros(input.frames, input.channels)?;
                 operator
