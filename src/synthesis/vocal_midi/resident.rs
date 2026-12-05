@@ -66,7 +66,16 @@ fn worker_key(config:&Config,args:&[OsString])->Option<Key>{
     let path=|i:usize|args.get(i).map(|value|PathBuf::from(value.as_os_str()));
     let (backend,roots,device_idx)=match action{
         "transcribe"=>(Backend::Qwen,vec![path(1)?,path(2)?],5),
-        "align_text"=>(Backend::Qwen,vec![path(1)?],5),
+        "align_text"=>{
+            // Include the selected ASR identity when already installed so
+            // direct alignment can share the ASR worker without loading ASR.
+            let aligner=path(1)?;
+            let roots=match config.model(config.selected()){
+                Ok(asr) if super::model_files_present(&asr)=>vec![asr,aligner],
+                _=>vec![aligner],
+            };
+            (Backend::Qwen,roots,5)
+        },
         "separate"=>{
             let root=path(1)?;
             let repo=match args.get(2)?.to_str()?{
@@ -93,7 +102,7 @@ fn worker_key(config:&Config,args:&[OsString])->Option<Key>{
 // Output reuse is independent of the lifetime of the heavyweight workers.
 // Only a single successful result per backend is retained in RAM. No
 // persistent user-audio files or lyrics are written outside job scratch.
-const STEM_LIMIT:u64=128*1024*1024;
+const STEM_LIMIT:u64=384*1024*1024;
 const LABEL_LIMIT:u64=4*1024*1024;
 #[derive(Debug,PartialEq,Eq)]
 struct StageKey{
@@ -114,7 +123,7 @@ fn stage_spec(model:&Key,args:&[OsString],cancel:&AtomicBool)->Result<Option<Sta
     let (audio,output,settings,extra)=match model.action.as_str(){
         "separate" if args.len()==6=>(3,4,&args[6..6],vec![]),
         "align_text" if args.len()==7=>(2,4,&args[6..7],vec![args.get(3)]),
-        "transcribe" if (10..=12).contains(&args.len())=>(3,4,&args[6..10],vec![args.get(10),args.get(11)]),
+        "transcribe" if (10..=13).contains(&args.len())=>(3,4,&args[6..10],vec![args.get(10),args.get(11)]),
         _=>return Ok(None),
     };
     let mut auxiliary=Vec::new();
@@ -124,9 +133,11 @@ fn stage_spec(model:&Key,args:&[OsString],cancel:&AtomicBool)->Result<Option<Sta
             None=>None,
         });
     }
+    let mut settings=settings.to_vec();
+    if model.action=="transcribe"{settings.push(args.get(12).cloned().unwrap_or_else(||"2".into()));}
     Ok(Some(StageSpec{
         key:StageKey{model:model.clone(),audio:fingerprint(Path::new(&args[audio]),cancel)?,
-            settings:settings.to_vec(),auxiliary},
+            settings,auxiliary},
         output:PathBuf::from(args[output].as_os_str()),
     }))
 }
@@ -166,6 +177,11 @@ fn restore_stage(memo:&StageMemo,output:&Path,cancel:&AtomicBool)->Result<(),Str
     }
     if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
     Ok(())
+}
+
+fn same_worker(a:&Key,b:&Key)->bool{
+    a.backend==b.backend&&a.python==b.python&&a.python_path==b.python_path&&a.device==b.device
+        &&a.roots==b.roots&&a.models==b.models&&(a.backend==Backend::Qwen||a.action==b.action)
 }
 
 struct ProbeMemo{
@@ -257,7 +273,9 @@ impl Worker{
             &&matches!(self.child.try_wait(),Ok(None))
     }
     fn reusable(&mut self,key:&Key,idle_seconds:u32)->bool{
-        &self.key==key&&self.idle_seconds==idle_seconds&&self.alive()
+        // Qwen uses independent lazy ASR and aligner components. Model
+        // identities still must match; action mode alone is not a mismatch.
+        same_worker(&self.key,key)&&self.idle_seconds==idle_seconds&&self.alive()
     }
     fn execute(&mut self,args:&[OsString],cancel:&AtomicBool,timeout:Duration)->Result<Outcome,String>{
         let log=self.scratch.0.join("resident.log");
