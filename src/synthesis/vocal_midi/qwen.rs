@@ -68,6 +68,7 @@ pub struct Config {
     pub root: PathBuf,
     pub auto_download:bool,
     pub reuse_models:bool,
+    pub reuse_idle_seconds:u32,
     pub asr: usize,
     pub device: String,
     pub language: String,
@@ -97,7 +98,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), auto_download:true, reuse_models:true, asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
+        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), auto_download:true, reuse_models:true, reuse_idle_seconds:300, asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
     }
 }
 impl Config {
@@ -502,7 +503,11 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
         Ok(message)
     };
     match action {
-        Action::ReleaseResident=>resident::release(cancel),
+        Action::ReleaseResident=>{
+            let message=resident::release(cancel)?;
+            if let Ok(mut cache)=PITCH_CACHE.lock(){cache.take();}
+            Ok(message)
+        },
         Action::PrepareEnabled=>prepare_models(config,false,false,cancel),
         Action::TifaProbe => run(&config.tifa_config(),&[arg("tifa_probe"),config.tifa_root.as_os_str().to_owned(),config.tifa_model.as_os_str().to_owned(),arg(&config.tifa_device)],cancel,Duration::from_secs(600)),
         Action::Probe => run(config,&[arg("probe"),arg(&config.device)],cancel,Duration::from_secs(120)),
@@ -517,6 +522,14 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
             let path=config.rmvpe_path()?;
             if !config.rmvpe_model.as_os_str().is_empty()&&!path.is_file(){return Err("Explicit RMVPE model path is missing; clear the override to download a managed copy.".into());}
             let managed=config.rmvpe_model.as_os_str().is_empty()&&path==config.model_root()?.join("rmvpe").join("rmvpe.onnx");
+            if path.is_file(){
+                publish("Verify: RMVPE ONNX","Checking SHA-256 locally");
+                let hash=fingerprint(&path,cancel)?;
+                let hex:String=hash.iter().map(|byte|format!("{byte:02x}")).collect::<Vec<_>>().join("");
+                if hex=="5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd"{
+                    return Ok(format!("RMVPE verified: {}",path.display()));
+                }
+            }
             run(config,&[arg("download_rmvpe"),path.into_os_string(),arg(if managed{"1"}else{"0"})],cancel,Duration::from_secs(7200))
         },
         Action::RosvotSource => run(&config.rosvot_config(),&[arg("rosvot_setup"),config.rosvot_path()?.into_os_string(),arg("source")],cancel,Duration::from_secs(1800)),
