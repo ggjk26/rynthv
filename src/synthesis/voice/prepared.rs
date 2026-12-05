@@ -53,6 +53,7 @@ pub struct PreparedTree {
     nodes: Vec<PreparedNode>,
     root: usize,
     duration_input: Option<DurationInputLayout>,
+    phone_tables: OnceLock<Result<phones::PhoneTables>>,
     // Keep the verified immutable source for unresolved modules and future stages.
     source: source::ModelSource,
 }
@@ -223,6 +224,7 @@ impl PreparedTree {
             nodes,
             root,
             duration_input,
+            phone_tables: OnceLock::new(),
             source,
         })
     }
