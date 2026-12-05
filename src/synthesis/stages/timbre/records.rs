@@ -73,6 +73,7 @@ pub struct RecordsConfig {
     pub minimum_midi: f32,
     pub maximum_midi: f32,
     pub spread_note_seeds: bool,
+    pub retained_noise_only: bool,
 }
 
 impl Default for RecordsConfig {
@@ -90,6 +91,7 @@ impl Default for RecordsConfig {
             minimum_midi: 0.0,
             maximum_midi: 127.0,
             spread_note_seeds: false,
+            retained_noise_only: false,
         }
     }
 }
