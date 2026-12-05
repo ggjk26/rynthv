@@ -397,6 +397,41 @@ mod legacy_compat_tests {
     }
 
     #[test]
+    fn vocal_audio_metadata_roundtrips_without_becoming_instrumental() {
+        use crate::synthesis::plan::Planner;
+        for version in [113, 153] {
+            let mut project = Project::default();
+            project.version = version;
+            project.tracks[0].main_group.notes.push(Note::new(0, QUARTER, 60));
+            let audio = json!({"filename":"missing.wav","duration":2.0});
+            project.tracks[0].main_ref.extra.insert("audio".into(), audio.clone());
+            let imported = svp::decode(&svp::encode(project).unwrap()).unwrap();
+            let native = rvp::decode(&rvp::encode(&imported).unwrap()).unwrap();
+            let exported = svp::decode(&svp::encode(native).unwrap()).unwrap();
+            validate(&exported).unwrap();
+            assert!(!exported.tracks[0].is_instrumental());
+            assert_eq!(exported.tracks[0].main_ref.extra["audio"], audio);
+            let mut planner = Planner::default();
+            let plan = planner.update(&exported, 1, |_| None);
+            assert_eq!(plan.requests.len(), 1);
+            assert!(!plan.requests.values().next().unwrap().input.voice.instance_options.contains_key("audio"));
+        }
+    }
+
+    #[test]
+    fn actual_instrumental_reference_remains_an_audio_clip() {
+        use crate::synthesis::plan::Planner;
+        let mut value = serde_json::to_value(Project::default()).unwrap();
+        value["tracks"][0]["mainRef"]["isInstrumental"] = json!(true);
+        value["tracks"][0]["mainRef"]["audio"] = json!({"filename":"missing.wav","duration":2.0});
+        let project = decode_svp_fixture(&value).unwrap();
+        assert!(project.tracks[0].is_instrumental());
+        assert_eq!(project.tracks[0].audio_clip().unwrap().duration_seconds, 2.0);
+        let mut planner = Planner::default();
+        assert!(planner.update(&project, 1, |_| None).requests.is_empty());
+    }
+
+    #[test]
     fn legacy_vibrato_survives_svp_rvp_svp_but_is_not_a_model_input() {
         use crate::synthesis::plan::Planner;
         let mut project = Project::default();

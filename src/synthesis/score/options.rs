@@ -505,6 +505,51 @@ mod legacy_take_tests {
     }
 
     #[test]
+    fn vocal_audio_metadata_does_not_block_main_or_library_groups() {
+        use crate::model::{Group, GroupRef};
+        let mut project = Project::default();
+        let mut group = Group::new("shared");
+        group.notes.push(Note::new(0, QUARTER, 64));
+        let mut reference = GroupRef::new(&group, QUARTER);
+        reference.extra.remove("isInstrumental");
+        reference.extra.insert("audio".into(), json!({"filename":"missing.wav","duration":2.0}));
+        project.library.push(group);
+        let track = &mut project.tracks[0];
+        track.main_ref.extra.insert("audio".into(), json!({}));
+        track.main_group.notes.push(Note::new(0, QUARTER, 60));
+        track.groups.push(reference);
+
+        let mut planner = Planner::default();
+        let plan = planner.update(&project, 1, |_| None);
+        assert_eq!(plan.requests.len(), 2);
+        for request in plan.requests.values() {
+            let input = &request.input;
+            assert!(!input.voice.instance_options.contains_key("audio"));
+            assert!(!input.voice.track_default_options.contains_key("audio"));
+            for family in [VoiceFamily::Sv1, VoiceFamily::Sv2Compatible, VoiceFamily::Sv2] {
+                validate_owner(input, family).unwrap();
+            }
+        }
+        assert_eq!(project.tracks[0].main_ref.extra["audio"], json!({}));
+        assert_eq!(project.tracks[0].groups[0].extra["audio"]["filename"], json!("missing.wav"));
+
+        // Changing only non-neural metadata must not invalidate rendered PCM.
+        project.tracks[0].main_ref.extra.insert("audio".into(), Value::Null);
+        project.tracks[0].groups[0].extra.insert("audio".into(), json!({"filename":"other.wav"}));
+        let plan = planner.update(&project, 2, |_| None);
+        assert!(plan.changes.is_empty());
+
+        // Actual or malformed instrumental flags are not silently accepted.
+        for flag in [json!(true), json!("false")] {
+            project.tracks[0].groups[0].extra.insert("isInstrumental".into(), flag);
+            let plan = planner.update(&project, 3, |_| None);
+            let input = &plan.requests.values().find(|r| r.input.group_id == project.library[0].uuid).unwrap().input;
+            assert!(input.voice.instance_options.contains_key("audio"));
+            assert!(validate_owner(input, VoiceFamily::Sv1).is_err());
+        }
+    }
+
+    #[test]
     fn unrelated_unsupported_options_still_fail() {
         let mut note = Note::new(0, QUARTER, 60);
         note.extra.insert("unknownSynthesisOption".into(), json!(true));
