@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::{
     ffi::OsString,fs,io::{Read,Seek,SeekFrom,Write},path::{Path,PathBuf},
     process::{Child,ChildStdin,Command,Stdio},
-    sync::{Mutex,TryLockError,atomic::{AtomicBool,Ordering}},
+    sync::{Mutex,MutexGuard,TryLockError,atomic::{AtomicBool,Ordering}},
     time::{Duration,Instant,SystemTime},
 };
 
@@ -63,7 +63,7 @@ struct Key{
 }
 fn key(config:&Config,args:&[OsString])->Option<Key>{
     let action=args.first()?.to_str()?;
-    let path=|i:usize|args.get(i).map(PathBuf::from);
+    let path=|i:usize|args.get(i).map(|value|PathBuf::from(value.as_os_str()));
     let (backend,roots,device_idx)=match action{
         "transcribe"=>(Backend::Qwen,vec![path(1)?,path(2)?],5),
         "align_text"=>(Backend::Qwen,vec![path(1)?],5),
@@ -215,17 +215,24 @@ impl Worker{
     }
 }
 
-pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Duration)->Result<String,String>{
-    // Serializing all vocal Python stages also keeps a parked model from
-    // competing with an RMVPE, download verification or other editor job.
-    let mut pool=loop{
+fn lock_pool(cancel:&AtomicBool)->Result<MutexGuard<'static,Pool>,String>{
+    loop{
         if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
         match POOL.try_lock(){
-            Ok(pool)=>break pool,
+            Ok(pool)=>return Ok(pool),
             Err(TryLockError::WouldBlock)=>std::thread::sleep(Duration::from_millis(80)),
             Err(TryLockError::Poisoned(_))=>return Err("Resident worker coordinator unavailable; restart RynthV".into()),
         }
-    };
+    }
+}
+pub(super) fn release(cancel:&AtomicBool)->Result<String,String>{
+    publish("Release cached models","Waiting for active Python stage");
+    lock_pool(cancel)?.clear();
+    Ok("Released resident Qwen and Demucs models.".into())
+}
+pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Duration)->Result<String,String>{
+    // Serialize all vocal Python stages, including RMVPE and downloads.
+    let mut pool=lock_pool(cancel)?;
     let action=args.first().and_then(|s|s.to_str()).unwrap_or("");
     // Package updates can change both workers' imports. Model updates only
     // invalidate the corresponding backend. RMVPE verification is frequent.
@@ -236,7 +243,7 @@ pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Dur
         "rosvot"|"rosvot_setup"|"rosvot_install_helper"=>pool.clear(),
         _=>{},
     }
-    if std::env::var("RYNTHV_VOCAL_MODEL_REUSE").as_deref()==Ok("0"){
+    if !config.reuse_models || matches!(std::env::var("RYNTHV_VOCAL_MODEL_REUSE").as_deref(),Ok("0")){
         pool.clear();
         return run_once(config,args,cancel,timeout);
     }
