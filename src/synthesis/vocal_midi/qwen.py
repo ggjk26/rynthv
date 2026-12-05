@@ -72,18 +72,52 @@ def load_model(kind, key, target, factory):
     _MODEL_SLOT = (key, model, False)
     return model
 
+def host_available_bytes():
+    """Return conservative host-memory availability without a new dependency."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                            ("total_phys", ctypes.c_uint64), ("avail_phys", ctypes.c_uint64),
+                            ("total_page", ctypes.c_uint64), ("avail_page", ctypes.c_uint64),
+                            ("total_virtual", ctypes.c_uint64), ("avail_virtual", ctypes.c_uint64),
+                            ("avail_extended", ctypes.c_uint64)]
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return min(status.avail_phys, status.avail_page)
+        elif sys.platform.startswith("linux"):
+            with open("/proc/meminfo", encoding="ascii") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1])*1024
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
 def park_model():
     """Return whether the worker can safely accept another request."""
     global _MODEL_SLOT
     if _MODEL_SLOT is None:
         return False
     key, model, parked = _MODEL_SLOT
+    available = host_available_bytes()
+    reserve = 1024**3
+    if available is None or available < reserve:
+        print("Host memory availability insufficient or unknown; releasing worker", flush=True)
+        return False
     if key[2] == "cpu":
         return True
     import gc
     import torch
     try:
         modules = model_modules(key[0], model)
+        required = sum(t.numel()*t.element_size() for module in modules
+                       for t in (*module.parameters(), *module.buffers()) if t.device.type != "cpu")
+        if available < required + reserve:
+            print("Insufficient host memory to park model; releasing worker", flush=True)
+            return False
         if not movable_modules(modules):
             print("Model uses non-movable device dispatch; releasing worker", flush=True)
             return False
@@ -91,6 +125,9 @@ def park_model():
         _MODEL_SLOT = (key, model, True)
         gc.collect()
         torch.cuda.empty_cache()
+        if torch.cuda.memory_allocated() > 128*1024**2:
+            print("CUDA tensors still allocated after parking; releasing worker", flush=True)
+            return False
         print("Model parked in host memory:", key[0], flush=True)
         return True
     except Exception as error:
