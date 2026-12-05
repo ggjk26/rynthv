@@ -37,6 +37,7 @@ impl TimbreNetwork<'_> {
     pub(super) fn feature_style(&self,notes:usize)->Result<Option<Vec<f32>>>{
         let width=self.feature_network.configuration().style_channels;
         if width==0{return Ok(None);}
+        if !self.feature_network.uses_phonetic_descriptors(){return Err(VoiceError::new("Feature note style presence or shape differs from model"));}
         let vector=self.tree.tensor(self.layout.default_style)?.vector()
             .ok_or_else(||VoiceError::new("Timbre note identity is not a float vector"))?;
         if vector.len()!=width{return Err(VoiceError::new("Timbre note identity differs from feature style width"));}
