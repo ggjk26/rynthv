@@ -7,7 +7,7 @@ use crate::synthesis::{
     voice::{PreparedTree, Result, VoiceError},
 };
 
-const STYLE_TYPE: [u8; 16] = [
+pub(crate) const STYLE_TYPE: [u8; 16] = [
     0x04, 0x12, 0x46, 0xa2, 0xe5, 0x5c, 0xb3, 0x12, 0x2b, 0xb6, 0xb8, 0x27, 0x1c, 0x2a, 0x10, 0xff,
 ];
 const LIST_TYPE: [u8; 16] = [
@@ -30,28 +30,8 @@ impl StyleBasis {
             return Err(VoiceError::new("F0 vocal-mode basis has unexpected layout"));
         }
         let bytes = tree.payload(index)?;
-        let mut offset = 0;
-        let count = read_u32(&bytes, &mut offset)? as usize;
-        if count > bytes.len() / 4 {
-            return Err(VoiceError::new("Vocal-mode count exceeds its payload"));
-        }
-        let mut names = Vec::with_capacity(count);
-        for _ in 0..count {
-            let length = read_u32(&bytes, &mut offset)? as usize;
-            let end = offset
-                .checked_add(length)
-                .filter(|&end| end <= bytes.len())
-                .ok_or_else(|| VoiceError::new("Truncated vocal-mode name"))?;
-            names.push(
-                std::str::from_utf8(&bytes[offset..end])
-                    .map_err(|_| VoiceError::new("Invalid vocal-mode name"))?
-                    .to_owned(),
-            );
-            offset = end;
-        }
-        if offset != bytes.len() {
-            return Err(VoiceError::new("Trailing vocal-mode configuration"));
-        }
+        let names = parse_style_names(&bytes)?;
+        let count = names.len();
         let list = tree.node(node.children[0])?;
         if list.type_id != LIST_TYPE || list.children.len() != count + 1 {
             return Err(VoiceError::new(
@@ -152,6 +132,32 @@ fn vector(tree: &PreparedTree, index: usize) -> Result<Arc<[f32]>> {
         .ok_or_else(|| VoiceError::new("Vocal-mode child is not a float vector"))
 }
 
+/// Model-owned style labels are shared by F0 and acoustic style maps.
+/// Adapted from aosumi-rena/rynthv's speakers::style_names (MIT).
+pub(crate) fn parse_style_names(bytes: &[u8]) -> Result<Vec<String>> {
+    let mut offset = 0;
+    let count = read_u32(bytes, &mut offset)? as usize;
+    if count > (bytes.len().saturating_sub(offset))/4 || count > 4096 {
+        return Err(VoiceError::new("Vocal-mode count exceeds its payload or limit"));
+    }
+    let mut names = Vec::with_capacity(count);
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..count {
+        let length = read_u32(bytes, &mut offset)? as usize;
+        let end = offset.checked_add(length).filter(|&end| end<=bytes.len())
+            .ok_or_else(||VoiceError::new("Truncated vocal-mode name"))?;
+        let name = std::str::from_utf8(&bytes[offset..end])
+            .map_err(|_|VoiceError::new("Invalid vocal-mode name"))?;
+        if name.trim().is_empty() || name.len()>4096 || !seen.insert(name) {
+            return Err(VoiceError::new("Empty, oversized or duplicate vocal-mode name"));
+        }
+        names.push(name.to_owned());
+        offset=end;
+    }
+    if offset!=bytes.len(){return Err(VoiceError::new("Trailing vocal-mode configuration"));}
+    Ok(names)
+}
+
 fn read_u32(bytes: &[u8], offset: &mut usize) -> Result<u32> {
     let end = offset
         .checked_add(4)
@@ -160,4 +166,27 @@ fn read_u32(bytes: &[u8], offset: &mut usize) -> Result<u32> {
     let value = u32::from_le_bytes(bytes[*offset..end].try_into().expect("checked length"));
     *offset = end;
     Ok(value)
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+    fn labels(names:&[&str])->Vec<u8>{
+        let mut bytes=(names.len() as u32).to_le_bytes().to_vec();
+        for name in names{
+            bytes.extend((name.len() as u32).to_le_bytes());
+            bytes.extend(name.as_bytes());
+        }
+        bytes
+    }
+    #[test]
+    fn model_name_order_and_exact_payload(){
+        assert_eq!(parse_style_names(&labels(&["Soft","Powerful"])).unwrap(),["Soft","Powerful"]);
+        assert!(parse_style_names(&labels(&[])).unwrap().is_empty());
+        assert!(parse_style_names(&labels(&["Soft","Soft"])).is_err());
+        assert!(parse_style_names(&labels(&[""])).is_err());
+        let mut data=labels(&["Soft"]);data.push(0);
+        assert!(parse_style_names(&data).is_err());
+        assert!(parse_style_names(&data[..7]).is_err());
+    }
 }
