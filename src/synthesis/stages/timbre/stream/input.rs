@@ -11,6 +11,7 @@ pub(super) struct Input {
     pub first_frame: usize,
     pub features: Features,
     pub normalized_pitch: Vec<f32>,
+    pub refinement_pitch: Vec<f32>,
     pub impulse: Vec<f32>,
     pub pitch_hz: Vec<f32>,
     pub controls: Sequence,
@@ -65,6 +66,7 @@ impl Input {
             first_frame: 0,
             features: Features::Dense(input.frame_features.clone()),
             normalized_pitch: input.normalized_pitch.to_vec(),
+            refinement_pitch: refinement_pitch(network,input.pitch_hz.iter().map(|hz|hz.ln()))?,
             impulse: input.phone_impulse.to_vec(),
             pitch_hz: input.pitch_hz.to_vec(),
             controls: input.controls.clone(),
@@ -94,13 +96,8 @@ impl Input {
                 "Timbre stream records differ from their feature timeline",
             ));
         }
-        let frontend = network.tree.node(network.layout.frontend)?;
-        let normalizer = network.tree.range_normalizer(
-            *frontend
-                .children
-                .get(3)
-                .ok_or_else(|| VoiceError::new("Timbre frontend has no pitch normalizer"))?,
-        )?;
+        let frontend=crate::synthesis::stages::f0::frontend::NoteFrontend::prepare(network.tree,network.layout.frontend)?;
+        let normalizer=network.tree.range_normalizer(frontend.pitch_normalizer_node)?;
         let normalized_pitch = records
             .frames
             .iter()
@@ -151,6 +148,7 @@ impl Input {
             first_frame: records.first_frame,
             features,
             normalized_pitch,
+            refinement_pitch: refinement_pitch(network,records.frames.iter().map(|f|f.clamped_log_hz))?,
             impulse,
             pitch_hz,
             controls,
@@ -181,4 +179,13 @@ fn require(rows: &Sequence, frames: usize, channels: usize) -> Result<()> {
         return Err(VoiceError::new("Invalid timbre condition shape or value"));
     }
     Ok(())
+}
+
+fn refinement_pitch(network:&TimbreNetwork<'_>,values:impl Iterator<Item=f32>)->Result<Vec<f32>>{
+    if !matches!(network.layout.architecture,super::super::config::TimbreArchitecture::Sixteen){return Ok(Vec::new());}
+    let normalizer=network.tree.range_normalizer(network.layout.log_pitch_normalizer)?;
+    values.map(|value|{
+        if !value.is_finite(){return Err(VoiceError::new("Invalid refinement log pitch"));}
+        normalizer.normalize_scalar(0,value,true).map_err(|e|VoiceError::new(e.to_string()))
+    }).collect()
 }
