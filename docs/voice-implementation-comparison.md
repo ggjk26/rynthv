@@ -46,3 +46,12 @@ Based on the same pinned upstream commit: `inference/ops/rms_normalization.rs`, 
 - Embedded artwork is already available and is removed from the pending migration list. No duplicate implementation.
 
 The full descriptor voice render path, multi-member conditioning and STD engines remain outstanding. Synthetic tests and GitHub Actions do not establish real-bank numerical parity or audio quality.
+
+
+## Follow-up: descriptor feature-stage routing
+
+The explicitly identified phonetic note frontend and ten-child feature program now route through the shared F0 and existing Acoustic A / 19-child Acoustic B feature preparation. The descriptor projection replaces categorical phone embeddings only for this schema; language embedding, note identity, context stack and direct conditional frame head use validated model ownership. The model configuration's phone/frame widths are interpreted in the newer order. F0 uses the shared convolutional source for the phonetic head, and vowel classification uses the descriptor category. Existing categorical inputs retain their lookup and noise-token semantics.
+
+Full and bounded frame projections use the same model-owned frame head and checked convolution support. For changed descriptor owners, disable approximate local feature/pitch/PCM reuse until a context invalidation contract is established; exact completed-owner cache hits remain separate. The existing score and duration frontend is unchanged. The 16-child newer acoustic root, distinct gap/phoneme ownership semantics, additional speaker conditioning, and actual voicebank validation are not implemented in this change. This is feature-stage integration, not a claim of full AI 2 bank compatibility.
+
+A synthetic typed graph exercises actual descriptor projection, both transformer contexts, expansion, conditional frame output, ownership rejection and full versus bounded frame parity. The test is not a real voicebank audio benchmark. No new artwork work.
