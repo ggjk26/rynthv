@@ -9,6 +9,7 @@ pub mod gated;
 pub mod normalization;
 pub mod parameterized;
 pub mod range_normalizer;
+pub mod rms_normalization;
 pub mod sampler_network;
 pub mod softmax;
 pub mod standard_normalizer;

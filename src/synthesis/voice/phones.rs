@@ -83,7 +83,13 @@ pub fn resolve_explicit<'a>(
                 .position(|table| table.name.contains(language_query))
         })
         .flatten();
-    let source = selected.map_or(unified, |index| languages[index]);
+    resolve_selected(selected.map(|index|(index,languages[index])),unified,token)
+}
+
+pub(super) fn resolve_selected<'a>(
+    selected:Option<(usize,&'a PhoneSet)>, unified:&'a PhoneSet, token:&str
+)->Result<ResolvedPhone<'a>>{
+    let source = selected.map_or(unified, |(_,table)| table);
     let local = source.lookup(token);
     // The local mapper passes an unknown token through unchanged.
     let mapped = local.and_then(|phone| phone.mapped_symbol).unwrap_or(token);
@@ -92,7 +98,7 @@ pub fn resolve_explicit<'a>(
         VoiceError::new("Unified phone table has neither the mapped symbol nor sil")
     })?;
     Ok(ResolvedPhone {
-        language_index: selected.unwrap_or(0),
+        language_index: selected.map_or(0,|(index,_)|index),
         selected_phone_set: &source.name,
         local_stored_index: local.map(|phone| phone.stored_index),
         source_class: local.map(|phone| phone.class),
