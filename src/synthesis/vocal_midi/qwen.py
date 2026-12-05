@@ -90,7 +90,7 @@ def retry_download(fetch, sleep=None):
             print(f"Temporary network failure; retry {attempt + 2}/3 in {delay}s", flush=True)
             sleep(delay)
 
-def tracked_snapshot(repo, path, patterns):
+def tracked_snapshot(repo, path, patterns, hub=False):
     """Report logical file progress, including reusable partial files.
     The rate measures local download growth, not network wire throughput.
     """
@@ -99,12 +99,20 @@ def tracked_snapshot(repo, path, patterns):
     import time
     from huggingface_hub import HfApi, snapshot_download
     info = retry_download(lambda: HfApi().model_info(repo, files_metadata=True))
-    files = [(f.rfilename, f.size) for f in info.siblings
-             if any(fnmatch.fnmatch(f.rfilename, p) for p in patterns)]
-    if not files or any(size is None or size < 0 for _, size in files):
-        return retry_download(lambda: snapshot_download(repo_id=repo, revision=info.sha,
-                              local_dir=str(path), allow_patterns=patterns))
-    total = sum(size for _, size in files)
+    files = []
+    for f in info.siblings:
+        if not any(fnmatch.fnmatch(f.rfilename, p) for p in patterns):
+            continue
+        lfs = getattr(f, "lfs", None)
+        blob = (lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None)) or getattr(f, "blob_id", None)
+        files.append((f.rfilename, f.size, blob))
+    kwargs = {"cache_dir": str(path)} if hub else {"local_dir": str(path)}
+    def fetch():
+        return snapshot_download(repo_id=repo, revision=info.sha, allow_patterns=patterns, **kwargs)
+    if not files or any(size is None or size < 0 or (hub and not blob) for _, size, blob in files):
+        print("Download byte total unavailable; using backend progress", flush=True)
+        return retry_download(fetch)
+    total = sum(size for _, size, _ in files)
     stop = threading.Event()
     def size_of(p):
         try:
@@ -113,11 +121,15 @@ def tracked_snapshot(repo, path, patterns):
             return 0
     def downloaded():
         n = 0
-        for name, size in files:
-            final = size_of(path / name)
-            cache = path / ".cache" / "huggingface" / "download" / name
-            # HF stores incomplete local downloads alongside its metadata.
-            partial = max((size_of(p) for p in cache.parent.glob(cache.name + ".*.incomplete")), default=0)
+        for name, size, blob in files:
+            if hub:
+                cache = path / ("models--" + repo.replace("/", "--")) / "blobs" / blob
+                final = size_of(cache)
+                partial = size_of(cache.with_name(cache.name + ".incomplete"))
+            else:
+                final = size_of(path / name)
+                cache = path / ".cache" / "huggingface" / "download" / name
+                partial = max((size_of(p) for p in cache.parent.glob(cache.name + ".*.incomplete")), default=0)
             n += min(size, max(final, partial))
         return n
     def report():
@@ -131,8 +143,7 @@ def tracked_snapshot(repo, path, patterns):
     thread = threading.Thread(target=report, daemon=True)
     thread.start()
     try:
-        result = retry_download(lambda: snapshot_download(repo_id=repo, revision=info.sha,
-                                local_dir=str(path), allow_patterns=patterns))
+        result = retry_download(fetch)
         print(f"Downloaded: {total/2**20:.1f}/{total/2**20:.1f} MiB | remaining 0 MiB", flush=True)
         return result
     finally:
@@ -346,7 +357,11 @@ def download_demucs(root, name):
     demucs_version()
     from huggingface_hub import snapshot_download
     print("Downloading Demucs:", name, flush=True)
-    path = retry_download(lambda: snapshot_download(repo_id=DEMUCS_REPOS[name], allow_patterns=["*.safetensors", "*.yaml", "*.json", "README.md"]))
+    path = tracked_snapshot(DEMUCS_REPOS[name], pathlib.Path(root) / "hub",
+                            ["*.safetensors", "*.yaml", "*.json", "README.md"], hub=True)
+    # Explicit revision downloads do not necessarily populate refs/main.
+    # Resolve main through HF too, before testing the offline loader.
+    retry_download(lambda: snapshot_download(repo_id=DEMUCS_REPOS[name], allow_patterns=["*.safetensors", "*.yaml", "*.json", "README.md"]))
     # Check that the actual selected model loads from the cached snapshot.
     from demucs.api import Separator
     Separator(model="hf://" + DEMUCS_REPOS[name], device="cpu")
@@ -391,6 +406,8 @@ def download_rmvpe(path, repair="0"):
         raise RuntimeError("Existing RMVPE file does not match the canonical checksum; choose a fresh path or remove it manually.")
     original = dest.stat() if dest.exists() else None
     staging = dest.parent / ".download"
+    if staging.is_symlink():
+        raise RuntimeError("Unsafe RMVPE staging directory")
     print("Downloading RMVPE ONNX", flush=True)
     tracked_snapshot("lj1995/VoiceConversionWebUI", staging, ["rmvpe.onnx"])
     source = staging / "rmvpe.onnx"
@@ -682,6 +699,7 @@ def track_pitch_candidates(frequency, confidence, activation, eligible, onsets, 
     """Compatibility helper used by focused regression tests."""
     import numpy as np
     hz,relative=pitch_lattice(frequency,confidence,activation,eligible,threshold)
+    prune_weak_octaves(hz,relative,onsets)
     decoded=decode_pitch_lattice(hz,relative,onsets)
     return np.where(np.isfinite(decoded),decoded,np.asarray(frequency))
 
