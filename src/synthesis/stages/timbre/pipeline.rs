@@ -80,8 +80,8 @@ impl<'a> TimbreNetwork<'a> {
                 return Err(VoiceError::new("16-child PPG mean requires an independent pointwise feature head"));
             }
             let normalizer=tree.range_normalizer(layout.log_pitch_normalizer)?;
-            if normalizer.channels()!=1{
-                return Err(VoiceError::new("16-child log-pitch normalizer requires one channel"));
+            if normalizer.channels()==0{
+                return Err(VoiceError::new("16-child log-pitch normalizer lacks channel zero"));
             }
         }
         if refinement.input_channels() != layout.ppg_noise_channels + 2 * styles.neutral.len() + refinement.pitch_channels()
