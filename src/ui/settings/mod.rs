@@ -174,6 +174,7 @@ pub fn show(app: &mut App, ctx: &Context) {
     if close || modal.should_close() {
         app.settings = false;
     }
+    if !app.settings||page!=Page::VocalMidi{app.vocal_midi.stop_review_audio();}
 }
 
 fn navigation(ui: &mut Ui, page: Page, selected: bool, language: UiLanguage) -> Response {

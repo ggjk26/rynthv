@@ -1,6 +1,10 @@
 //! Decoded audio belongs to currently referenced files, not undo history.
 mod decode;
 
+pub(crate) fn load_review_pcm(path:&Path,cancel:&std::sync::atomic::AtomicBool)->Result<Arc<RenderedAudio>,String>{
+    decode::load_pcm(path,Some(cancel))
+}
+
 pub(super) fn load_for_analysis(path: &std::path::Path) -> Result<AudioAsset, String> {
     decode::load(path)
 }

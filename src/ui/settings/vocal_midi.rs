@@ -1,5 +1,6 @@
 mod models;
 mod review;
+mod audition;
 use crate::app::{App, MidiImport, MidiImportMode, MidiImportPhase};
 use crate::synthesis::vocal_midi::{self, Options,VocalTranscription,CalibrationReport,SegmentationSettings};
 use eframe::egui::*;
@@ -26,6 +27,10 @@ pub struct Tool {
     calibration:Option<CalibrationReport>,
     quick_settings:Option<SegmentationSettings>,
     error: Option<String>,
+}
+
+impl Tool{
+    pub(crate) fn stop_review_audio(&mut self){self.review.stop_audio();}
 }
 
 impl Drop for Tool {
@@ -167,12 +172,13 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     let mut import = None;
     let mut native_import = None;
     if let Some(result)=&mut tool.result{
-        CollapsingHeader::new(t("转换校对与局部修正","Review and correct transcription","変換結果の確認・局所修正")).default_open(true).show(ui,|ui|{
-            match tool.review.show(result,ui,lang,!busy&&!model_busy){
+        let review=CollapsingHeader::new(t("转换校对与局部修正","Review and correct transcription","変換結果の確認・局所修正")).default_open(true).show(ui,|ui|{
+            match tool.review.show(result,ui,lang,!busy&&!model_busy,tool.audio.as_deref(),!app.editor.transport.playing){
                 Ok(true)=>{tool.evaluation=None;tool.calibration=None;tool.error=None;},
                 Ok(false)=>{},Err(e)=>tool.error=Some(e),
             }
         });
+        if review.body_returned.is_none(){tool.review.stop_audio();}
     }
     if let Some(result) = &tool.result {
         let file=&result.midi;

@@ -469,7 +469,7 @@ impl App {
         }
         if self.settings {
             ui::settings::show(self, ctx);
-        }
+        }else{self.vocal_midi.stop_review_audio();}
         ui::voice_library::dialogs(self, ctx);
     }
 }
