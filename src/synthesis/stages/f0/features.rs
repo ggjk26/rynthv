@@ -94,6 +94,9 @@ impl FeatureNetwork<'_> {
         let resolved=self.tree.resolve_phone(&phone.language,&phone.token)?;
         Ok(matches!(resolved.source_class,Some("vowel"|"diphthong")))
     }
+    pub(crate) fn has_pointwise_head(&self)->Result<bool>{
+        Ok(!prepare::is_empty_slot(self.tree,self.children[8])?)
+    }
     pub fn configuration(&self) -> FeatureConfiguration {
         self.configuration
     }
