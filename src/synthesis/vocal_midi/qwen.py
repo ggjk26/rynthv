@@ -13,6 +13,7 @@ ALIGNER = "Qwen3-ForcedAligner-0.6B"
 # sends overlapping jobs; only local inference actions enter this protocol.
 _RESIDENT = False
 _MODEL_SLOT = None
+_QWEN_SLOTS = {}
 
 def model_modules(kind, model):
     if kind == "demucs":
@@ -75,6 +76,53 @@ def load_model(kind, key, target, factory):
     _MODEL_SLOT = (key, model, False)
     return model
 
+def qwen_component(kind, key, target, factory):
+    """Independent ASR/aligner slots share one worker and device policy."""
+    if not _RESIDENT:
+        return factory()
+    identity = (tuple(key), target)
+    old = _QWEN_SLOTS.get(kind)
+    if old is not None:
+        previous, model, parked = old
+        if previous != identity:
+            raise RuntimeError("Resident Qwen component identity changed")
+        if parked:
+            try:
+                move_modules([model.model], target)
+            except Exception as error:
+                raise ResidentRestoreError("Cannot restore Qwen " + kind) from error
+        _QWEN_SLOTS[kind] = (identity, model, False)
+        print("Resident Qwen component reused:", kind, flush=True)
+        return model
+    model = factory()
+    _QWEN_SLOTS[kind] = (identity, model, False)
+    print("Loaded Qwen component:", kind, flush=True)
+    return model
+
+def qwen_batch_call(torch, size, items, invoke):
+    """Preserve order and retry only a CUDA allocation failure at smaller size."""
+    results = []
+    for start in range(0, len(items), size):
+        part = items[start:start+size]
+        failed = False
+        try:
+            batch = invoke(part)
+        except torch.cuda.OutOfMemoryError:
+            if len(part) <= 1:
+                raise
+            failed = True
+        if failed:
+            # The exception frame is gone before clearing unused allocations.
+            import gc
+            gc.collect()
+            torch.cuda.empty_cache()
+            print("CUDA batch allocation failed; retrying smaller batch", flush=True)
+            batch = qwen_batch_call(torch, max(1, len(part)//2), part, invoke)
+        if len(batch) != len(part):
+            raise RuntimeError("Qwen batch result count differs from input")
+        results.extend(batch)
+    return results
+
 def host_available_bytes():
     """Return conservative host-memory availability without a new dependency."""
     try:
@@ -102,20 +150,26 @@ def host_available_bytes():
 def park_model():
     """Return whether the worker can safely accept another request."""
     global _MODEL_SLOT
-    if _MODEL_SLOT is None:
+    if _MODEL_SLOT is None and not _QWEN_SLOTS:
         return False
-    key, model, parked = _MODEL_SLOT
+    if _QWEN_SLOTS:
+        target = next(iter(_QWEN_SLOTS.values()))[0][1]
+        kind = "qwen"
+    else:
+        key, model, parked = _MODEL_SLOT
+        target = key[2]
+        kind = key[0]
     available = host_available_bytes()
     reserve = 1024**3
     if available is None or available < reserve:
         print("Host memory availability insufficient or unknown; releasing worker", flush=True)
         return False
-    if key[2] == "cpu":
+    if target == "cpu":
         return True
     import gc
     import torch
     try:
-        modules = model_modules(key[0], model)
+        modules = [entry[1].model for entry in _QWEN_SLOTS.values()] if _QWEN_SLOTS else model_modules(kind, model)
         required = sum(t.numel()*t.element_size() for module in modules
                        for t in (*module.parameters(), *module.buffers()) if t.device.type != "cpu")
         if available < required + reserve:
@@ -125,13 +179,17 @@ def park_model():
             print("Model uses non-movable device dispatch; releasing worker", flush=True)
             return False
         move_modules(modules, "cpu")
-        _MODEL_SLOT = (key, model, True)
+        if _QWEN_SLOTS:
+            for name,(identity,component,_) in list(_QWEN_SLOTS.items()):
+                _QWEN_SLOTS[name] = (identity,component,True)
+        else:
+            _MODEL_SLOT = (key, model, True)
         gc.collect()
         torch.cuda.empty_cache()
         if torch.cuda.memory_allocated() > 128*1024**2:
             print("CUDA tensors still allocated after parking; releasing worker", flush=True)
             return False
-        print("Model parked in host memory:", key[0], flush=True)
+        print("Model parked in host memory:", kind, flush=True)
         return True
     except Exception as error:
         # The inference result is already written; do not throw it away
@@ -370,7 +428,7 @@ def intervals(result):
             result_labels.append(label)
     return result_labels
 
-def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", min_sec="8", max_sec="22", pitch_cache="", reference_path=""):
+def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", min_sec="8", max_sec="22", pitch_cache="", reference_path="", batch_size="2"):
     # Only local paths are accepted. Do not resolve any remote model or audio.
     for path in (asr, aligner):
         if not pathlib.Path(path).is_dir():
@@ -379,14 +437,20 @@ def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", 
         raise FileNotFoundError(audio)
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    from qwen_asr import Qwen3ASRModel
+    from qwen_asr import Qwen3ASRModel, Qwen3ForcedAligner
     torch, target, dtype = device_info(device)
-    model = load_model("transcribe", (asr, aligner, str(dtype)), target, lambda: Qwen3ASRModel.from_pretrained(
-        asr, dtype=dtype, device_map=target,
-        max_inference_batch_size=1, max_new_tokens=512,
-        forced_aligner=aligner,
-        forced_aligner_kwargs=dict(dtype=dtype, device_map=target),
-    ))
+    batch_size=max(1,min(4,int(batch_size)))
+    model = qwen_component("asr", (asr, str(dtype)), target,
+        lambda: Qwen3ASRModel.from_pretrained(asr, dtype=dtype, device_map=target,
+                                             max_inference_batch_size=1, max_new_tokens=512))
+    model.forced_aligner = qwen_component("aligner", (aligner, str(dtype)), target,
+        lambda: Qwen3ForcedAligner.from_pretrained(aligner, dtype=dtype, device_map=target))
+    # Batching is opt-in/configurable and limited to sliced jobs.
+    if target=="cpu" or slice_mode=="off":
+        batch_size=1
+    elif torch.cuda.mem_get_info()[0] < 3*1024**3:
+        batch_size=1
+    model.max_inference_batch_size=1
     selected_language=None if language=="auto" else language
     if reference_path and (language!="English" or slice_mode=="off"):
         raise ValueError("Sliced reference alignment requires English and enabled slicing")
@@ -405,21 +469,24 @@ def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", 
                 voiced=cache["hz"][:,0]>0
         slices=plan_slices(mono,voiced,float(min_sec),float(max_sec))
         parts=[]
+        pending=[]
+        for i,(a,b,reason) in enumerate(slices):
+            left=max(0,a-4000);right=min(len(mono),b+4000)
+            segment=mono[left:right]
+            parts.append((a,b,left,right,[]))
+            if float(np.max(np.abs(segment)))>=1e-5:
+                pending.append((i,segment))
+        def infer_batch(items):
+            model.max_inference_batch_size=len(items)
+            print("ASR slices",items[0][0]+1,"-",items[-1][0]+1,"/",len(slices),"batch",len(items),flush=True)
+            return model.transcribe(audio=[(segment,16000) for _,segment in items],
+                                    language=selected_language,return_time_stamps=True)
         with torch.inference_mode():
-            for i,(a,b,reason) in enumerate(slices):
-                left=max(0,a-4000);right=min(len(mono),b+4000)
-                segment=mono[left:right]
-                # Skip only near-digital silence. Never trim time or
-                # discard a short audible fragment.
-                if float(np.max(np.abs(segment)))<1e-5:
-                    parts.append((a,b,left,right,[]))
-                    continue
-                print("ASR slice",i+1,"/",len(slices),f"{a/16000:.3f}-{b/16000:.3f}s",reason,flush=True)
-                result=model.transcribe(audio=(segment,16000),language=selected_language,return_time_stamps=True)[0]
+            for (i,_),result in zip(pending,qwen_batch_call(torch,batch_size,pending,infer_batch)):
                 local=intervals(result) if getattr(result,"time_stamps",None) is not None else []
                 if not local and str(getattr(result,"text","")).strip():
                     raise RuntimeError(f"Slice {i+1} returned text without usable alignment")
-                parts.append((a,b,left,right,local))
+                parts[i]=(*parts[i][:4],local)
         if reference_path:
             from lyrics_match import assign_reference,stitch_reference
             reference=pathlib.Path(reference_path).read_text(encoding="utf-8")
@@ -427,11 +494,14 @@ def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", 
             assigned,anchors,edits=assign_reference(reference,owned,len(parts))
             print("Reference anchors:",anchors,"| Token edits:",edits,flush=True)
             aligned={}
+            assignments=sorted(assigned.items())
+            def align_batch(items):
+                print("Reference alignment batch",len(items),flush=True)
+                return model.forced_aligner.align(
+                    audio=[(mono[parts[i][2]:parts[i][3]],16000) for i,_ in items],
+                    text=[text for _,text in items], language="English")
             with torch.inference_mode():
-                for i,text in sorted(assigned.items()):
-                    a,b,left,right,_=parts[i]
-                    print("Reference alignment",i+1,"/",len(parts),flush=True)
-                    result=model.forced_aligner.align(audio=(mono[left:right],16000),text=text,language="English")[0]
+                for (i,_),result in zip(assignments,qwen_batch_call(torch,batch_size,assignments,align_batch)):
                     aligned[i]=intervals(result)
             labels=stitch_reference(parts,assigned,aligned,len(mono))
         else:
@@ -503,8 +573,8 @@ def align_text(aligner, audio, transcript, output, device, language):
     if not text:
         raise ValueError("Empty lyrics")
     torch, target, dtype = device_info(device)
-    model = load_model("align_text", (aligner, str(dtype)), target,
-                       lambda: Qwen3ForcedAligner.from_pretrained(aligner, dtype=dtype, device_map=target))
+    model = qwen_component("aligner", (aligner, str(dtype)), target,
+                           lambda: Qwen3ForcedAligner.from_pretrained(aligner, dtype=dtype, device_map=target))
     with torch.inference_mode():
         result = model.align(audio=audio, text=text, language=language)[0]
     labels = intervals(result)
