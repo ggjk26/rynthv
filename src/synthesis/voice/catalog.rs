@@ -266,16 +266,33 @@ fn revision_suffix(label:Option<&str>,revision:u32)->(u8,u32){
     build.parse::<u32>().map(|n|(rank,n)).unwrap_or((0,0))
 }
 
+// Adapt the upstream embedded PNG size guard to existing external artwork.
+// A header check is not a full PNG decoder; egui still validates the image.
+fn valid_png_header(header:&[u8])->bool{
+    if header.len()<24||!header.starts_with(b"\x89PNG\r\n\x1a\n")
+        ||header[8..12]!=13u32.to_be_bytes()||&header[12..16]!=b"IHDR"{return false;}
+    let width=u32::from_be_bytes(header[16..20].try_into().unwrap());
+    let height=u32::from_be_bytes(header[20..24].try_into().unwrap());
+    width>0&&height>0&&width<=8192&&height<=16384&&u64::from(width)*u64::from(height)<=32_000_000
+}
+fn valid_artwork(path:&Path)->bool{
+    use std::io::Read;
+    let Ok(meta)=fs::metadata(path)else{return false;};
+    if !meta.is_file()||meta.len()<33||meta.len()>64*1024*1024{return false;}
+    let Ok(mut file)=fs::File::open(path)else{return false;};
+    let mut header=[0u8;24];
+    file.read_exact(&mut header).is_ok()&&valid_png_header(&header)
+}
 fn find_artwork(directory: &Path, name: &str) -> Option<PathBuf> {
     let exact = directory.join(name);
-    let path = if exact.is_file() {
+    let path = if valid_artwork(&exact) {
         exact
     } else {
         fs::read_dir(directory)
             .ok()?
             .take(512)
             .flatten()
-            .find(|entry| entry.file_name().eq_ignore_ascii_case(name) && entry.path().is_file())?
+            .find(|entry| entry.file_name().eq_ignore_ascii_case(name) && valid_artwork(&entry.path()))?
             .path()
     };
     std::path::absolute(path).ok()
@@ -306,6 +323,26 @@ fn entry_nofs(
 #[cfg(test)]
 mod revision_order_tests{
     use super::*;
+    #[test]
+    fn png_header_checks_dimensions_and_ihdr(){
+        let header=|w:u32,h:u32|{
+            let mut bytes=b"\x89PNG\r\n\x1a\n".to_vec();
+            bytes.extend(13u32.to_be_bytes());
+            bytes.extend(b"IHDR");
+            bytes.extend(w.to_be_bytes());
+            bytes.extend(h.to_be_bytes());
+            bytes
+        };
+        assert!(valid_png_header(&header(512,1024)));
+        assert!(!valid_png_header(&header(0,1024)));
+        assert!(!valid_png_header(&header(8192,8192)));
+        assert!(!valid_png_header(&header(8193,1)));
+        assert!(!valid_png_header(&header(1,16385)));
+        let mut wrong=header(32,32);
+        wrong[12]=b'X';
+        assert!(!valid_png_header(&wrong));
+        assert!(!valid_png_header(&header(32,32)[..23]));
+    }
     #[test]
     fn same_numeric_revision_sorts_alpha_beta_release_and_update(){
         let labels=["106a1","106b1","106b9","106b10","106","106.1"];
