@@ -354,6 +354,13 @@ fn reference_extensions(extra: &Extra) -> Extra {
     let mut options = synthesis_extensions(extra);
     options.remove("timestampLMR");
     options.remove("timestampLRSR");
+    // Studio may serialize audio metadata even on ordinary vocal references.
+    // It is not a neural input. Keep it in Project/GroupRef for round-trip,
+    // and leave actual instrumental references to the audio pipeline.
+    // Do not hide explicit true or malformed instrumental flags.
+    if matches!(extra.get("isInstrumental"), None | Some(Value::Bool(false))) {
+        options.remove("audio");
+    }
     options
 }
 
