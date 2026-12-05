@@ -46,9 +46,10 @@ impl VocalTranscription{
         let options=Options{min_ms:settings.min_ms,gap_ms:settings.gap_ms,stabilize:settings.stabilize,adaptive:settings.adaptive,..self.options};
         let mut out=finish_cached(name,cache,options,cancel)?;
         out.language=self.language;
+        out.analysis=Some(Arc::clone(cache));
+        out.allocate_east_asian();
         if let Some(noise)=&cache.consonants{out.estimate_vowel_offsets(noise);}
         if let Some(grid)=&cache.textgrid{out.apply_aligned_phone_boundaries(grid);}
-        out.analysis=Some(Arc::clone(cache));
         // Preserve the upstream mixed-stem warning, but regenerate segmentation
         // diagnostics so they never refer to the previous candidate.
         out.midi.warnings.extend(self.midi.warnings.iter().filter(|s|s.starts_with("Mixed-vocal conditioning")).cloned());

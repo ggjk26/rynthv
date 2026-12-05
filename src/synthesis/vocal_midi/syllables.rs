@@ -2,6 +2,7 @@
 use super::{Label, MidiNote, TimeAxis, median};
 use std::{collections::{HashMap,BTreeMap},sync::OnceLock};
 use super::expression::Syllable;
+use crate::{model::Language,synthesis::score::LyricFrontend};
 static LEXICON:OnceLock<HashMap<&'static str,Vec<Vec<&'static str>>>>=OnceLock::new();
 fn lexicon()->&'static HashMap<&'static str,Vec<Vec<&'static str>>>{
     LEXICON.get_or_init(||{
@@ -60,15 +61,39 @@ pub(super) fn snap(notes:&mut [MidiNote],time:&TimeAxis,labels:&[Label],onsets:&
 // Never manufacture syllable boundaries from spelling alone. Existing pitch
 // transitions and/or a strong energy valley/recovery must support every split.
 pub(super) fn distribute(notes:&mut Vec<MidiNote>,time:&TimeAxis,labels:&[Label],frames:&[Option<f32>],onsets:Option<&[f32]>,min_ms:u32)->(usize,usize,BTreeMap<i64,Syllable>){
+    distribute_groups(notes,time,labels,frames,onsets,min_ms,|text|{
+        if !text.chars().all(|c|c.is_ascii_alphabetic()||c=='\''){return None;}
+        let word=text.to_ascii_lowercase();
+        let groups=lexicon().get(word.as_str())?;
+        Some(groups.iter().map(|g|(literal(g)[1..].to_owned(),None)).collect())
+    })
+}
+pub(super) fn distribute_east_asian(notes:&mut Vec<MidiNote>,time:&TimeAxis,labels:&[Label],frames:&[Option<f32>],onsets:Option<&[f32]>,min_ms:u32,language:Language)->(usize,usize,BTreeMap<i64,Syllable>){
+    let id=language.id();
+    let Ok(frontend)=LyricFrontend::new(None,id,&[id.to_owned()])else{return (0,0,BTreeMap::new());};
+    distribute_groups(notes,time,labels,frames,onsets,min_ms,|text|{
+        let han=|c:char|matches!(c,'\u{3400}'..='\u{4dbf}'|'\u{4e00}'..='\u{9fff}'|'\u{f900}'..='\u{faff}'|'\u{20000}'..='\u{323af}');
+        let kana=|c:char|matches!(c,'\u{3041}'..='\u{3096}'|'\u{30a1}'..='\u{30fa}'|'ー');
+        if text.chars().count()<2||!text.chars().all(|c|han(c)||(language==Language::Japanese&&kana(c))){return None;}
+        let groups=frontend.resolve(language,text).ok()?;
+        if groups.iter().any(|g|g.is_empty()||g.iter().all(|p|p=="cl"||p=="sil"||p=="pau")){return None;}
+        // For Mandarin one Hanzi normally corresponds to one syllable.
+        // Keep each character readable while preserving contextual phones
+        // (e.g. 音乐, 重庆). Japanese kanji readings have no safe one-to-one
+        // character mapping: retain the full word on the first note.
+        let chars:Vec<_>=text.chars().collect();
+        let display=language==Language::Mandarin&&chars.len()==groups.len();
+        Some(groups.into_iter().enumerate().map(|(i,g)|(g.join(" "),display.then(||chars[i].to_string()))).collect())
+    })
+}
+fn distribute_groups(notes:&mut Vec<MidiNote>,time:&TimeAxis,labels:&[Label],frames:&[Option<f32>],onsets:Option<&[f32]>,min_ms:u32,mut resolve:impl FnMut(&str)->Option<Vec<(String,Option<String>)>>)->(usize,usize,BTreeMap<i64,Syllable>){
     let min=f64::from(min_ms)/1000.0;
     let (mut split,mut unresolved)=(0,0);
     let mut metadata=BTreeMap::new();
     let mut cursor=0;
     for label in labels{
         let text=label.text.trim();
-        if !text.chars().all(|c|c.is_ascii_alphabetic()||c=='\''){continue;}
-        let word=text.to_ascii_lowercase();
-        let Some(groups)=lexicon().get(word.as_str()) else{continue};
+        let Some(groups)=resolve(text)else{continue;};
         let n=groups.len();
         if n<2||n>12{continue;}
         while cursor<notes.len()&&seconds(&notes[cursor],time).1<=label.start{cursor+=1;}
@@ -90,7 +115,13 @@ pub(super) fn distribute(notes:&mut Vec<MidiNote>,time:&TimeAxis,labels:&[Label]
                 for (i,note) in local.iter().enumerate(){
                     let (a,b)=seconds(note,time);
                     let Some(t)=peak(onsets,(a+min).max(target-0.12).max(label.start),(b-min).min(target+0.12).min(label.end),target,0.60) else{continue};
-                    let score=onsets[(t*100.0).round() as usize]-0.8*(t-target).abs() as f32;
+                    // Require independent measured voicing on each side
+                    // of a newly introduced split; a noise peak alone is
+                    // not evidence of another sung syllable.
+                    let k=(t*100.0).round() as usize;
+                    if k<3||k+3>frames.len()||frames[k-3..k].iter().flatten().count()<2
+                        ||frames[k..k+3].iter().flatten().count()<2{continue;}
+                    let score=onsets[k]-0.8*(t-target).abs() as f32;
                     if best.is_none_or(|v|score>v.0){best=Some((score,i,time.position_at(t)));}
                 }
             }
@@ -131,9 +162,9 @@ pub(super) fn distribute(notes:&mut Vec<MidiNote>,time:&TimeAxis,labels:&[Label]
         for k in (1..n).rev(){starts[k]=j;j=back[k][j];}
         for note in &mut local{note.lyrics=Some("-".into());}
         for (k,&j) in starts.iter().enumerate(){
-            let reading=literal(&groups[k]);
-            metadata.insert(local[j].onset,Syllable{word:text.to_owned(),phones:reading[1..].to_owned(),first:k==0});
-            local[j].lyrics=Some(reading);
+            let (phones,display)=&groups[k];
+            metadata.insert(local[j].onset,Syllable{word:text.to_owned(),phones:phones.clone(),first:k==0,display:display.clone()});
+            local[j].lyrics=Some(format!(".{phones}"));
         }
         notes.splice(start..end,local);
         split+=1;cursor=start+m;
@@ -167,6 +198,41 @@ mod tests{
         let (s,u,_)=distribute(&mut notes,&time,&labels,&[Some(60.0);60],Some(&onsets),80);assert_eq!((s,u),(1,0));
         assert_eq!(notes.len(),2);
         assert_eq!(notes[0].onset+notes[0].duration,notes[1].onset);
+    }
+    #[test]
+    fn mandarin_word_uses_contextual_phones_and_readable_characters(){
+        let time=TimeAxis::default();
+        let mut notes=vec![note(&time,0.0,0.3,"音乐"),note(&time,0.3,0.6,"-")];
+        let labels=[Label{start:0.0,end:0.6,text:"音乐".into()}];
+        let (s,u,m)=distribute_east_asian(&mut notes,&time,&labels,&[Some(60.0);60],None,80,Language::Mandarin);
+        assert_eq!((s,u),(1,0));
+        assert_eq!(m.values().map(|s|s.display.as_deref()).collect::<Vec<_>>(),vec![Some("音"),Some("乐")]);
+        let front=LyricFrontend::new(None,"mandarin",&["mandarin".into()]).unwrap();
+        let expected=front.resolve(Language::Mandarin,"yin yue").unwrap();
+        assert_eq!(m.values().map(|s|s.phones.clone()).collect::<Vec<_>>(),expected.iter().map(|p|p.join(" ")).collect::<Vec<_>>());
+    }
+    #[test]
+    fn japanese_geminate_and_long_vowel_do_not_create_closure_note(){
+        let time=TimeAxis::default();
+        let mut notes=vec![note(&time,0.0,0.2,"カッター"),note(&time,0.2,0.4,"-"),note(&time,0.4,0.6,"-")];
+        let labels=[Label{start:0.0,end:0.6,text:"カッター".into()}];
+        let (s,u,m)=distribute_east_asian(&mut notes,&time,&labels,&[Some(60.0);60],None,80,Language::Japanese);
+        assert_eq!((s,u),(1,0));
+        assert_eq!(notes.len(),3);
+        assert_eq!(m.values().map(|s|s.phones.as_str()).collect::<Vec<_>>(),vec!["k a","cl t a","a"]);
+        let mut notes=vec![note(&time,0.0,0.6,"カッター")];
+        let (s,u,_)=distribute_east_asian(&mut notes,&time,&labels,&[Some(60.0);60],None,80,Language::Japanese);
+        assert_eq!((s,u),(0,1));assert_eq!(notes.len(),1);
+    }
+    #[test]
+    fn noise_only_peak_cannot_split_word(){
+        let time=TimeAxis::default();
+        let mut notes=vec![note(&time,0.0,0.6,"tonight")];
+        let labels=[Label{start:0.0,end:0.6,text:"tonight".into()}];
+        let mut f=[Some(60.0);60];f[27..33].fill(None);
+        let mut onsets=[0.0;60];onsets[30]=0.95;
+        let (s,u,_)=distribute(&mut notes,&time,&labels,&f,Some(&onsets),80);
+        assert_eq!((s,u),(0,1));assert_eq!(notes.len(),1);
     }
     #[test]
     fn single_syllable_keeps_melisma(){

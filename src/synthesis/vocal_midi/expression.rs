@@ -7,6 +7,7 @@ pub(super) struct Syllable {
     pub word:String,
     pub phones:String,
     pub first:bool,
+    pub display:Option<String>,
 }
 
 #[derive(Clone,Debug)]
@@ -34,6 +35,17 @@ impl VocalTranscription {
             "Spanish"=>Some(Language::Spanish),
             _=>None
         };
+        self.allocate_east_asian();
+    }
+    pub(super) fn allocate_east_asian(&mut self){
+        let Some(language)=self.language.filter(|l|matches!(l,Language::Mandarin|Language::Japanese))else{return;};
+        let Some(cache)=self.analysis.as_ref()else{return;};
+        let Some(labels)=cache.labels.as_deref()else{return;};
+        let Some(track)=self.midi.tracks.first_mut()else{return;};
+        let (split,unresolved,metadata)=super::syllables::distribute_east_asian(&mut track.notes,&self.midi.time,labels,&cache.frames,cache.onsets.as_deref(),self.options.min_ms,language);
+        self.syllables.extend(metadata);
+        if split>0{self.midi.warnings.push(format!("{split} Chinese/Japanese words allocated to evidence-supported syllables; check pronunciation."));}
+        if unresolved>0{self.midi.warnings.push(format!("{unresolved} Chinese/Japanese multi-syllable words kept intact: insufficient note/onset evidence."));}
     }
     pub fn voiced_frames(&self)->usize{self.pitch_frames.iter().flatten().count()}
     pub fn has_syllables(&self)->bool{!self.syllables.is_empty()}
@@ -66,7 +78,7 @@ impl VocalTranscription {
             if let Some(track)=midi.tracks.first_mut(){
                 for note in &mut track.notes{
                     if let Some(s)=self.syllables.get(&note.onset){
-                        note.lyrics=Some(if s.first{s.word.clone()}else{"-".into()});
+                        note.lyrics=Some(s.display.clone().unwrap_or_else(||if s.first{s.word.clone()}else{"-".into()}));
                     }
                 }
             }
@@ -85,7 +97,7 @@ impl VocalTranscription {
             if let Some(s)=self.syllables.get(&src.onset){
                 // Middle syllables are ordinary sung notes, not sustain notes.
                 // '-' would cause the synthesizer to inherit the prior vowel.
-                note.lyrics=if s.first{s.word.clone()}else{"·".into()};
+                note.lyrics=s.display.clone().unwrap_or_else(||if s.first{s.word.clone()}else{"·".into()});
                 note.phonemes=s.phones.clone();
                 note.attributes.insert("evenSyllableDuration".into(),serde_json::json!(false));
             }
@@ -173,7 +185,7 @@ mod tests{
         let time=TimeAxis::default();
         let note=|a,b,lyric:&str|{let onset=time.position_at(a);MidiNote{onset,duration:time.position_at(b)-onset,pitch:60,lyrics:Some(lyric.into())}};
         let notes=vec![note(0.1,0.3,".t ah"),note(0.3,0.5,".n ay t"),note(0.6,0.8,"love")];
-        let syllables=BTreeMap::from([(notes[0].onset,Syllable{word:"tonight".into(),phones:"t ah".into(),first:true}),(notes[1].onset,Syllable{word:"tonight".into(),phones:"n ay t".into(),first:false})]);
+        let syllables=BTreeMap::from([(notes[0].onset,Syllable{word:"tonight".into(),phones:"t ah".into(),first:true,display:None}),(notes[1].onset,Syllable{word:"tonight".into(),phones:"n ay t".into(),first:false,display:None})]);
         let mut pitch_frames=vec![None;80];
         pitch_frames[10..50].fill(Some(60.4));pitch_frames[60..80].fill(Some(59.8));pitch_frames[20]=None;
         VocalTranscription{midi:MidiFile{time,tracks:vec![MidiTrack{name:"vocal".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes}],warnings:vec![]},pitch_frames,syllables,language:Some(Language::English),vowel_offsets:BTreeMap::new(),analysis:None,manual_pitch:Default::default(),options:super::super::Options::default()}
