@@ -62,17 +62,17 @@ impl NoteFrontend {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("note_frontend.prepare");
         let node = tree.node(index)?;
-        if node.type_id != NOTE_FRONTEND_TYPE_ID || node.children.len() != 4 {
-            return Err(VoiceError::new(
-                "Expected the shared note frontend with four children",
-            ));
-        }
+        use super::features::phonetic_projection::PHONETIC_NOTE_FRONTEND_TYPE_ID;
+        let (normalizer_node,pitch_normalizer_node)=match (node.type_id,node.children.as_slice()){
+            (NOTE_FRONTEND_TYPE_ID,[_,_,n,p])=>(*n,*p),
+            (PHONETIC_NOTE_FRONTEND_TYPE_ID,[map,n,p]) if tree.node(*map)?.type_id==crate::synthesis::voice::PHONETIC_MAP_TYPE_ID=>(*n,*p),
+            _=>return Err(VoiceError::new("Unsupported shared note frontend schema")),
+        };
         let configuration = Configuration::parse(&tree.payload(index)?)?;
-        let normalizer_node = node.children[2];
         Ok(Self {
             configuration,
             normalizer_node,
-            pitch_normalizer_node: node.children[3],
+            pitch_normalizer_node,
         })
     }
 
