@@ -80,6 +80,7 @@ pub(crate) fn embedding(
         rows,
         columns,
         values,
+        ..
     } = tree.tensor(*matrix)?
     else {
         return Err(VoiceError::new("Duration embedding is not a float matrix"));
