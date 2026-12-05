@@ -1,7 +1,7 @@
 use crate::synthesis::{
     stages::f0::{
         TimedPhone,
-        features::{FeatureEncoding, FeatureInputs, FeatureNetwork},
+        features::{FeatureEncoding, FeatureNetwork},
         frontend::{FrontendNote, NoteFeatures, NoteFrontend},
     },
     voice::{Result, VoiceError},
@@ -16,8 +16,6 @@ pub(super) struct TimbreFeatureInputs<'a> {
     pub network: &'a FeatureNetwork<'a>,
     pub notes: NoteFeatures,
     pub normalized_notes: Vec<f32>,
-    pub phone_ids: Vec<usize>,
-    pub language_ids: Vec<usize>,
     pub phone_to_note: Vec<usize>,
     pub phone_durations: Vec<u32>,
 }
@@ -32,13 +30,17 @@ impl TimbreNetwork<'_> {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("timbre.prepare_features");
         let input = self.feature_inputs(notes, phones)?;
-        input.network.encode(&FeatureInputs {
-            notes: &input.normalized_notes,
-            style: None,
-            phone_to_note: &input.phone_to_note,
-            phone_ids: &input.phone_ids,
-            language_ids: &input.language_ids,
-        })
+        let style=self.feature_style(notes.len())?;
+        input.network.encode_timed(&input.normalized_notes,style.as_deref(),&input.phone_to_note,phones)
+    }
+
+    pub(super) fn feature_style(&self,notes:usize)->Result<Option<Vec<f32>>>{
+        let width=self.feature_network.configuration().style_channels;
+        if width==0{return Ok(None);}
+        let vector=self.tree.tensor(self.layout.default_style)?.vector()
+            .ok_or_else(||VoiceError::new("Timbre note identity is not a float vector"))?;
+        if vector.len()!=width{return Err(VoiceError::new("Timbre note identity differs from feature style width"));}
+        Ok(Some(vector.repeat(notes)))
     }
 
     /// Rebuild the scalar conditions and validate the current note/phone timing.
@@ -55,8 +57,6 @@ impl TimbreNetwork<'_> {
             .range_normalizer(frontend.normalizer_node)?
             .normalize(&notes.values, &mut normalized_notes, true)
             .map_err(|error| VoiceError::new(error.to_string()))?;
-        let mut phone_ids = Vec::with_capacity(phones.len());
-        let mut language_ids = Vec::with_capacity(phones.len());
         let mut phone_to_note = Vec::with_capacity(phones.len());
         let mut phone_durations = Vec::with_capacity(phones.len());
         let mut total_phone_frames = 0_usize;
@@ -71,9 +71,6 @@ impl TimbreNetwork<'_> {
             total_phone_frames = total_phone_frames
                 .checked_add(phone.frames)
                 .ok_or_else(|| VoiceError::new("Timbre phone length overflows"))?;
-            let resolved = self.tree.resolve_phone(&phone.language, &phone.token)?;
-            phone_ids.push(resolved.unified_phone_index);
-            language_ids.push(resolved.language_index);
             phone_to_note.push(phone.note_index);
             phone_durations.push(
                 u32::try_from(phone.frames)
@@ -89,8 +86,6 @@ impl TimbreNetwork<'_> {
             network,
             notes,
             normalized_notes,
-            phone_ids,
-            language_ids,
             phone_to_note,
             phone_durations,
         })
