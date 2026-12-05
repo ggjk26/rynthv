@@ -366,7 +366,23 @@ impl Scratch {
 impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
 fn arg(s: &str) -> OsString { s.into() }
+#[path="resident.rs"]
+mod resident;
+
 fn run(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duration) -> Result<String,String> {
+    resident::run(config,args,cancel,timeout)
+}
+
+fn write_worker_scripts(scratch:&Scratch)->Result<PathBuf,String>{
+    let script=scratch.0.join("qwen.py");
+    fs::write(&script,include_bytes!("qwen.py")).map_err(|e|e.to_string())?;
+    fs::write(scratch.0.join("slicing.py"),include_bytes!("slicing.py")).map_err(|e|e.to_string())?;
+    fs::write(scratch.0.join("lyrics_match.py"),include_bytes!("lyrics_match.py")).map_err(|e|e.to_string())?;
+    fs::write(scratch.0.join("tifa_bridge.py"),include_bytes!("tifa_bridge.py")).map_err(|e|e.to_string())?;
+    Ok(script)
+}
+
+fn run_once(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duration) -> Result<String,String> {
     if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
     let python = config.python_path()?;
     let scratch = Scratch::new()?;
@@ -376,11 +392,7 @@ fn run(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duratio
     let mut cmd = Command::new(python);
     // Windows CreateProcess limits the command line to 32767 UTF-16
     // characters. The embedded worker already exceeds that size.
-    let script=scratch.0.join("qwen.py");
-    fs::write(&script,include_bytes!("qwen.py")).map_err(|e|e.to_string())?;
-    fs::write(scratch.0.join("slicing.py"),include_bytes!("slicing.py")).map_err(|e|e.to_string())?;
-    fs::write(scratch.0.join("lyrics_match.py"),include_bytes!("lyrics_match.py")).map_err(|e|e.to_string())?;
-    fs::write(scratch.0.join("tifa_bridge.py"),include_bytes!("tifa_bridge.py")).map_err(|e|e.to_string())?;
+    let script=write_worker_scripts(&scratch)?;
     cmd.arg("-u").arg(&script).args(args)
         .env("PYTHONIOENCODING","utf-8").env_remove("PYTHONPATH").env_remove("PYTHONHOME")
         .stdin(Stdio::null()).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
