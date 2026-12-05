@@ -532,11 +532,14 @@ def pitch_lattice(frequency, confidence, activation, eligible, threshold):
         if not np.isfinite(row).all():
             continue
         primary=max(float(c[k]),1e-8)
-        maxima=np.flatnonzero((row>=np.r_[0,row[:-1]]) & (row>=np.r_[row[1:],0]) & (row>=max(threshold,.72*primary)))
+        # Retain weaker observed octave alternatives provisionally.
+        maxima=np.flatnonzero((row>=np.r_[0,row[:-1]]) & (row>=np.r_[row[1:],0]) & (row>=max(threshold,.55*primary)))
         n=1
         for p in sorted(maxima,key=lambda p:float(row[p]),reverse=True):
             candidate=float(bin_hz[p])
             if not 40<=candidate<=2000 or np.any(np.abs(12*np.log2(candidate/hz[k,:n]))<0.8):
+                continue
+            if float(row[p])<.72*primary and abs(abs(12*np.log2(candidate/f[k]))-12)>.65:
                 continue
             lo,hi=max(0,p-2),min(360,p+3)
             w=np.maximum(row[lo:hi],0)
@@ -882,6 +885,34 @@ def protect_pitch_tails(rejected, decoded, confidence, onsets, threshold):
                 out[i]=False
     return out
 
+def prune_weak_octaves(hz, relative, onsets):
+    """Allow a weaker octave peak only inside a short bracketed excursion."""
+    import numpy as np
+    for i in np.flatnonzero(np.any((hz[:,1:]>0)&(relative[:,1:]<.72),axis=1)):
+        left=max(0,i-12);right=min(len(hz),i+13)
+        for k in range(i-1,left-1,-1):
+            if hz[k,0]<=0 or onsets[k]>=.65:
+                left=k+1
+                break
+        for k in range(i+1,right):
+            if hz[k,0]<=0 or onsets[k]>=.65:
+                right=k
+                break
+        for j in range(1,4):
+            if hz[i,j]<=0 or relative[i,j]>=.72:
+                continue
+            candidate=float(hz[i,j])
+            def supported(a,b):
+                region=hz[a:b,0]
+                return np.count_nonzero((region>0)&(np.abs(12*np.log2(np.maximum(region,1)/candidate))<=.65))>=2
+            if onsets[i]>=.65 or not supported(left,i) or not supported(i+1,right):
+                hz[i,j]=0
+                relative[i,j]=0
+        keep=hz[i]>0
+        values=hz[i,keep].copy();scores=relative[i,keep].copy()
+        hz[i]=0;relative[i]=0
+        hz[i,:len(values)]=values;relative[i,:len(scores)]=scores
+
 def finish_rmvpe(mono,lattice,salience,confidence,energy,onsets,mixed,threshold,labels_path,output):
     import numpy as np
     count=len(energy)
@@ -891,12 +922,12 @@ def finish_rmvpe(mono,lattice,salience,confidence,energy,onsets,mixed,threshold,
         local_peak=maximum_filter1d(energy,size=101,mode="nearest")
         weak=(energy<local_peak*.025)&(confidence<max(.12,threshold))&~protected&(onsets<.45)
         decay=weak_decay_mask(energy,confidence,onsets,protected,threshold)
+        rejected=protect_pitch_tails(weak|decay,lattice[:,0],confidence,onsets,threshold)
+        lattice[rejected]=0
+        salience[rejected]=0
+        prune_weak_octaves(lattice,salience,onsets)
         harmonic=harmonic_support(mono,lattice)
         decoded=decode_pitch_lattice(lattice,salience,onsets,harmonic)
-        # A steady, measured continuation is stronger evidence than volume
-        # alone. Protect up to 120 ms of a weak tail adjoining a reliable note.
-        rejected=protect_pitch_tails(weak|decay,decoded,confidence,onsets,threshold)
-        decoded[rejected]=np.nan
         print("Global pitch lattice:",count,"frames; weak decay candidates:",int(decay.sum()))
     else:
         decoded=np.where(lattice[:,0]>0,lattice[:,0],np.nan)
