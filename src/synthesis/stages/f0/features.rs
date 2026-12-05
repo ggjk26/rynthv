@@ -24,7 +24,7 @@ pub const FEATURE_TYPE_ID: [u8; 16] = [
 
 /// Empty ownership slot representing an absent optional projection or head.
 /// It is not an Identity operator.
-const EMPTY_SLOT_TYPE_ID: [u8; 16] = [
+pub(crate) const EMPTY_SLOT_TYPE_ID: [u8; 16] = [
     0xd8, 0x9e, 0x1b, 0x8a, 0x6c, 0x01, 0xd9, 0x3d, 0x18, 0xa8, 0xd1, 0xa7, 0x40, 0x1e, 0x1c, 0x0e,
 ];
 
