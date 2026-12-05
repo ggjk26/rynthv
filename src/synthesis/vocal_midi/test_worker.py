@@ -94,6 +94,7 @@ qwen.resident_loop(sys.argv[1], 5)
                 try:
                     def job(action):
                         ident=str(uuid.uuid4())
+                        (folder/"result.json").unlink(missing_ok=True)
                         request=json.dumps({"id":ident,"args":["transcribe",action]})+"\n"
                         proc.stdin.write(request.encode())
                         proc.stdin.flush()
