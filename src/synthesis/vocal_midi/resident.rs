@@ -139,7 +139,8 @@ fn store_stage(spec:StageSpec,cancel:&AtomicBool)->Option<StageMemo>{
     if spec.key.model.backend==Backend::Qwen&&super::super::read_labels(&spec.output).ok()?.is_empty(){
         return None;
     }
-    let mut bytes=Vec::with_capacity(size as usize);
+    let mut bytes=Vec::new();
+    bytes.try_reserve_exact(size as usize).ok()?;
     let mut buf=[0u8;64*1024];
     loop{
         if cancel.load(Ordering::Relaxed){return None;}
@@ -190,6 +191,10 @@ impl Pool{
     fn clear(&mut self){
         self.qwen.take();self.demucs.take();self.probe.take();self.labels.take();self.stem.take();
     }
+    fn reap(&mut self){
+        if self.qwen.as_mut().is_some_and(|w|!w.alive()){self.qwen.take();}
+        if self.demucs.as_mut().is_some_and(|w|!w.alive()){self.demucs.take();}
+    }
 }
 static POOL:Mutex<Pool>=Mutex::new(Pool{qwen:None,demucs:None,probe:None,labels:None,stem:None});
 
@@ -199,6 +204,7 @@ struct Worker{
     stdin:ChildStdin,
     scratch:Scratch,
     last_used:Instant,
+    idle_seconds:u32,
 }
 impl Drop for Worker{
     fn drop(&mut self){
@@ -226,13 +232,13 @@ fn tail_since(path:&Path,offset:u64,limit:u64)->Result<String,String>{
     Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 impl Worker{
-    fn start(key:Key)->Result<Self,String>{
+    fn start(key:Key,idle_seconds:u32)->Result<Self,String>{
         let scratch=Scratch::new()?;
         let script=write_worker_scripts(&scratch)?;
         let log=fs::File::create(scratch.0.join("resident.log")).map_err(|e|e.to_string())?;
         let err=log.try_clone().map_err(|e|e.to_string())?;
         let mut cmd=Command::new(&key.python_path);
-        cmd.arg("-u").arg(script).arg("resident").arg(&scratch.0)
+        cmd.arg("-u").arg(script).arg("resident").arg(&scratch.0).arg(idle_seconds.to_string())
             .env("PYTHONIOENCODING","utf-8").env_remove("PYTHONPATH").env_remove("PYTHONHOME")
             .stdin(Stdio::piped()).stdout(Stdio::from(log)).stderr(Stdio::from(err));
         #[cfg(windows)]
@@ -242,12 +248,15 @@ impl Worker{
             let _=child.kill();let _=child.wait();
             return Err("Cannot open resident worker command pipe".into());
         };
-        Ok(Self{key,child,stdin,scratch,last_used:Instant::now()})
+        Ok(Self{key,child,stdin,scratch,last_used:Instant::now(),idle_seconds})
     }
-    fn reusable(&mut self,key:&Key)->bool{
-        // The Python worker expires at 120 seconds. Leave a safety margin.
-        &self.key==key&&self.last_used.elapsed()<Duration::from_secs(105)
+    fn alive(&mut self)->bool{
+        // Leave a margin before the Python idle timeout to avoid racing it.
+        self.last_used.elapsed()<Duration::from_secs(u64::from(self.idle_seconds.saturating_sub(5)))
             &&matches!(self.child.try_wait(),Ok(None))
+    }
+    fn reusable(&mut self,key:&Key,idle_seconds:u32)->bool{
+        &self.key==key&&self.idle_seconds==idle_seconds&&self.alive()
     }
     fn execute(&mut self,args:&[OsString],cancel:&AtomicBool,timeout:Duration)->Result<Outcome,String>{
         let log=self.scratch.0.join("resident.log");
@@ -323,6 +332,7 @@ pub(super) fn release(cancel:&AtomicBool)->Result<String,String>{
 pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Duration)->Result<String,String>{
     // Serialize all vocal Python stages, including RMVPE and downloads.
     let mut pool=lock_pool(cancel)?;
+    pool.reap();
     let action=args.first().and_then(|s|s.to_str()).unwrap_or("");
     // Package updates can change both workers' imports. Model updates only
     // invalidate the corresponding backend. RMVPE verification is frequent.
@@ -386,10 +396,11 @@ pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Dur
         // Drop the previous large result before allocating a replacement.
         memo.take();
     }else{pool.stage(backend).take();}
+    let idle_seconds=config.reuse_idle_seconds.clamp(30,600);
     let slot=pool.slot(backend);
-    if !slot.as_mut().is_some_and(|w|w.reusable(&key)){
+    if !slot.as_mut().is_some_and(|w|w.reusable(&key,idle_seconds)){
         slot.take();
-        match Worker::start(key){
+        match Worker::start(key,idle_seconds){
             Ok(worker)=>*slot=Some(worker),
             Err(error)=>{
                 publish(&worker_stage(args),&format!("Resident startup unavailable: {error}; using isolated process"));
