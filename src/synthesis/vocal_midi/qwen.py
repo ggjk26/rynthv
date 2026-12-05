@@ -146,6 +146,7 @@ def resident_loop(directory, idle_seconds=120):
     global _RESIDENT
     _RESIDENT = True
     directory = pathlib.Path(directory)
+    idle_seconds = max(1, min(600, int(idle_seconds)))
     commands = queue.Queue(maxsize=1)
     def read_commands():
         while True:
