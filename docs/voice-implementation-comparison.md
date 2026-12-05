@@ -6,7 +6,7 @@ Reference: [aosumi-rena/rynthv, master at b8d7c6f1460259750a15294e6aaf1068572d7a
 
 - `src/synthesis/voice/tensor.rs` and `tensor/half.rs`: recognize the reference FP16 matrix resource and decode IEEE binary16 to f32 using the existing float inference path. The layout records 16-bit *on-disk* storage. Exact-length/overflow validation remains; non-finite FP16 weights are rejected. No claim of native FP16 GPU execution or lower runtime RAM usage. Existing integer execution semantics are intentionally unchanged.
 - `src/synthesis/voice/revision.rs`: adapt alpha, beta, release and update ordering to catalog display. Do not migrate persisted `VoiceSelection` keys in this change; same numeric revision collisions still remain unavailable rather than silently selecting a different bank.
-- `src/synthesis/voice/catalog/artwork.rs`: adapt header/dimension checks to existing external PNG discovery (64 MiB file ceiling, 8192x16384 dimensional ceilings and 32 million pixel ceiling). This is a bounded header preflight, not full PNG validation. Metadata icons use the same check. Embedded artwork extraction is not added.
+- `src/synthesis/voice/catalog/artwork.rs`: adapt header/dimension checks to existing external PNG discovery (64 MiB file ceiling, 8192x16384 dimensional ceilings and 32 million pixel ceiling). This is a bounded header preflight, not full PNG validation. Metadata icons use the same check. Embedded artwork is already supported by this project according to the maintainer; it is not part of this port. External PNG preflight remains separate.
 
 ## Candidate follow-ups (not implemented)
 
@@ -33,3 +33,16 @@ SV2 full synthesis, legacy acoustic A and progressive acoustic B now sample pron
 The phonetic resource parser validates named field order, dimensions, enumeration entries, descriptor categories, bounded lengths, exact consumption and language-specific/common phone lookup. It implements the reference 73-channel expansion (8 scalar, 16 continuous basis, 49 categorical channels). NaN missing-value sentinels follow the reference basis; infinities and invalid categorical values are rejected. The prepared-tree diagnostic includes the resource's node, languages, entry count, feature width and validation errors, with `inference_supported: false`. Descriptor resources remain non-executable in the current renderer. Model-specific duration, F0 and timbre frontends and explicit phone routing still need to be integrated and tested before enabling descriptor-based synthesis.
 
 PR #15 initially failed compilation because two additional FloatMatrix patterns did not account for stored_bits; those patterns are now corrected in duration encoding and F0 feature preparation. The corrected FP16 build and this follow-up must pass CI. Tests cover synthetic name ordering, invalid declarations, truncated descriptor data, language fallback, categorical bounds and basis normalization. No real-bank audio quality claim is made.
+
+
+## Follow-up: phonetic neural execution primitives
+
+Based on the same pinned upstream commit: `inference/ops/rms_normalization.rs`, `inference/ops/attention_relative.rs`, `stages/f0/features/phonetic_context.rs` and `phonetic_context/rotary.rs`, and `phonetic_prepare.rs`.
+
+- RMS normalization is a prepared executable operator, participates in runtime input-shape checks and local-context calculations, and appears in graph diagnostics.
+- Rotary attention uses the model-declared head width, window and nonnegative distance penalty, leaving the old zero-penalty attention path unchanged. The phonetic transformer stack uses the upstream residual, RMS and gated feed-forward sequence rather than reinterpreting it as the older context block.
+- `PhoneticProjection` executes the validated 73-channel phone affine and language embedding on explicitly named frontend/feature modules. A synthetic fixture tests actual affine weights, language IDs, vowel flags, alias normalization and error handling. This is an independently callable neural component, not yet connected to normal full-song Duration/F0/Timbre dispatch; matching stage topology, score and timing ownership remain prerequisites.
+- Existing categorical phones now cache immutable table ownership per prepared tree and reuse resolved vowel classification during F0 preparation. Unknown-phone fallback and language ordering are unchanged.
+- Embedded artwork is already available and is removed from the pending migration list. No duplicate implementation.
+
+The full descriptor voice render path, multi-member conditioning and STD engines remain outstanding. Synthetic tests and GitHub Actions do not establish real-bank numerical parity or audio quality.
