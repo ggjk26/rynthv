@@ -20,7 +20,7 @@ pub(super) fn paint(ui: &Ui, rect: Rect, path: Option<&Path>) {
     }
 }
 
-fn file_uri(path: &Path) -> String {
+pub(in crate::ui) fn file_uri(path: &Path) -> String {
     #[cfg(windows)]
     {
         let path = path.to_string_lossy().replace('\\', "/");

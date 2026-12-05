@@ -1,6 +1,6 @@
 //! Voice controls shared by the singer panel.
 
-mod numeric;
+use crate::ui::numeric;
 mod parameter;
 mod style;
 

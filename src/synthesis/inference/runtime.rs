@@ -236,7 +236,7 @@ impl<'a> ModelRuntime<'a> {
                     "An ownership list is not an executable sequential program",
                 ));
             }
-            PreparedModule::Tensor(_) | PreparedModule::PhoneSet(_) => {
+            PreparedModule::Tensor(_) | PreparedModule::PackedTensor(..) | PreparedModule::PhoneSet(_) => {
                 return Err(VoiceError::new("Model data is not an executable operator"));
             }
             PreparedModule::Unsupported => {

@@ -23,6 +23,34 @@ pub fn config_directory() -> Result<PathBuf, String> {
     config_root().map(|root| root.join("RynthV"))
 }
 
+/// The current user's display language, independent of their region format.
+pub fn ui_locale() -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::ui_locale()
+    }
+    #[cfg(not(windows))]
+    {
+        let messages = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .find(|value| !value.trim().is_empty());
+        if matches!(messages.as_deref(), Some("C" | "POSIX")) {
+            return messages;
+        }
+        std::env::var("LANGUAGE")
+            .ok()
+            .and_then(|value| {
+                value
+                    .split(':')
+                    .map(str::trim)
+                    .find(|tag| !tag.is_empty())
+                    .map(str::to_owned)
+            })
+            .or(messages)
+    }
+}
+
 #[cfg(windows)]
 fn config_root() -> Result<PathBuf, String> {
     std::env::var_os("LOCALAPPDATA")

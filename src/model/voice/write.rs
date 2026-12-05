@@ -1,4 +1,6 @@
-use super::{Extra, VocalModeComponent, VocalModeValues, VoiceParameter, VoiceSettings};
+use super::{
+    Extra, VocalModeComponent, VocalModeValues, VocalModeWeight, VoiceParameter, VoiceSettings,
+};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -24,6 +26,7 @@ impl VoiceSettings {
     pub fn write_vocal_modes(
         extra: &mut Extra,
         values: &BTreeMap<String, VocalModeValues>,
+        enabled: [bool; 3],
     ) -> Result<(), String> {
         if values.values().any(|value| !value.valid()) {
             return Err("唱法参数必须为 0 到 150 之间的有限数值".into());
@@ -36,16 +39,26 @@ impl VoiceSettings {
             .as_object_mut()
             .expect("validated mode map");
         for (name, value) in values {
-            let fields = modes
+            let stored = modes
                 .entry(name)
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-                .expect("validated mode object");
+                .or_insert_with(|| Value::Object(Map::new()));
+            if stored.is_number() {
+                if *value == VocalModeWeight::Shared(value.timbre).values(enabled) {
+                    *stored = value.timbre.into();
+                    continue;
+                }
+                *stored = Value::Object(Map::new());
+            }
+            let fields = stored.as_object_mut().expect("validated mode value");
             for component in VocalModeComponent::ALL {
                 fields.insert(component.key().into(), value.component(component).into());
             }
         }
-        voice.insert("vocalModePreset".into(), "".into());
+        // A named preset no longer describes edited values. An imported
+        // Customized marker already indicates that the weights are explicit.
+        if voice.get("vocalModePreset").and_then(Value::as_str) != Some("Customized") {
+            voice.insert("vocalModePreset".into(), "".into());
+        }
         Ok(())
     }
 }

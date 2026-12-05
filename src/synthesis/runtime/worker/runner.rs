@@ -3,16 +3,19 @@ use super::{
     state::{Session, WorkState},
 };
 use crate::synthesis::{
+    audio::RenderedAudio,
     engine::{self, RenderStage, progressive},
     execution,
-    plan::OwnerId,
+    inference::parallel,
     render_cache::{Completion, RenderJob},
     rendered::RenderedClip,
     runtime::{VoiceState, control::Control, events::Events},
     score::{self, LyricFrontend},
-    voice::{self, PreparedVoice, VoiceError, VoiceInventory},
+    voice::{self, PreparedVoice, VoiceError, VoiceInventory, VoiceResources},
 };
+use rayon::prelude::*;
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::{
         Arc,
@@ -24,7 +27,8 @@ use std::{
 
 pub(super) fn run(
     path: PathBuf,
-    dictionaries: PathBuf,
+    dictionaries: Option<PathBuf>,
+    resources: VoiceResources,
     commands: Receiver<Command>,
     events: Events,
     alive: Arc<AtomicBool>,
@@ -41,9 +45,10 @@ pub(super) fn run(
         }
     };
     let started = Instant::now();
-    let loaded = VoiceInventory::load(&path).and_then(|inventory| {
+    let loaded = VoiceInventory::load_with_resources(&path, &resources).and_then(|inventory| {
         loading_checkpoint()?;
         let prepared = inventory.prepare()?;
+        prepared.ensure_renderable()?;
         loading_checkpoint()?;
         let (name, version) = inventory
             .configuration
@@ -72,7 +77,7 @@ pub(super) fn run(
         .ok_or_else(|| VoiceError::new("声库缺少语言配置"))
         .and_then(|config| {
             LyricFrontend::new(
-                &dictionaries,
+                dictionaries.as_deref(),
                 &config.default_language,
                 &config.supported_languages,
             )
@@ -127,120 +132,207 @@ pub(super) fn run(
         state.drain(&commands);
         state.cache.reuse_queued();
         state.publish(&events);
-        let Some((owner, target)) = state.next_work() else {
+        let pool = parallel::sessions().ok();
+        let limit = pool.as_ref().map_or(1, |pool| pool.current_num_threads());
+        let mut tasks = Vec::with_capacity(limit);
+        let mut excluded = BTreeSet::new();
+        while tasks.len() < limit {
+            let Some((owner, target)) = state.next_work(&excluded) else {
+                break;
+            };
+            excluded.insert(owner);
+            if let Some(session) = state.sessions.remove(&owner) {
+                tasks.push(Task::Advance(Box::new(session), target));
+            } else if let Some(job) = state.cache.take_owner(owner) {
+                tasks.push(Task::Prepare(job));
+            }
+        }
+        if tasks.is_empty() {
             match commands.recv_timeout(Duration::from_millis(100)) {
                 Ok(command) => state.apply(command),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
             continue;
+        }
+        let work = Batch {
+            voice: &voice,
+            network: &network,
+            lexicon: &lexicon,
+            identity,
+            name: &name,
+            version: &version,
+            database_id: &database_id,
+            events: &events,
+            revision: state.revision,
+            seek_generation: state.seek_generation,
         };
-        if !state.sessions.contains_key(&owner) {
-            if let Some(job) = state.cache.take_owner(owner) {
-                let _active = control.register(&job, state.reset_generation);
-                let result = execution::scope(job.cancellation(), || {
-                    execution::checkpoint()?;
-                    score::validate_voice(&job.request.input, &name, &version, &database_id)?;
-                    progressive::prepare(
-                        &voice,
-                        identity,
-                        &job.request.input,
-                        &lexicon,
-                        job.base.as_deref(),
-                        |stage| checkpoint(&mut state, &commands, &events, owner, stage),
-                    )
-                });
-                state.drain(&commands);
-                if !job.is_cancelled() {
-                    match result {
-                        Ok(prepared) => {
-                            match Session::new(job.clone(), prepared, state.seek_generation) {
-                                Ok(session) => {
-                                    state.sessions.insert(owner, session);
-                                    if let Err(error) = state.publish_prepared(owner, &events) {
-                                        state.sessions.remove(&owner);
-                                        finish_error(&mut state, &events, &job, error);
-                                    }
-                                }
-                                Err(error) => {
-                                    finish_error(&mut state, &events, &job, error.to_string())
-                                }
-                            }
-                        }
-                        Err(error) => finish_error(&mut state, &events, &job, error.to_string()),
-                    }
-                }
-            }
+        let active: Vec<_> = tasks
+            .iter()
+            .map(|task| control.register(task.job(), state.reset_generation))
+            .collect();
+        let outcomes = if tasks.len() > 1
+            && let Some(pool) = pool
+        {
+            pool.install(|| {
+                tasks
+                    .into_par_iter()
+                    .map(|task| work.run(task))
+                    .collect::<Vec<_>>()
+            })
         } else {
-            advance(
-                &mut state, &network, &voice, &commands, &events, &control, owner, target,
-            );
+            tasks.into_iter().map(|task| work.run(task)).collect()
+        };
+        // Replacement plans and session reclamation run on the owner thread.
+        state.drain(&commands);
+        drop(active);
+        for outcome in outcomes {
+            publish(&mut state, &events, outcome);
         }
         state.publish(&events);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn advance<'network, 'tree>(
-    state: &mut WorkState<'network, 'tree>,
-    network: &'network progressive::Network<'tree>,
+enum Task<'network, 'tree> {
+    Prepare(RenderJob),
+    Advance(Box<Session<'network, 'tree>>, f64),
+}
+
+impl Task<'_, '_> {
+    fn job(&self) -> &RenderJob {
+        match self {
+            Self::Prepare(job) => job,
+            Self::Advance(session, _) => &session.job,
+        }
+    }
+}
+
+enum Outcome<'network, 'tree> {
+    Prepared(RenderJob, voice::Result<progressive::PreparedRender>),
+    Advanced(
+        Box<Session<'network, 'tree>>,
+        voice::Result<Vec<RenderedAudio>>,
+    ),
+}
+
+struct Batch<'network, 'tree, 'a> {
     voice: &'tree PreparedVoice,
-    commands: &Receiver<Command>,
-    events: &Events,
-    control: &Control,
-    owner: OwnerId,
-    target: f64,
-) {
-    let Some(mut session) = state.sessions.remove(&owner) else {
-        return;
-    };
-    let _active = control.register(&session.job, state.reset_generation);
-    let result = execution::scope(session.job.cancellation(), || {
+    network: &'network progressive::Network<'tree>,
+    lexicon: &'a LyricFrontend,
+    identity: Option<u64>,
+    name: &'a str,
+    version: &'a str,
+    database_id: &'a str,
+    events: &'a Events,
+    revision: u64,
+    seek_generation: u64,
+}
+
+impl<'network, 'tree> Batch<'network, 'tree, '_> {
+    fn run(&self, task: Task<'network, 'tree>) -> Outcome<'network, 'tree> {
+        let owner = task.job().request.owner;
+        let cancellation = task.job().cancellation();
+        let kernel = task.job().request.input.kernel;
+        let checkpoint = |stage: RenderStage| {
+            execution::checkpoint()?;
+            let _ = self.events.send(Event::Progress {
+                revision: self.revision,
+                owner,
+                stage: stage.label().into(),
+            });
+            Ok(())
+        };
+        execution::with_kernel(kernel, || {
+            execution::scope(cancellation, || match task {
+                Task::Prepare(job) => {
+                    let result = execution::checkpoint()
+                        .and_then(|()| {
+                            score::validate_voice(
+                                &job.request.input,
+                                self.name,
+                                self.version,
+                                self.database_id,
+                            )
+                        })
+                        .and_then(|()| {
+                            progressive::prepare(
+                                self.voice,
+                                self.identity,
+                                &job.request.input,
+                                self.lexicon,
+                                job.base.as_deref(),
+                                checkpoint,
+                            )
+                        });
+                    Outcome::Prepared(job, result)
+                }
+                Task::Advance(mut session, target) => {
+                    let result = self.advance(&mut session, target, checkpoint);
+                    Outcome::Advanced(session, result)
+                }
+            })
+        })
+    }
+
+    fn advance(
+        &self,
+        session: &mut Session<'network, 'tree>,
+        target: f64,
+        checkpoint: impl FnMut(RenderStage) -> voice::Result<()>,
+    ) -> voice::Result<Vec<RenderedAudio>> {
         execution::checkpoint()?;
-        if session.seek_generation != state.seek_generation {
-            session.seek_generation = state.seek_generation;
-            if session.prepared.needs_audio(target) {
+        let needs = session.prepared.needs_audio(target);
+        if session.seek_generation != self.seek_generation {
+            session.seek_generation = self.seek_generation;
+            if needs {
                 session.cursor = None;
             }
-        }
-        if session.prepared.needs_audio(target)
-            && session
-                .cursor
-                .as_ref()
-                .is_some_and(|cursor| !cursor.covers_demand(target))
-        {
-            // The playhead can reach another gap while a background cursor
-            // is closing an earlier one. Retarget that gap without throwing
-            // away acoustic preparation or already published PCM.
-            session.cursor = None;
         }
         if session
             .cursor
             .as_ref()
-            .is_some_and(|cursor| cursor.is_finished())
+            .is_some_and(|cursor| cursor.is_finished() || (needs && !cursor.covers_demand(target)))
         {
             session.cursor = None;
         }
         if session.cursor.is_none() {
-            session.cursor = session.prepared.start(network, voice, target)?;
+            session.cursor = session.prepared.start(self.network, self.voice, target)?;
         }
         match session.cursor.as_mut() {
-            Some(cursor) => session.prepared.advance(cursor, 128, |stage| {
-                checkpoint(state, commands, events, owner, stage)
-            }),
+            Some(cursor) => session.prepared.advance(cursor, 128, checkpoint),
             None if session.prepared.is_complete() => Ok(Vec::new()),
             None => Err(VoiceError::new("未完成的音符组没有可执行的音频区间")),
         }
-    });
-    // Numerical cancellation can race the last kernel. A superseding plan must
-    // be consumed before a chunk reaches the source for this project revision.
-    state.drain(commands);
-    if session.job.is_cancelled() {
-        return;
     }
-    match result {
-        Ok(chunks) => {
-            if let Err(error) = state.publish_chunks(&mut session, chunks, events) {
+}
+
+fn publish<'network, 'tree>(
+    state: &mut WorkState<'network, 'tree>,
+    events: &Events,
+    outcome: Outcome<'network, 'tree>,
+) {
+    match outcome {
+        Outcome::Prepared(job, result) if !job.is_cancelled() => {
+            let owner = job.request.owner;
+            match result
+                .and_then(|prepared| Session::new(job.clone(), prepared, state.seek_generation))
+            {
+                Ok(session) => {
+                    state.sessions.insert(owner, session);
+                    if let Err(error) = state.publish_prepared(owner, events) {
+                        state.sessions.remove(&owner);
+                        finish_error(state, events, &job, error);
+                    }
+                }
+                Err(error) => finish_error(state, events, &job, error.to_string()),
+            }
+        }
+        Outcome::Advanced(session, result) if !session.job.is_cancelled() => {
+            let mut session = *session;
+            let updated = result
+                .map_err(|error| error.to_string())
+                .and_then(|chunks| state.publish_chunks(&mut session, chunks, events));
+            if let Err(error) = updated {
                 finish_error(state, events, &session.job, error);
             } else if session.prepared.is_complete()
                 && session
@@ -250,28 +342,11 @@ fn advance<'network, 'tree>(
             {
                 finish(state, events, &session.job, session.prepared.finish());
             } else {
-                state.sessions.insert(owner, session);
+                state.sessions.insert(session.job.request.owner, session);
             }
         }
-        Err(error) => finish_error(state, events, &session.job, error.to_string()),
+        _ => {}
     }
-}
-
-fn checkpoint(
-    state: &mut WorkState<'_, '_>,
-    commands: &Receiver<Command>,
-    events: &Events,
-    owner: OwnerId,
-    stage: RenderStage,
-) -> voice::Result<()> {
-    state.drain(commands);
-    execution::checkpoint()?;
-    let _ = events.send(Event::Progress {
-        revision: state.revision,
-        owner,
-        stage: stage.label().into(),
-    });
-    Ok(())
 }
 
 fn finish(
@@ -290,6 +365,9 @@ fn finish(
         })
         .map_err(|error| error.to_string());
     if let Completion::Failed(error) = state.cache.finish(job, rendered) {
+        if let Some(live) = &mut state.live {
+            let _ = live.fail(job.request.owner);
+        }
         let _ = events.send(Event::Error {
             revision: Some(state.revision),
             error: format!("音符组合成失败：{error}"),
@@ -299,6 +377,9 @@ fn finish(
 
 fn finish_error(state: &mut WorkState<'_, '_>, events: &Events, job: &RenderJob, error: String) {
     if let Completion::Failed(error) = state.cache.finish(job, Err(error)) {
+        if let Some(live) = &mut state.live {
+            let _ = live.fail(job.request.owner);
+        }
         let _ = events.send(Event::Error {
             revision: Some(state.revision),
             error: format!("音符组合成失败：{error}"),

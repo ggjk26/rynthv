@@ -6,10 +6,7 @@ use super::{
 };
 use crate::synthesis::{
     plan::OwnerId,
-    runtime::{
-        events::Events,
-        mixer::{self, LiveMixer},
-    },
+    runtime::{events::Events, mixer::LiveMixer},
 };
 use std::sync::Arc;
 
@@ -26,6 +23,11 @@ impl<'network, 'tree> WorkState<'network, 'tree> {
             self.rebuild_source = false;
             let built = (|| {
                 let mut live = LiveMixer::new(&self.plan, &self.solo_tracks)?;
+                for &owner in self.plan.requests.keys() {
+                    if self.cache.failure(owner).is_some() {
+                        live.fail(owner)?;
+                    }
+                }
                 for owner in snapshot.as_deref().unwrap_or_default() {
                     live.complete(owner.owner, Arc::clone(&owner.audio))?;
                 }
@@ -83,31 +85,19 @@ impl<'network, 'tree> WorkState<'network, 'tree> {
             self.force_publication = false;
             self.published_revision = publication;
             let stats = self.cache.stats();
-            let complete = stats.queued == 0 && stats.running == 0 && stats.failed == 0;
+            // A failed owner must not suppress already rendered owners or
+            // prevent exporting valid tracks. Keep the failure in the status
+            // while publishing the available completed audio.
+            let complete = stats.queued == 0 && stats.running == 0;
             let owners = if complete {
                 self.cache.snapshot()
             } else {
                 Vec::new()
             };
-            let audio = if complete {
-                match mixer::mix(&owners, &self.solo_tracks) {
-                    Ok(audio) => audio,
-                    Err(error) => {
-                        let _ = events.send(Event::Error {
-                            revision: Some(self.revision),
-                            error: format!("音轨混音失败：{error}"),
-                        });
-                        None
-                    }
-                }
-            } else {
-                None
-            };
             let visuals = self.cache.visual_snapshot();
             self.publish_phonemes(events, &visuals);
             let _ = events.send(Event::Publication {
                 revision: self.revision,
-                audio,
                 owners,
                 visuals,
             });

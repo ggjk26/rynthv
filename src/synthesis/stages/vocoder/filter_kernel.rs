@@ -84,7 +84,7 @@ impl DynamicFilter {
             window,
             roots,
             spectrum: vec![[0.0; 2]; fft_size],
-            response: vec![[0.0; 2]; fft_size],
+            response: vec![[0.0; 2]; fft_size / 2 + 1],
             overlap: vec![0.0; fft_size],
             excitation: (0..window_frames / 2)
                 .map(|_| vec![0.0; frame_samples])
@@ -190,31 +190,18 @@ impl DynamicFilter {
 
     fn process_window(&mut self, output: &mut Vec<f32>) -> Result<()> {
         checkpoint()?;
-        self.response.fill([0.0; 2]);
+        // Pack the real excitation and real cepstrum into one complex FFT.
+        self.spectrum.fill([0.0; 2]);
         if let Some(parameters) = self.parameters.pop_front() {
             let half = parameters.len() / 2;
             for (sample, &coefficient) in parameters[..=half].iter().enumerate() {
-                self.response[sample][0] = coefficient * 10.0 / (sample + 1) as f32;
+                self.spectrum[sample][1] = coefficient * 10.0 / (sample + 1) as f32;
             }
             for (sample, &coefficient) in parameters[half + 1..].iter().enumerate() {
-                self.response[self.fft_size - half + 1 + sample][0] =
+                self.spectrum[self.fft_size - half + 1 + sample][1] =
                     coefficient * 10.0 / (half - sample) as f32;
             }
         }
-        fft(&mut self.response, &self.roots, false);
-        for value in &mut self.response[..=self.fft_size / 2] {
-            let amplitude = value[0].exp();
-            let (sin, cos) = value[1].sin_cos();
-            *value = [amplitude * cos, amplitude * sin];
-        }
-        if let Some(control) = self.controls.pop_front() {
-            self.control_filter.apply(&mut self.response, control)?;
-        }
-        for bin in 1..self.fft_size / 2 {
-            let [real, imaginary] = self.response[bin];
-            self.response[self.fft_size - bin] = [real, -imaginary];
-        }
-        self.spectrum.fill([0.0; 2]);
         let padding = (self.fft_size - self.window.len()) / 2;
         for (frame, excitation) in self.excitation.iter().take(self.window_frames).enumerate() {
             for (sample, &value) in excitation.iter().enumerate() {
@@ -223,8 +210,30 @@ impl DynamicFilter {
             }
         }
         fft(&mut self.spectrum, &self.roots, false);
-        for (sample, &response) in self.spectrum.iter_mut().zip(&self.response) {
-            *sample = multiply(*sample, response);
+        let nyquist = self.fft_size / 2;
+        let wrap = self.fft_size - 1;
+        // Split by conjugate symmetry while the negative frequencies still
+        // contain the original packed spectrum.
+        for bin in 0..=nyquist {
+            let [real, imag] = self.spectrum[bin];
+            let [mirror_real, mirror_imag] = self.spectrum[(self.fft_size - bin) & wrap];
+            self.spectrum[bin] = [
+                0.5 * real + 0.5 * mirror_real,
+                0.5 * imag - 0.5 * mirror_imag,
+            ];
+            let amplitude = (0.5 * imag + 0.5 * mirror_imag).exp();
+            let (sin, cos) = (0.5 * mirror_real - 0.5 * real).sin_cos();
+            self.response[bin] = [amplitude * cos, amplitude * sin];
+        }
+        if let Some(control) = self.controls.pop_front() {
+            self.control_filter.apply(&mut self.response, control)?;
+        }
+        for bin in 0..=nyquist {
+            let filtered = multiply(self.spectrum[bin], self.response[bin]);
+            self.spectrum[bin] = filtered;
+            if bin > 0 && bin < nyquist {
+                self.spectrum[self.fft_size - bin] = [filtered[0], -filtered[1]];
+            }
         }
         fft(&mut self.spectrum, &self.roots, true);
         for (sample, (accumulated, value)) in

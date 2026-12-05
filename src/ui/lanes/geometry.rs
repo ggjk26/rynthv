@@ -16,8 +16,10 @@ pub(super) struct Mapping {
 impl Mapping {
     pub fn visible_range(&self) -> (f64, f64) {
         let (low, high) = self.target.range();
-        let center = (low + high) * 0.5;
         let half = (high - low) * 0.5 / f64::from(self.zoom);
+        let center = if self.zoom > 1.0 && self.target == AutomationTarget::Parameter(Parameter::Loudness) {
+            self.target.default_value().clamp(low + half, high - half)
+        } else { (low + high) * 0.5 };
         (center - half, center + half)
     }
 
@@ -54,8 +56,8 @@ impl Mapping {
                 .saturating_sub(self.reference.blick_offset),
             self.reference
                 .visible_end()
-                .saturating_sub(self.reference.blick_offset)
-                .saturating_sub(1),
+                .max(self.reference.blick_absolute_begin)
+                .saturating_sub(self.reference.blick_offset),
         )
     }
 

@@ -220,7 +220,7 @@ fn checked_width(heads: usize, channels: usize) -> Result<usize, AttentionError>
 fn transpose(matrix: &DenseMatrix) -> Arc<[f32]> {
     let mut output = vec![0.0; matrix.rows() * matrix.columns()];
     for channel in 0..matrix.rows() {
-        for (position, &value) in matrix.row(channel).iter().enumerate() {
+        for (position, value) in matrix.row(channel).enumerate() {
             output[position * matrix.rows() + channel] = value;
         }
     }

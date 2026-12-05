@@ -14,7 +14,8 @@ use crate::synthesis::{
 pub struct ExcitationFrame {
     pub f0_hz: f32,
     pub shape: f32,
-    pub voiced: bool,
+    /// Amplitude of the periodic excitation in this frame.
+    pub voicing: f32,
 }
 
 #[derive(Debug)]
@@ -113,7 +114,8 @@ impl Excitation {
         for frame in frames {
             if !frame.f0_hz.is_finite()
                 || frame.f0_hz < 0.0
-                || (frame.voiced && (frame.f0_hz == 0.0 || !frame.shape.is_finite()))
+                || !(0.0..=1.0).contains(&frame.voicing)
+                || (frame.voicing > 0.0 && (frame.f0_hz == 0.0 || !frame.shape.is_finite()))
             {
                 return Err(VoiceError::new("Invalid vocoder excitation frame"));
             }
@@ -149,12 +151,12 @@ impl Excitation {
             }
             overlap.copy_within(self.hop.., 0);
             overlap[self.hop..].fill(0.0);
-            if frame.voiced {
+            if frame.voicing > 0.0 {
                 self.synthesize_frame(*frame, phase)?;
                 for ((sample, &value), &window) in
                     overlap.iter_mut().zip(&self.waveform).zip(&self.window)
                 {
-                    *sample += window * value;
+                    *sample += window * value * frame.voicing;
                 }
             }
             if !priming {
@@ -206,9 +208,13 @@ impl Excitation {
         )?;
         let phase_reference = -self.imag[1];
         let fraction = phase.fract() as f32;
+        let normalization = limit.min((self.hop * 2) as f32);
         for harmonic in 1..=count {
-            let amplitude =
-                (((self.real[harmonic] / count as f32) / frame.f0_hz) * self.sample_rate) * 0.1;
+            let edge = nyquist_gain(harmonic as f32 / limit);
+            let amplitude = (((self.real[harmonic] / normalization) / frame.f0_hz)
+                * self.sample_rate)
+                * 0.1
+                * edge;
             let angle = (fraction - self.frame_period * frame.f0_hz)
                 * harmonic as f32
                 * std::f32::consts::TAU
@@ -225,4 +231,10 @@ impl Excitation {
             &mut self.waveform,
         )
     }
+}
+
+/// Smoothly retire partials as their frequency approaches the sampling limit.
+pub(super) fn nyquist_gain(ratio: f32) -> f32 {
+    let ramp = (20.0 * (1.0 - ratio)).clamp(0.0, 1.0);
+    ramp * ramp * (3.0 - 2.0 * ramp)
 }

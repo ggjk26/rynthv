@@ -53,10 +53,14 @@ pub fn excitation_frames(
                 } else {
                     shape - 0.1
                 };
+            // Binary model flags retain their full range. Intermediate
+            // acoustic predictions taper into one another through overlap-add.
+            let voicing = ((frame[0] - 0.25) * 2.0).clamp(0.0, 1.0);
+            let voicing = voicing * voicing * (3.0 - 2.0 * voicing);
             Ok(ExcitationFrame {
                 f0_hz: frame[1],
                 shape: shape.clamp(0.1, 3.0),
-                voiced: frame[0] >= 0.5,
+                voicing,
             })
         })
         .collect()

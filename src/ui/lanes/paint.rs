@@ -11,8 +11,8 @@ pub(super) fn show(app: &App, ui: &Ui, lane: &Lane, mapping: &Mapping, selected:
     let colors = TrackColors::new(app.editor.current_track());
     let mut background = mapping.clone();
     background.target = lane.background.clone();
-    axes(ui, mapping, false);
-    axes(ui, &background, true);
+    axes(ui, mapping, false, app.preferences.language);
+    axes(ui, &background, true, app.preferences.language);
     let painter = ui
         .painter()
         .with_clip_rect(mapping.canvas.intersect(ui.clip_rect()));
@@ -32,6 +32,9 @@ pub(super) fn show(app: &App, ui: &Ui, lane: &Lane, mapping: &Mapping, selected:
         app.editor.automation(&lane.background),
         MUTED.gamma_multiply(0.65),
     );
+    if mapping.target == AutomationTarget::Parameter(Parameter::Pitch) {
+        system_pitch(ui, mapping, app.preferences.language);
+    }
     curve(
         ui,
         mapping,
@@ -71,6 +74,45 @@ fn curve(ui: &Ui, mapping: &Mapping, automation: Option<&Automation>, color: Col
         );
         return;
     };
+    sample_curve(&painter, clip, mapping, automation, default, Stroke::new(1.4, color));
+}
+
+fn system_pitch(ui: &Ui, mapping: &Mapping, lang: crate::ui::settings::UiLanguage) {
+    let Some(automation) = mapping.reference.system_pitch_curve() else {
+        return;
+    };
+    let (Some(&(first, _)), Some(&(last, _))) = (automation.points.first(), automation.points.last()) else {
+        return;
+    };
+    let bounds = Rect::from_min_max(
+        pos2(mapping.point((first, 0.0)).x, mapping.canvas.top()),
+        pos2(mapping.point((last, 0.0)).x, mapping.canvas.bottom()),
+    );
+    let clip = mapping.clip().intersect(ui.clip_rect());
+    let samples = bounds.intersect(clip);
+    if !samples.is_positive() {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(clip);
+    let color = Color32::from_rgb(123, 177, 215);
+    sample_curve(&painter, samples, mapping, automation, 0.0, Stroke::new(1.2, color));
+    painter.text(
+        clip.left_top() + vec2(6.0, 4.0),
+        Align2::LEFT_TOP,
+        lang.text("系统音高偏差（参考）", "Imported system pitch (reference)", "システムピッチ偏差（参照）"),
+        FontId::proportional(10.0),
+        color,
+    );
+}
+
+fn sample_curve(
+    painter: &Painter,
+    clip: Rect,
+    mapping: &Mapping,
+    automation: &Automation,
+    default: f64,
+    stroke: Stroke,
+) {
     let Ok(sampler) = automation.sampler(default) else {
         return;
     };
@@ -84,10 +126,10 @@ fn curve(ui: &Ui, mapping: &Mapping, automation: Option<&Automation>, color: Col
         };
         points.push(pos2(x, mapping.point((time, value)).y));
     }
-    painter.add(Shape::line(points, Stroke::new(1.4, color)));
+    painter.add(Shape::line(points, stroke));
 }
 
-fn axes(ui: &Ui, mapping: &Mapping, right: bool) {
+fn axes(ui: &Ui, mapping: &Mapping, right: bool, lang: crate::ui::settings::UiLanguage) {
     let rect = mapping.canvas;
     let (low, high) = mapping.visible_range();
     if high <= low {
@@ -121,7 +163,7 @@ fn axes(ui: &Ui, mapping: &Mapping, right: bool) {
         painter.text(
             pos2(x, y),
             align,
-            axis_label(&mapping.target, value, step),
+            axis_label(&mapping.target, value, step, lang),
             FontId::proportional(10.0),
             color,
         );
@@ -143,13 +185,13 @@ fn nice_step(value: f64) -> f64 {
         }
 }
 
-fn axis_label(target: &AutomationTarget, value: f64, step: f64) -> String {
+fn axis_label(target: &AutomationTarget, value: f64, step: f64, lang: crate::ui::settings::UiLanguage) -> String {
     if matches!(target, AutomationTarget::Parameter(Parameter::Tension)) {
         if (value - 1.0).abs() < 1e-6 {
-            return "紧张".into();
+            return lang.text("紧张", "Tense", "緊張").into();
         }
         if (value + 1.0).abs() < 1e-6 {
-            return "放松".into();
+            return lang.text("放松", "Relaxed", "リラックス").into();
         }
     }
     let decimals = if step >= 1.0 {

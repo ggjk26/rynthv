@@ -18,7 +18,7 @@ pub use duration::DurationInputLayout;
 pub use summary::*;
 pub use transposed_convolution::PreparedTransposedConvolution;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::{Arc, OnceLock}};
 
 use crate::synthesis::inference::{
     ModelRuntime, Sequence, UnaryOperator,
@@ -67,6 +67,7 @@ pub struct PreparedNode {
 
 pub enum PreparedModule {
     Tensor(Arc<TensorStorage>),
+    PackedTensor(TensorLayout, OnceLock<Result<TensorStorage>>),
     Unary(UnaryOperator),
     LeakyRelu(LeakyRelu),
     Affine(PreparedAffine),
@@ -114,15 +115,15 @@ impl PreparedTree {
     }
 
     pub(crate) fn prepare_embedded(bytes: &[u8]) -> Result<Self> {
-        let records = super::embedded::parse(bytes)?;
+        Self::prepare_embedded_records(super::embedded::parse(bytes)?.into())
+    }
+
+    pub(super) fn prepare_embedded_records(records: Arc<[super::embedded::Record]>) -> Result<Self> {
         let root = records.len() - 1;
-        let mut nodes = Vec::with_capacity(records.len());
-        let mut resources = Vec::with_capacity(records.len());
-        for (index, record) in records.into_iter().enumerate() {
-            nodes.push((index, record.children));
-            resources.push(record.bytes);
-        }
-        Self::prepare_source(source::ModelSource::Inline(resources), nodes, root)
+        let nodes = records.iter().enumerate()
+            .map(|(index, record)| (index, record.children.clone()))
+            .collect();
+        Self::prepare_source(source::ModelSource::Inline(records), nodes, root)
     }
 
     fn prepare_source(
@@ -197,6 +198,26 @@ impl PreparedTree {
         } else {
             None
         };
+        // Packed-only children can release redundant raw matrices. Any
+        // tensor shared with Embedding or another direct reader stays resident.
+        let mut packed = vec![false; nodes.len()];
+        let mut retain = vec![false; nodes.len()];
+        retain[root] = true;
+        for node in &nodes {
+            let packed_parent = matches!(&node.module,
+                PreparedModule::Affine(_) | PreparedModule::Convolution(_) | PreparedModule::TransposedConvolution(_));
+            for &child in &node.children {
+                if packed_parent { packed[child] = true; } else { retain[child] = true; }
+            }
+        }
+        for (index, node) in nodes.iter_mut().enumerate() {
+            if packed[index] && !retain[index]
+                && let PreparedModule::Tensor(storage) = &node.module
+                && storage.matrix_shape().is_some()
+            {
+                node.module = PreparedModule::PackedTensor(storage.layout(), OnceLock::new());
+            }
+        }
         Ok(Self {
             nodes,
             root,
@@ -236,6 +257,9 @@ impl PreparedTree {
     pub fn tensor(&self, index: usize) -> Result<&TensorStorage> {
         match &self.node(index)?.module {
             PreparedModule::Tensor(tensor) => Ok(tensor),
+            PreparedModule::PackedTensor(_, storage) => storage
+                .get_or_init(|| self.resource_bytes(index).and_then(|bytes| tensor::load(&bytes)))
+                .as_ref().map_err(Clone::clone),
             _ => Err(VoiceError::new("Expected a tensor storage node")),
         }
     }

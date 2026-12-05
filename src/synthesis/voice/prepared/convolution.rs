@@ -10,7 +10,6 @@ use super::{PreparedModule, PreparedNode, Result, TensorStorage, VoiceError};
 /// Collects exactly K same-shape matrix children and at most
 /// one vector child. A vector does not alter the relative order of matrix taps.
 pub struct PreparedConvolution {
-    pub weights: Vec<Arc<TensorStorage>>,
     pub bias: Option<Arc<TensorStorage>>,
     pub input_features: usize,
     pub output_features: usize,
@@ -30,7 +29,6 @@ impl PreparedConvolution {
                 "Convolution needs K matrix children and optional bias",
             ));
         }
-        let mut weights = Vec::with_capacity(config.kernel);
         let mut matrices = Vec::with_capacity(config.kernel);
         let mut bias = None;
         let mut bias_values = None;
@@ -71,12 +69,10 @@ impl PreparedConvolution {
                     continue;
                 }
             };
-            weights.push(Arc::clone(tensor));
             matrices.push(matrix);
         }
         let operator = Convolution::new(config, matrices, bias_values).map_err(voice_error)?;
         Ok(Self {
-            weights,
             bias,
             input_features: operator.input_channels(),
             output_features: operator.output_channels(),

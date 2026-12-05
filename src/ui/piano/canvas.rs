@@ -43,6 +43,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     if canvas.height() < 8.0 {
         return;
     }
+    ui.ctx().data_mut(|data| data.insert_temp(Id::new("piano-canvas-width"), canvas.width()));
     let pan = app.view_pan.drag(
         ui,
         crate::ui::view_pan::Target::Piano,
@@ -51,7 +52,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     );
     app.view.piano.start =
         (app.view.piano.start - pan.x as f64 / app.view.piano.beat_width as f64).max(0.0);
-    let response = ui.interact(canvas, Id::new("piano-canvas"), Sense::click_and_drag());
+    // Reserve the rightmost strip for the vertical scrollbar so a scrollbar
+    // drag never starts a note, pitch or playhead gesture underneath it.
+    let edit_canvas = Rect::from_min_max(canvas.min, pos2(canvas.right() - 7.0, canvas.bottom()));
+    let response = ui.interact(edit_canvas, Id::new("piano-canvas"), Sense::click_and_drag());
     let vertical = if phoneme_dragging
         || matches!(app.gesture, Some(Gesture::Pitch(_) | Gesture::Anchor(_)))
     {
@@ -62,18 +66,57 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         scroll(ui, &response, canvas, &mut app.view.piano)
     };
     app.view.top_pitch = (app.view.top_pitch + vertical / app.view.row_height).clamp(12.0, 127.0);
+    // Explicit wheel/pan activity takes priority over playback following.
+    let center_pause = Id::new("piano-auto-pitch-pause");
+    let now = ui.input(|input| input.time);
+    let wheel_used = ui.input(|input| {
+        input.pointer.hover_pos().is_some_and(|point| canvas.contains(point))
+            && input.raw.events.iter().any(|event| matches!(event, Event::MouseWheel { .. }))
+    });
+    if vertical.abs() > f32::EPSILON || wheel_used || app.view_pan.is_active() {
+        ui.ctx().data_mut(|data| data.insert_temp(center_pause, now + 1.2));
+    }
+    let pause_until = ui.ctx().data_mut(|data| data.get_temp::<f64>(center_pause)).unwrap_or(0.0);
+    if app.view.auto_pitch_center
+        && app.editor.transport.playing
+        && now >= pause_until
+        && app.gesture.is_none()
+        && app.group_gesture.is_none()
+        && app.audio_drag.is_none()
+        && !phoneme_dragging
+        && !app.view_pan.is_active()
+        && let Some(median) = median_playback_pitch(app)
+    {
+        let centered = median as f32 + canvas.height() / (2.0 * app.view.row_height);
+        let target = centered.clamp(12.0, 127.0);
+        // Keep the current view while the median pitch stays inside a
+        // three-semitone dead zone. Follow larger movement smoothly.
+        let delta = target - app.view.top_pitch;
+        if delta.abs() > 3.0 {
+            app.view.top_pitch = (app.view.top_pitch + delta * 0.18).clamp(12.0, 127.0);
+            ui.ctx().request_repaint();
+        }
+    }
+    let follow_id = Id::new("piano-followed-playhead-position");
+    let previous = ui.ctx().data_mut(|d| d.get_temp::<i64>(follow_id));
+    let paused_seek = !app.editor.transport.playing
+        && previous.is_some_and(|old| old != app.editor.transport.position);
+    let follow = app.editor.transport.playing || paused_seek;
     follow_playhead(
         ui,
         Rect::from_min_max(ruler.min, canvas.max),
         &mut app.view.piano,
         app.editor.transport.position,
-        app.editor.transport.playing
+        follow
             && app.gesture.is_none()
             && app.group_gesture.is_none()
             && app.audio_drag.is_none()
             && !phoneme_dragging
             && !app.view_pan.is_active(),
     );
+    if !ui.input(|i| i.pointer.any_down()) && !app.view_pan.is_active() {
+        ui.ctx().data_mut(|d| d.insert_temp(follow_id, app.editor.transport.position));
+    }
     super::background::draw(app, ui, canvas);
     super::keyboard::show(app, ui, all, canvas);
     super::scale_guide::draw_tonic_lines(app, ui, canvas);
@@ -84,7 +127,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         &app.editor.project.time,
         app.view.step(),
     );
-    loop_region::show(
+    app.scrubbing_playhead |= loop_region::show(
         ui,
         Id::new("piano-ruler"),
         ruler,
@@ -99,6 +142,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 && app.audio_drag.is_none()
                 && !phoneme_dragging,
         },
+        app.preferences.language,
     );
     draw_ruler(
         ui,
@@ -107,7 +151,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         &app.editor.project.time,
         app.view.step(),
     );
-    let groups = scene::snapshot(app);
     if !app.editor.current_track().is_instrumental()
         && app.group_gesture.is_none()
         && !app.view_pan.is_active()
@@ -118,19 +161,22 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         } else if app.piano_tool == super::Tool::PitchAnchor {
             super::pitch_anchor::interaction(app, ui, &response, canvas);
         } else {
-            interaction(app, ui, &response, canvas, &groups);
+            interaction(app, ui, &response, canvas);
         }
     }
-    let groups = scene::snapshot(app);
+    let references = scene::references(app);
     super::background_notes::draw(app, ui, canvas);
-    super::rendered::waveforms(app, ui, canvas, &groups);
-    scene::draw_notes(app, ui, canvas, &groups);
-    super::rendered::phonemes(app, ui, canvas, &groups);
-    super::rendered::pitch(app, ui, canvas, &groups);
-    super::pitch_edit::draw(app, ui, canvas, &groups);
+    super::rendered::waveforms(app, ui, canvas, &references);
+    scene::draw_notes(app, ui, canvas, &references);
+    super::rendered::phonemes(app, ui, canvas, &references);
+    super::rendered::text_editor(app, ui, canvas);
+    super::rendered::pitch(app, ui, canvas, &references);
+    super::pitch_edit::draw(app, ui, canvas, &references);
     super::pitch_anchor::draw(app, ui, canvas);
-    super::retakes::show(app, ui, canvas, &groups);
-    scene::headers(app, ui, canvas, &groups);
+    super::retakes::show(app, ui, canvas, &references);
+    scene::headers(app, ui, canvas, &references);
+    crate::ui::pitch_decoration::paint(app, ui, canvas);
+    crate::ui::pitch_decoration::hud(app, ui, canvas);
     if let Some(Gesture::Select { origin, .. }) = &app.gesture
         && let Some(p) = ui.input(|i| i.pointer.interact_pos())
     {
@@ -161,50 +207,88 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         &mut app.view.piano,
         beats(app.editor.project.end()) + 32.0,
     );
+    let before_scrollbar = app.view.top_pitch;
     crate::ui::scrollbars::vertical(
         ui,
         Rect::from_min_max(pos2(canvas.right() - 6.0, canvas.top()), canvas.max),
         &mut app.view.top_pitch,
         app.view.row_height,
     );
+    if (app.view.top_pitch - before_scrollbar).abs() > f32::EPSILON {
+        let now = ui.input(|input| input.time);
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(Id::new("piano-auto-pitch-pause"), now + 1.2)
+        });
+    }
 }
-fn interaction(
-    app: &mut App,
-    ui: &mut Ui,
-    response: &Response,
-    canvas: Rect,
-    groups: &[scene::SceneGroup],
-) {
+
+/// Center on the median pitch of currently sounding notes across all
+/// visible group instances in the selected vocal track. Explicitly muted
+/// notes/instances are excluded; rests keep the existing viewport.
+fn median_playback_pitch(app: &App) -> Option<i32> {
+    let cursor = app.editor.transport.position;
+    let mut pitches = Vec::new();
+    for reference in app.editor.current_track().visible_references() {
+        if reference.mute || !reference.contains(cursor) {
+            continue;
+        }
+        let Some(group) = app.editor.project.group(&reference.group_id) else {
+            continue;
+        };
+        for note in &group.notes {
+            if note.muted() {
+                continue;
+            }
+            if let Some((begin, end)) = reference.note_range(note)
+                && begin <= cursor && cursor < end
+            {
+                pitches.push(note.pitch + reference.pitch_offset);
+            }
+        }
+    }
+    if pitches.is_empty() {
+        return None;
+    }
+    pitches.sort_unstable();
+    Some(pitches[pitches.len() / 2])
+}
+fn interaction(app: &mut App, ui: &mut Ui, response: &Response, canvas: Rect) {
+    let lang = app.preferences.language;
     let hit = response
         .interact_pointer_pos()
-        .and_then(|p| scene::hit_note(app, groups, canvas, p));
-    if let Some(p) = ui.input(|i| i.pointer.hover_pos())
-        && let Some((r, n)) = scene::hit_note(app, groups, canvas, p)
+        .and_then(|point| scene::hit_note(app, canvas, point));
+    if response.hovered()
+        && let Some(p) = ui.input(|i| i.pointer.hover_pos())
+        && let Some(rect) = hit
+            .as_ref()
+            .map(|hit| hit.rect)
+            .or_else(|| scene::hit_note(app, canvas, p).map(|hit| hit.rect))
+        && ((p.x - rect.left()).abs() < 6.0 || (p.x - rect.right()).abs() < 6.0)
     {
-        let rect = note_rect(&n, r.blick_offset, r.pitch_offset, canvas, app);
-        if (p.x - rect.left()).abs() < 6.0 || (p.x - rect.right()).abs() < 6.0 {
-            response
-                .clone()
-                .on_hover_cursor(CursorIcon::ResizeHorizontal);
-        }
+        response
+            .clone()
+            .on_hover_cursor(CursorIcon::ResizeHorizontal);
     }
     if response.double_clicked()
         && let Some(p) = response.interact_pointer_pos()
     {
         app.commit_lyric();
-        if let Some((reference, note)) = hit {
-            app.editor.select_reference(app.editor.track, reference.id);
-            app.editor.selected = BTreeSet::from([note.id]);
+        if super::rendered::begin_text_edit(app, canvas, p) {
+            // Editing a rendered phoneme label takes precedence over creating
+            // a note at the same double-click location.
+        } else if let Some(hit) = &hit {
+            app.editor.select_reference(app.editor.track, hit.reference);
+            app.editor.selected = BTreeSet::from([hit.note]);
             app.edit_lyric();
         } else {
-            app.editor.begin("创建音符");
+            app.editor.begin(app.preferences.language.text("创建音符", "Create note", "ノートを作成"));
             let at = ticks(app.view.snap_beat(beat_at(canvas, &app.view.piano, p.x))).max(0);
             if app
                 .editor
                 .add_note(at, QUARTER, pitch_at(app, canvas, p.y))
                 .is_none()
             {
-                app.status = "请在音符组范围内创建音符，或在编排中插入新的音符组".into();
+                app.status = lang.text("请在音符组范围内创建音符，或在编排中插入新的音符组", "Create notes inside a group, or insert a new group in the arrangement", "グループ内にノートを作成するか、アレンジに新しいグループを追加してください").into();
             }
             app.editor.finish();
         }
@@ -212,14 +296,14 @@ fn interaction(
         && let Some(p) = response.interact_pointer_pos()
     {
         app.commit_lyric();
-        if let Some((reference, note)) = hit {
-            app.editor.select_reference(app.editor.track, reference.id);
+        if let Some(hit) = &hit {
+            app.editor.select_reference(app.editor.track, hit.reference);
             if ui.input(|i| i.modifiers.ctrl || i.modifiers.shift) {
-                if !app.editor.selected.remove(&note.id) {
-                    app.editor.selected.insert(note.id);
+                if !app.editor.selected.remove(&hit.note) {
+                    app.editor.selected.insert(hit.note);
                 }
             } else {
-                app.editor.selected = BTreeSet::from([note.id]);
+                app.editor.selected = BTreeSet::from([hit.note]);
             }
         } else {
             let at = ticks(beat_at(canvas, &app.view.piano, p.x));
@@ -232,25 +316,24 @@ fn interaction(
         }
     }
     if response.secondary_clicked()
-        && let Some(p) = response.interact_pointer_pos()
-        && let Some((reference, note)) = scene::hit_note(app, groups, canvas, p)
+        && let Some(hit) = hit
     {
         app.commit_lyric();
-        app.editor.select_reference(app.editor.track, reference.id);
-        if !app.editor.selected.contains(&note.id) {
-            app.editor.selected = BTreeSet::from([note.id]);
+        app.editor.select_reference(app.editor.track, hit.reference);
+        if !app.editor.selected.contains(&hit.note) {
+            app.editor.selected = BTreeSet::from([hit.note]);
         }
     }
     response.context_menu(|ui| {
         let selected = !app.editor.selected.is_empty();
         if ui
-            .add_enabled(selected, Button::new("填入歌词…").shortcut_text("Ctrl+L"))
+            .add_enabled(selected, Button::new(lang.text("填入歌词…", "Fill lyrics…", "歌詞を入力…")).shortcut_text("Ctrl+L"))
             .clicked()
         {
             crate::ui::fill_lyrics::open(app);
             ui.close();
         }
-        if ui.add_enabled(selected, Button::new("静音音符")).clicked() {
+        if ui.add_enabled(selected, Button::new(lang.text("静音音符", "Mute notes", "ノートをミュート"))).clicked() {
             app.editor.mute_selected();
             ui.close();
         }
@@ -258,14 +341,14 @@ fn interaction(
         crate::ui::retakes::commands(app, ui);
         ui.separator();
         if ui
-            .add_enabled(selected, Button::new("复制").shortcut_text("Ctrl+C"))
+            .add_enabled(selected, Button::new(lang.text("复制", "Copy", "コピー")).shortcut_text("Ctrl+C"))
             .clicked()
         {
             crate::ui::chrome::edit::copy(app, ui.ctx());
             ui.close();
         }
         if ui
-            .add_enabled(selected, Button::new("剪切").shortcut_text("Ctrl+X"))
+            .add_enabled(selected, Button::new(lang.text("剪切", "Cut", "切り取り")).shortcut_text("Ctrl+X"))
             .clicked()
         {
             crate::ui::chrome::edit::cut(app, ui.ctx());
@@ -274,16 +357,16 @@ fn interaction(
         if ui
             .add_enabled(
                 crate::ui::chrome::edit::can_paste(app),
-                Button::new("粘贴").shortcut_text("Ctrl+V"),
+                Button::new(lang.text("粘贴", "Paste", "貼り付け")).shortcut_text("Ctrl+V"),
             )
-            .on_hover_text("在播放游标处粘贴音符")
+            .on_hover_text(lang.text("在播放游标处粘贴音符", "Paste notes at the playhead", "再生位置にノートを貼り付け"))
             .clicked()
         {
             crate::ui::chrome::edit::paste(app, ui.ctx());
             ui.close();
         }
         if ui
-            .add_enabled(selected, Button::new("删除所选音符"))
+            .add_enabled(selected, Button::new(lang.text("删除所选音符", "Delete selected notes", "選択したノートを削除")))
             .clicked()
         {
             app.editor.delete_selected();
@@ -291,7 +374,7 @@ fn interaction(
         }
     });
     if response.drag_started_by(PointerButton::Primary) {
-        start_gesture(app, ui, canvas, groups);
+        start_gesture(app, ui, canvas);
     }
     if response.dragged_by(PointerButton::Primary) {
         update_gesture(app, ui, canvas);

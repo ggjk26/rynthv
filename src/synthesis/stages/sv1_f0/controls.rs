@@ -1,6 +1,6 @@
 //! Note performance controls from the two DDS editor adapters.
 
-use super::Contract;
+use super::{Contract, dds_note_kind};
 
 use crate::synthesis::{
     inference::noise::seeds::SeedSource,
@@ -41,7 +41,6 @@ pub(super) fn prepare(
         || !defaults.temperature.is_finite()
         || !defaults.flagged_temperature_scale.is_finite()
         || !defaults.position_scale.is_finite()
-        || notes.iter().any(|note| note.kind > 1)
     {
         return Err(VoiceError::new("Invalid version 1 F0 default controls"));
     }
@@ -54,10 +53,11 @@ pub(super) fn prepare(
     let mut position_a = vec![f32::from_bits(0x3f7e_b852); total];
     let mut position_c = Vec::with_capacity(total);
     for (note, &count) in notes.iter().zip(note_frames) {
+        let kind = dds_note_kind(note.kind)?;
         let (note_temperature, value) = match contract {
             Contract::Compatible => {
                 let controls = expression_controls(
-                    note.kind,
+                    kind,
                     note.performance.expression_x,
                     note.performance.expression_y,
                 );
@@ -81,7 +81,7 @@ pub(super) fn prepare(
                 // and keep position zero.
                 (
                     defaults.temperature,
-                    if note.kind == 0 { enhancement } else { 0.0 },
+                    if kind == 0 { enhancement } else { 0.0 },
                 )
             }
         };

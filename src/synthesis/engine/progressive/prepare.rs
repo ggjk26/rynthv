@@ -26,7 +26,7 @@ pub fn prepare(
     // Local invalidation currently uses the SV2 feature program. Compatible
     // voices still retain progressive PCM, but prepare a fresh owner on edits.
     let base = base.filter(|base| {
-        voice.family == VoiceFamily::Sv2
+        input.kernel == base.input.kernel && input.ensemble.is_none() && voice.family == VoiceFamily::Sv2
             && matches!(
                 base.clip.state.prepared.features,
                 PreparedModelFeatures::Sv2 { .. }

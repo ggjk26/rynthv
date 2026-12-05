@@ -10,14 +10,16 @@ pub enum Column {
     Note,
     Dictionary,
     Render,
+    Effects,
     Script,
 }
 impl Column {
-    pub const PANELS: [Self; 5] = [
+    pub const PANELS: [Self; 6] = [
         Self::Voice,
         Self::Note,
         Self::Dictionary,
         Self::Render,
+        Self::Effects,
         Self::Script,
     ];
     pub fn label(self) -> &'static str {
@@ -27,7 +29,20 @@ impl Column {
             Self::Note => "音符",
             Self::Dictionary => "词典",
             Self::Render => "渲染",
+            Self::Effects => "效果",
             Self::Script => "脚本",
+        }
+    }
+    /// User-facing panel name; persisted enum labels stay language-neutral.
+    pub fn localized_label(self, language: super::settings::UiLanguage) -> &'static str {
+        match self {
+            Self::Editor => language.text("编辑器", "Editor", "エディター"),
+            Self::Voice => language.text("歌声", "Voice", "歌声"),
+            Self::Note => language.text("音符", "Note", "ノート"),
+            Self::Dictionary => language.text("词典", "Dictionary", "辞書"),
+            Self::Effects => language.text("效果", "Effects", "エフェクト"),
+            Self::Render => language.text("渲染", "Render", "レンダリング"),
+            Self::Script => language.text("脚本", "Scripts", "スクリプト"),
         }
     }
     pub fn icon(self) -> super::icons::Icon {
@@ -38,6 +53,7 @@ impl Column {
             Self::Note => Icon::Notes,
             Self::Dictionary => Icon::Dictionary,
             Self::Render => Icon::Render,
+            Self::Effects => Icon::Effects,
             Self::Script => Icon::Script,
         }
     }
@@ -86,6 +102,8 @@ pub struct ViewState {
     pub piano: Viewport,
     pub arrangement: Viewport,
     pub top_pitch: f32,
+    #[serde(default)]
+    pub auto_pitch_center: bool,
     pub row_height: f32,
     pub grid: i32,
     pub triplet: bool,
@@ -112,7 +130,8 @@ impl Default for ViewState {
                 beat_width: 20.0,
             },
             top_pitch: 74.0,
-            row_height: 24.0,
+            auto_pitch_center: false,
+            row_height: 28.0,
             grid: 16,
             triplet: false,
             snap: true,
@@ -169,7 +188,7 @@ impl ViewState {
                 v.start.is_finite()
                     && v.start >= 0.0
                     && v.beat_width.is_finite()
-                    && (4.0..=640.0).contains(&v.beat_width)
+                    && (2.0..=640.0).contains(&v.beat_width)
             })
             && self.top_pitch.is_finite()
             && (12.0..=127.0).contains(&self.top_pitch)

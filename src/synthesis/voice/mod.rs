@@ -4,17 +4,23 @@
 //! Decoded model resources are not serialized.
 
 mod archive;
+pub mod weight_cache;
+mod bundled;
 mod catalog;
 mod config;
+mod dnni_location;
 mod duration_frontend;
 pub(crate) mod embedded;
 mod family;
+pub mod flat;
 mod format;
 mod inventory;
 mod nofs;
 mod phones;
 mod preparation;
 mod prepared;
+mod sidecar;
+mod shared_duration;
 pub mod session_identity;
 mod stream;
 mod tensor;
@@ -23,7 +29,9 @@ mod tree;
 pub use catalog::{VoiceAvailability, VoiceCatalog, VoiceCatalogEntry};
 pub use duration_frontend::{DURATION_ROOT_TYPE_ID, DurationConfiguration};
 pub use family::VoiceFamily;
-pub use inventory::VoiceInventory;
+pub(crate) use flat::render::FlatRenderProfile;
+pub use inventory::{VoiceInventory, VoiceResources};
+pub(crate) use phones::verify_flat_mapping;
 pub use phones::{PHONE_SET_TYPE_ID, PhoneLookup, PhoneSet, ResolvedPhone, resolve_explicit};
 pub use preparation::{PreparationSummary, PreparedVoice};
 pub use prepared::{PreparedModule, PreparedNode, PreparedTree, PreparedTreeSummary};

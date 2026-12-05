@@ -8,7 +8,6 @@ use super::{PreparedNode, Result, TensorStorage, VoiceError, convolution::Prepar
 
 /// Uses the same K matrices plus optional bias as normal convolution.
 pub struct PreparedTransposedConvolution {
-    pub weights: Vec<Arc<TensorStorage>>,
     pub bias: Option<Arc<TensorStorage>>,
     pub input_features: usize,
     pub output_features: usize,
@@ -24,7 +23,6 @@ impl PreparedTransposedConvolution {
     ) -> Result<Self> {
         let prepared = PreparedConvolution::prepare(payload, nodes, children)?;
         Ok(Self {
-            weights: prepared.weights,
             bias: prepared.bias,
             input_features: prepared.input_features,
             output_features: prepared.output_features,

@@ -16,6 +16,9 @@ const FRONTEND_TYPE: [u8; 16] = [
 pub struct ExplicitPhone {
     pub language: String,
     pub token: String,
+    /// Explicit time for this phone on the model record's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<f64>,
     #[serde(default)]
     pub source: Option<crate::model::SourcePhone>,
     #[serde(default)]

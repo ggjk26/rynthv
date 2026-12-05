@@ -34,7 +34,8 @@ pub(super) fn pointer(
         if let Some(drag) = &state.drag {
             let origin = mean(&drag.values, enabled);
             let delta = if geometry.vertical {
-                (drag.origin.y - position.y) as f64 * if fine { 0.2 } else { 1.0 }
+                f64::from(drag.origin.y - position.y) * (spec.range.1 - spec.range.0) / 150.0
+                    * if fine { 0.15 } else { 1.0 }
             } else if fine {
                 (position.x - drag.origin.x) as f64 / geometry.pointer.width() as f64
                     * (spec.range.1 - spec.range.0)
@@ -80,7 +81,11 @@ pub(super) fn pointer(
             result.finished = true;
         }
         if ui.input(|input| input.key_pressed(Key::Home)) {
-            assign(values, enabled, 0.0_f64.clamp(spec.range.0, spec.range.1));
+            assign(
+                values,
+                enabled,
+                spec.reset.clamp(spec.range.0, spec.range.1),
+            );
             result.finished = true;
         }
     }

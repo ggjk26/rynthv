@@ -24,7 +24,7 @@ pub use pitch_anchor::{
 };
 pub use pitch_edit::end_pitch_frame;
 use std::collections::BTreeSet;
-pub use toolbar::toolbar;
+pub use toolbar::{fit_song, toolbar};
 pub const TOOLBAR_HEIGHT: f32 = 32.0;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Tool {
@@ -43,6 +43,13 @@ pub struct LyricEdit {
     pub id: EntityId,
     pub text: String,
     pub focus: bool,
+    pub composing: bool,
+}
+pub struct PhonemeTextEdit {
+    pub id: EntityId,
+    pub reference: EntityId,
+    pub text: String,
+    pub focus: bool,
 }
 #[derive(Clone, Copy)]
 pub enum NoteDrag {
@@ -56,6 +63,7 @@ pub enum Gesture {
     Notes {
         origin: Pos2,
         notes: Vec<Note>,
+        adjacent: Option<Note>,
         kind: NoteDrag,
         anchor: i64,
     },

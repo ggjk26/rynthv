@@ -1,4 +1,4 @@
-use crate::synthesis::plan::OwnerInput;
+use crate::synthesis::{plan::OwnerInput, score::joins_english_word};
 use std::ops::Range;
 
 /// Pitch, lyric and explicit phoneme edits share the same local pipeline. All
@@ -42,5 +42,19 @@ pub(super) fn changed_notes(old: &OwnerInput, new: &OwnerInput) -> Option<Range<
     {
         return None;
     }
-    Some(first?..end)
+    // Changing either spelling or hyphenation can change the reading across
+    // the entire joined word. Consider both the old and the new boundaries.
+    let joins = |left: usize, right: usize| {
+        [old, new].iter().any(|input| {
+            joins_english_word(&input.notes[left].lyrics, &input.notes[right].lyrics)
+        })
+    };
+    let mut first = first?;
+    while first > 0 && joins(first - 1, first) {
+        first -= 1;
+    }
+    while end < new.notes.len() && joins(end - 1, end) {
+        end += 1;
+    }
+    Some(first..end)
 }

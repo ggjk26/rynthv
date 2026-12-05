@@ -34,11 +34,15 @@ impl Editor {
 
     /// A full import starts a new unsaved project, including the MIDI time
     /// map. Undo returns to a valid blank project rather than zero tracks.
-    pub fn from_midi(midi: &MidiFile, selected: &[usize]) -> Result<(Self, ImportSummary), String> {
-        let mut blank = Project::default();
-        blank.tracks.clear();
-        let plan = ImportPlan::prepare(midi, selected, &blank)?;
-        let mut editor = Self::new(Project::default());
+    pub fn from_midi(
+        midi: &MidiFile,
+        selected: &[usize],
+        blank: Project,
+    ) -> Result<(Self, ImportSummary), String> {
+        let mut empty = blank.clone();
+        empty.tracks.clear();
+        let plan = ImportPlan::prepare(midi, selected, &empty)?;
+        let mut editor = Self::new(blank);
         editor.begin("导入 MIDI");
         editor.project.tracks.clear();
         editor.project.time = midi.time.clone();

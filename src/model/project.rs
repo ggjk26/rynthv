@@ -2,6 +2,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,12 +14,21 @@ pub struct Note {
     pub duration: i64,
     pub pitch: i32,
     pub lyrics: String,
+    #[serde(default)]
     pub phonemes: String,
+    #[serde(default, rename = "rynthvAutomaticPhonemes", skip_serializing_if = "default_value")]
+    pub automatic_phonemes: bool,
+    #[serde(default = "default_musical_type")]
     pub musical_type: String,
+    #[serde(default)]
     pub attributes: Extra,
     #[serde(flatten)]
     pub extra: Extra,
 }
+fn default_musical_type() -> String {
+    "singing".to_owned()
+}
+
 impl Note {
     pub fn new(onset: i64, duration: i64, pitch: i32) -> Self {
         Self {
@@ -29,6 +39,7 @@ impl Note {
             pitch,
             lyrics: "la".into(),
             phonemes: String::new(),
+            automatic_phonemes: false,
             musical_type: "singing".into(),
             attributes: BTreeMap::from([
                 ("evenSyllableDuration".into(), json!(true)),
@@ -53,7 +64,7 @@ impl Note {
     }
 }
 
-fn fresh_note_uuid() -> String {
+pub(crate) fn fresh_note_uuid() -> String {
     format!("{:016x}", uuid::Uuid::new_v4().as_u64_pair().0)
 }
 
@@ -63,8 +74,11 @@ pub struct Group {
     pub name: String,
     pub uuid: String,
     pub notes: Vec<Note>,
+    #[serde(default)]
     pub parameters: BTreeMap<String, Automation>,
+    #[serde(default)]
     pub vocal_modes: BTreeMap<String, Automation>,
+    #[serde(default)]
     pub pitch_controls: Vec<PitchControl>,
     #[serde(flatten)]
     pub extra: Extra,
@@ -86,6 +100,13 @@ impl Group {
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SystemPitchDelta {
+    Curve(Arc<Automation>),
+    Other(Arc<Value>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupRef {
     #[serde(skip, default = "new_id")]
@@ -99,10 +120,20 @@ pub struct GroupRef {
     pub pitch_offset: i32,
     pub mute: bool,
     pub database: Value,
+    /// Imported pitch deviations, stored on the instance independently of editable automation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_pitch_delta: Option<SystemPitchDelta>,
     #[serde(flatten)]
     pub extra: Extra,
 }
 impl GroupRef {
+    pub fn system_pitch_curve(&self) -> Option<&Automation> {
+        match &self.system_pitch_delta {
+            Some(SystemPitchDelta::Curve(curve)) => Some(curve),
+            _ => None,
+        }
+    }
+
     pub fn renew_identity(&mut self) {
         self.id = new_id();
         self.uuid = uuid::Uuid::new_v4().to_string();
@@ -133,6 +164,7 @@ impl GroupRef {
             pitch_offset: 0,
             mute: false,
             database: json!({"name":"","language":"","phoneset":"","languageOverride":"","phonesetOverride":"","backendType":"","version":"-2"}),
+            system_pitch_delta: None,
             extra: BTreeMap::from([
                 ("isInstrumental".into(), json!(false)),
                 ("dictionary".into(), json!("")),
@@ -156,7 +188,9 @@ pub struct Track {
     pub disp_order: i32,
     pub main_group: Group,
     pub main_ref: GroupRef,
+    #[serde(default)]
     pub groups: Vec<GroupRef>,
+    #[serde(default)]
     pub mixer: Extra,
     #[serde(
         default,
@@ -164,9 +198,17 @@ pub struct Track {
         skip_serializing_if = "Option::is_none"
     )]
     pub instrumental: Option<InstrumentalTrack>,
+    #[serde(default, rename = "rynthvEffects", skip_serializing_if = "default_value")]
+    pub effects: VocalEffects,
+    #[serde(default, rename = "rynthvUnison", skip_serializing_if = "default_value")]
+    pub unison: Unison,
+    #[serde(default, rename = "rynthvSingingStyle", skip_serializing_if = "default_value")]
+    pub singing_style: SingingStyleSettings,
     #[serde(flatten)]
     pub extra: Extra,
 }
+fn default_value<T: Default + PartialEq>(value: &T) -> bool { *value == T::default() }
+
 impl Track {
     pub fn new(index: usize) -> Self {
         let main_group = Group::new("main");
@@ -187,6 +229,9 @@ impl Track {
             ]),
             extra: BTreeMap::from([("renderEnabled".into(), json!(false))]),
             instrumental: None,
+            effects: VocalEffects::default(),
+            unison: Unison::default(),
+            singing_style: SingingStyleSettings::default(),
         }
     }
     pub fn references(&self) -> impl Iterator<Item = &GroupRef> {
@@ -198,7 +243,7 @@ impl Track {
     pub fn audio_clip(&self) -> Option<&AudioClip> {
         self.instrumental.as_ref()?.clip.as_ref()
     }
-    pub fn visible_references(&self) -> impl Iterator<Item = &GroupRef> {
+    pub fn visible_references(&self) -> impl DoubleEndedIterator<Item = &GroupRef> {
         std::iter::once(&self.main_ref)
             .filter(|_| !self.main_group.notes.is_empty())
             .chain(&self.groups)
@@ -210,8 +255,10 @@ pub struct Project {
     pub version: i32,
     pub uuid: String,
     pub time: TimeAxis,
+    #[serde(default)]
     pub library: Vec<Group>,
     pub tracks: Vec<Track>,
+    #[serde(default)]
     pub render_config: Extra,
     #[serde(
         default,
@@ -233,7 +280,7 @@ impl Default for Project {
             render_config: BTreeMap::from([
                 ("destination".into(), json!("")),
                 ("filename".into(), json!("未命名")),
-                ("numChannels".into(), json!(1)),
+                ("numChannels".into(), json!(2)),
                 ("aspirationFormat".into(), json!("noAspiration")),
                 ("bitDepth".into(), json!(16)),
                 ("sampleRate".into(), json!(44100)),

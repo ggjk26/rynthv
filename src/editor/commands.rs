@@ -59,9 +59,10 @@ impl Editor {
         }
         self.finish();
     }
-    pub fn add_track(&mut self) {
+    pub fn add_track(&mut self, name: String) {
         self.begin("创建音轨");
         let mut t = Track::new(self.project.tracks.len());
+        t.name = name;
         t.disp_color = self.project.next_track_color();
         self.track = t.id;
         self.reference = None;
@@ -80,6 +81,27 @@ impl Editor {
         self.project.tracks[index].disp_color = color;
         self.finish();
     }
+    /// Explicit pronunciation is local to one note. Clearing the text returns
+    /// that note to automatic dictionary pronunciation.
+    pub fn set_single_note_phonemes(&mut self, id: EntityId, text: String) {
+        let value = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !self.notes().iter().any(|note| note.id == id && (note.phonemes != value || note.automatic_phonemes)) {
+            return;
+        }
+        self.begin("编辑音符音素");
+        if let Some(note) = self.group_mut().and_then(|group| {
+            group.notes.iter_mut().find(|note| note.id == id)
+        }) {
+            // Phone-indexed edits only become invalid if the text changes.
+            if note.phonemes != value {
+                note.phonemes = value;
+                note.attributes.remove("phonemes");
+            }
+            note.automatic_phonemes = false;
+        }
+        self.finish();
+    }
+
     pub fn set_lyric(&mut self, id: EntityId, lyric: String) {
         self.begin("填入歌词");
         if let Some(n) = self
@@ -89,6 +111,7 @@ impl Editor {
         {
             n.lyrics = lyric;
             n.phonemes.clear();
+            n.automatic_phonemes = false;
             n.attributes.remove("phonemes");
         }
         self.finish();

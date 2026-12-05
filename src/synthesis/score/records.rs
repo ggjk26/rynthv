@@ -13,6 +13,7 @@ pub(super) fn redistribute_onsets(
     records: &mut [DurationRecord],
     notes: &mut [FrontendNote],
     family: VoiceFamily,
+    audible_preroll: Option<usize>,
 ) -> Result<()> {
     if records.len() != notes.len() {
         return Err(VoiceError::new(
@@ -59,6 +60,8 @@ pub(super) fn redistribute_onsets(
         }
         if let Some(previous) = previous
             && prefix > 0
+            && (notes[previous].kind != 1
+                || (audible_preroll == Some(previous) && index == previous + 1))
         {
             let (earlier, current) = records.split_at_mut(index);
             earlier[previous]

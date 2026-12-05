@@ -20,6 +20,7 @@ pub enum Icon {
     Notes,
     Dictionary,
     Render,
+    Effects,
     Script,
     Cloud,
     Settings,
@@ -37,6 +38,10 @@ pub enum Icon {
     Curve,
     Swap,
     Phonemes,
+    Cpu,
+    Stage,
+    Decorate,
+    Project,
     Brand,
 }
 impl Icon {
@@ -60,6 +65,7 @@ impl Icon {
             Self::Microphone => Image::new(include_image!("../../assets/icons/microphone.svg")),
             Self::Notes => Image::new(include_image!("../../assets/icons/notes.svg")),
             Self::Dictionary => Image::new(include_image!("../../assets/icons/dictionary.svg")),
+            Self::Effects => Image::new(include_image!("../../assets/icons/effects.svg")),
             Self::Render => Image::new(include_image!("../../assets/icons/render.svg")),
             Self::Script => Image::new(include_image!("../../assets/icons/script.svg")),
             Self::Cloud => Image::new(include_image!("../../assets/icons/cloud.svg")),
@@ -78,6 +84,10 @@ impl Icon {
             Self::Curve => Image::new(include_image!("../../assets/icons/curve.svg")),
             Self::Swap => Image::new(include_image!("../../assets/icons/swap.svg")),
             Self::Phonemes => Image::new(include_image!("../../assets/icons/phonemes.svg")),
+            Self::Cpu => Image::new(include_image!("../../assets/icons/cpu.svg")),
+            Self::Stage => Image::new(include_image!("../../assets/icons/stage.svg")),
+            Self::Decorate => Image::new(include_image!("../../assets/icons/decorate.svg")),
+            Self::Project => Image::new(include_image!("../../assets/icons/project.svg")),
             Self::Brand => Image::new(include_image!("../../assets/icons/brand.svg")),
         }
     }
@@ -151,13 +161,26 @@ impl Widget for IconButton {
         );
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, self.label));
         let hovered = response.hovered() && enabled;
-        if (self.framed && !self.shared_background) || self.selected || hovered {
-            let fill = if self.selected || response.is_pointer_button_down_on() {
+        if hovered {
+            ui.ctx().data_mut(|data| data.insert_temp(
+                Id::new("toolbar-hover-status"), self.label.to_owned()
+            ));
+        }
+        let hovering = ui.ctx().animate_bool_with_time(
+            response.id.with("hover"), hovered, 0.1
+        );
+        let pressing = ui.ctx().animate_bool_with_time(
+            response.id.with("press"), response.is_pointer_button_down_on(), 0.1
+        );
+        if (self.framed && !self.shared_background) || self.selected
+            || hovering > 0.001 || pressing > 0.001
+        {
+            let base = self.background.unwrap_or(BUTTON);
+            let fill = if self.selected {
                 self.background.unwrap_or(BUTTON_ACTIVE)
-            } else if hovered {
-                BUTTON_HOVER
             } else {
-                self.background.unwrap_or(BUTTON)
+                base.lerp_to_gamma(BUTTON_HOVER, hovering)
+                    .lerp_to_gamma(self.background.unwrap_or(BUTTON_ACTIVE), pressing)
             };
             ui.painter().rect_filled(rect, 3, fill);
         }

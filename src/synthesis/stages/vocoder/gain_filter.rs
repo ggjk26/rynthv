@@ -5,6 +5,7 @@
 
 use std::{f32::consts::TAU, sync::Arc};
 
+use super::excitation::nyquist_gain;
 use crate::synthesis::{
     execution::checkpoint,
     inference::Sequence,
@@ -95,7 +96,7 @@ impl GainFilter {
     pub fn render(
         &mut self,
         frequency_hz: &[f32],
-        phase_cycles: &[f32],
+        phase_cycles: &[f64],
         parameters: &Sequence,
         flush: bool,
     ) -> Result<Sequence> {
@@ -117,9 +118,9 @@ impl GainFilter {
         }
         if frequency_hz
             .iter()
-            .chain(phase_cycles)
             .chain(&parameters.values)
             .any(|value| !value.is_finite())
+            || phase_cycles.iter().any(|phase| !phase.is_finite())
         {
             return Err(VoiceError::new(
                 "Harmonic controls contain non-finite values",
@@ -136,20 +137,22 @@ impl GainFilter {
             self.work.fill(0.0);
             let controls = parameters.frame(frame)?;
             for (band, &factor) in self.factors.iter().enumerate() {
-                let amplitude = controls[band].exp();
-                let phase =
-                    phase_cycles[frame] * factor * TAU + controls[self.factors.len() + band];
+                let cycles_per_sample = f64::from(frequency_hz[frame]) * f64::from(factor)
+                    / f64::from(self.effective_sample_rate);
+                let gain = nyquist_gain((2.0 * cycles_per_sample.abs()) as f32);
+                let amplitude = controls[band].exp() * gain;
+                let phase = phase_cycles[frame] * f64::from(factor) * std::f64::consts::TAU
+                    + f64::from(controls[self.factors.len() + band]);
                 if !amplitude.is_finite() || !phase.is_finite() {
                     return Err(VoiceError::new("Harmonic amplitude or phase overflow"));
                 }
-                for (sample, target) in self.work.iter_mut().enumerate() {
-                    let angle =
-                        ((sample as i32 - self.hop as i32) as f32 * frequency_hz[frame] * factor
-                            / self.effective_sample_rate)
-                            * TAU
-                            + phase;
-                    *target += angle.cos() * amplitude;
-                }
+                add_harmonic(
+                    &mut self.work,
+                    self.hop,
+                    cycles_per_sample,
+                    phase,
+                    amplitude,
+                );
             }
             for ((target, &value), &weight) in
                 self.overlap.iter_mut().zip(&self.work).zip(&self.window)
@@ -174,5 +177,27 @@ impl GainFilter {
             self.finished = true;
         }
         Ok(output)
+    }
+}
+
+fn add_harmonic(
+    output: &mut [f32],
+    hop: usize,
+    cycles_per_sample: f64,
+    phase: f64,
+    amplitude: f32,
+) {
+    if amplitude == 0.0 {
+        return;
+    }
+    let step = cycles_per_sample * std::f64::consts::TAU;
+    let (step_sin, step_cos) = step.sin_cos();
+    let (mut sin, mut cos) = (phase - hop as f64 * step).sin_cos();
+    for output in output {
+        *output += (cos as f32) * amplitude;
+        (sin, cos) = (
+            sin * step_cos + cos * step_sin,
+            cos * step_cos - sin * step_sin,
+        );
     }
 }

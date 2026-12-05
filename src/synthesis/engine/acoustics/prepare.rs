@@ -6,7 +6,6 @@ use crate::synthesis::{
         compatible_duration::CompatibleDurationStage,
         duration::DurationStage,
         f0::{F0Stage, PitchInputControls, TimedPhone},
-        sv1_duration::Sv1DurationStage,
         timbre::TimbreNetwork,
     },
     voice::{PreparedVoice, Result, VoiceError, VoiceFamily},
@@ -45,15 +44,14 @@ pub fn prepare_acoustics(
     let started = Instant::now();
     #[cfg(feature = "synth-profile")]
     let profile = crate::synthesis::profiling::span("stage.duration");
-    let duration = match voice.family {
+    let mut duration = match voice.family {
         VoiceFamily::Sv1 => {
             if duration_identity.is_some() {
                 return Err(VoiceError::new(
                     "SV1 duration does not accept an identity condition",
                 ));
             }
-            let native = Sv1DurationStage::prepare(voice.model("duration")?)?
-                .predict_explicit(&phrase.records)?;
+            let native = voice.sv1_duration()?.predict_explicit(&phrase.records)?;
             if native.record_seconds.len() != prepared_phrase.notes.len() {
                 return Err(VoiceError::new(
                     "SV1 derived note durations differ from the phrase",
@@ -94,6 +92,7 @@ pub fn prepare_acoustics(
             "A requested phoneme is absent from the duration model",
         ));
     }
+    super::explicit::apply(&prepared_phrase, &mut duration, voice.family)?;
     let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
     #[cfg(feature = "synth-profile")]
     drop(profile);
