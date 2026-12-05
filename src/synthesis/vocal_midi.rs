@@ -190,7 +190,7 @@ fn finish_cached(name:&str,evidence:&calibration::Evidence,options:Options,cance
             align_with_boundaries(&mut notes,&time,labels,options.min_ms)
         };
         if options.english_syllables {
-            let (split,unresolved,metadata)=syllables::distribute(&mut notes,&time,&labels,&smooth,onsets,options.min_ms);
+            let (split,unresolved,metadata)=syllables::distribute(&mut notes,&time,&labels,&evidence.frames,onsets,options.min_ms);
             syllable_metadata=metadata;
             if split>0 {warnings.push(format!("{split} English words assigned literal phonetic syllables; review voice compatibility."));}
             if unresolved>0 {warnings.push(format!("{unresolved} multi-syllable English words retained as text: insufficient note/onset evidence."));}

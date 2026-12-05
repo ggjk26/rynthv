@@ -223,6 +223,28 @@ mod tests{
         assert!(original.resegment_range(0.15,0.30,settings,&cancel).is_err());
     }
     #[test]
+    fn mandarin_allocation_survives_cached_resegmentation(){
+        let cancel=AtomicBool::new(false);
+        let mut hz=vec![Some(440.0);30];hz.extend([Some(493.8833);30]);
+        let path=std::env::temp_dir().join(format!("rynthv-labels-{}.json",uuid::Uuid::new_v4()));
+        std::fs::write(&path,r#"[{"start":0.0,"end":0.6,"text":"音乐"}]"#).unwrap();
+        let result=super::super::from_f0_with_onsets(std::path::Path::new("mandarin.wav"),hz,0.6,Some(&path),Options::default(),&cancel,None);
+        let _=std::fs::remove_file(path);
+        let mut original=result.unwrap();
+        original.set_language("Chinese");
+        let revised=original.resegment(original.segmentation_settings(),&cancel).unwrap();
+        for r in [&original,&revised]{
+            assert_eq!(r.syllables.len(),2);
+            let midi=r.midi_for_export(false);
+            assert_eq!(midi.tracks[0].notes.iter().map(|n|n.lyrics.as_deref()).collect::<Vec<_>>(),vec![Some("音"),Some("乐")]);
+            let mut notes:Vec<_>=midi.tracks[0].notes.iter().map(|n|crate::model::Note::new(n.onset,n.duration,n.pitch)).collect();
+            r.apply_lyrics(&mut notes).unwrap();
+            assert_eq!(notes[0].lyrics,"音");assert_eq!(notes[1].lyrics,"乐");
+            assert!(notes.iter().all(|n|!n.phonemes.is_empty()));
+        }
+        assert_eq!(original.pitch_frames,revised.pitch_frames);
+    }
+    #[test]
     fn no_cache_and_cancel_are_rejected(){
         let cancel=AtomicBool::new(true);
         let r=VocalTranscription::plain(MidiFile{time:TimeAxis::default(),tracks:vec![],warnings:vec![]});
