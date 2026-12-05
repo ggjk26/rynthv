@@ -64,6 +64,17 @@ impl<'a> PhoneticProjection<'a>{
         }
         Ok(Self{tree,map,phone_node:node.children[0],phone_width,language_embedding})
     }
+    fn descriptor(&self,phone:&TimedPhone)->Result<(usize,[f32;73])>{
+        let language=crate::model::Language::parse(&phone.language)
+            .map(|language|language.id()).unwrap_or(phone.language.as_str());
+        let id=self.map.languages.iter().position(|entry|entry==language)
+            .ok_or_else(||invalid("language absent from model map"))?;
+        Ok((id,self.map.encode(language,&phone.token)?))
+    }
+    pub(super) fn is_vowel(&self,phone:&TimedPhone)->Result<bool>{
+        let (_,row)=self.descriptor(phone)?;
+        Ok(row[24]==1.0||row[25]==1.0)
+    }
     pub fn encode(&self,phones:&[TimedPhone])->Result<PhoneConditioning>{
         let frames=phones.len();
         let mut descriptors=Sequence::zeros(frames,73)?;
@@ -72,11 +83,7 @@ impl<'a> PhoneticProjection<'a>{
         ids.try_reserve_exact(frames).map_err(|_|invalid("language allocation"))?;
         vowels.try_reserve_exact(frames).map_err(|_|invalid("vowel allocation"))?;
         for (phone,row) in phones.iter().zip(descriptors.values.chunks_exact_mut(73)){
-            let language=crate::model::Language::parse(&phone.language)
-                .map(|language|language.id()).unwrap_or(phone.language.as_str());
-            let id=self.map.languages.iter().position(|entry|entry==language)
-                .ok_or_else(||invalid("language absent from model map"))?;
-            let encoded=self.map.encode(language,&phone.token)?;
+            let (id,encoded)=self.descriptor(phone)?;
             vowels.push(encoded[24]==1.0||encoded[25]==1.0);
             row.copy_from_slice(&encoded);
             ids.push(id as f32);
