@@ -2,7 +2,7 @@
 
 use super::{
     F0Stage, TimedPhone,
-    features::{FeatureEncoding, FeatureInputs},
+    features::FeatureEncoding,
     frontend::FrontendNote,
 };
 use crate::synthesis::voice::{Result, VoiceError};
@@ -63,13 +63,8 @@ impl F0Stage<'_> {
             .transposition(notes.iter().map(|note| note.pitch + note.pitch_offset))?;
         let transpose: Arc<[f32]> = vec![shift; notes.len()].into();
         let input = self.prepare_input(notes, phones, &transpose)?;
-        let encoding = self.features.encode(&FeatureInputs {
-            notes: &input.normalized_notes,
-            style: Some(&input.fixed_style),
-            phone_to_note: &input.phone_to_note,
-            phone_ids: &input.phone_ids,
-            language_ids: &input.language_ids,
-        })?;
+        let style=(!input.fixed_style.is_empty()).then_some(input.fixed_style.as_slice());
+        let encoding=self.features.encode_timed(&input.normalized_notes,style,&input.phone_to_note,phones)?;
         Ok(PreparedPitchFeatures {
             encoding,
             transpose,
