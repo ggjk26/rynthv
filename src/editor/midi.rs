@@ -32,6 +32,23 @@ impl Editor {
         Ok(summary)
     }
 
+    /// Import a transcription and its expression in one undoable operation.
+    /// Validate and materialize everything before modifying the project.
+    pub fn import_vocal_transcription(&mut self,result:&crate::synthesis::vocal_midi::VocalTranscription,strength:f32,estimated_timing:bool)->Result<ImportSummary,String>{
+        let midi=crate::synthesis::vocal_midi::at_project_time(&result.midi,&self.project.time);
+        let mut plan=ImportPlan::prepare(&midi,&[0],&self.project)?;
+        if plan.lanes.len()!=1{return Err("Expected a monophonic vocal lane".into());}
+        let lane=&mut plan.lanes[0];
+        result.apply_lyrics(&mut lane.notes)?;
+        if estimated_timing {result.apply_estimated_timing(&mut lane.notes)?;}
+        lane.pitch_controls=result.curves(&self.project.time,lane.start,strength)?;
+        self.finish();
+        self.begin("导入人声识别与音高曲线");
+        let summary=self.append_midi(plan);
+        self.finish();
+        Ok(summary)
+    }
+
     /// A full import starts a new unsaved project, including the MIDI time
     /// map. Undo returns to a valid blank project rather than zero tracks.
     pub fn from_midi(
@@ -59,6 +76,7 @@ impl Editor {
             track.disp_color = self.project.next_track_color();
             let mut group = Group::new(&track.name);
             group.notes = lane.notes;
+            group.pitch_controls = lane.pitch_controls;
             let mut reference = GroupRef::new(&group, lane.end);
             reference.blick_absolute_begin = lane.start;
             reference.blick_offset = lane.start;
@@ -72,5 +90,40 @@ impl Editor {
         self.reference = Some(reference);
         self.selected.clear();
         plan.summary
+    }
+}
+
+#[cfg(test)]
+mod vocal_tests{
+    use super::*;
+    use std::{io::Write,sync::atomic::AtomicBool};
+    #[test]
+    fn transcription_import_undo_redo(){
+        // A local generated PCM WAV, no models or external fixture required.
+        let path=std::env::temp_dir().join(format!("rynthv-import-{}.wav",uuid::Uuid::new_v4()));
+        let mut w=std::fs::File::create(&path).unwrap();
+        let rate=48000u32;let count=24000u32;let bytes=count*2;
+        w.write_all(b"RIFF").unwrap();w.write_all(&(36+bytes).to_le_bytes()).unwrap();
+        w.write_all(b"WAVEfmt ").unwrap();w.write_all(&16u32.to_le_bytes()).unwrap();
+        w.write_all(&1u16.to_le_bytes()).unwrap();w.write_all(&1u16.to_le_bytes()).unwrap();
+        w.write_all(&rate.to_le_bytes()).unwrap();w.write_all(&(rate*2).to_le_bytes()).unwrap();
+        w.write_all(&2u16.to_le_bytes()).unwrap();w.write_all(&16u16.to_le_bytes()).unwrap();
+        w.write_all(b"data").unwrap();w.write_all(&bytes.to_le_bytes()).unwrap();
+        for i in 0..count{
+            let x=(10000.0*(i as f32*440.0*std::f32::consts::TAU/rate as f32).sin()) as i16;
+            w.write_all(&x.to_le_bytes()).unwrap();
+        }
+        drop(w);
+        let result=crate::synthesis::vocal_midi::transcribe(&path,None,Default::default(),&AtomicBool::new(false));
+        let _=std::fs::remove_file(&path);
+        let result=result.unwrap();
+        let mut project=Project::default();project.time.tempo[0].bpm=90.0;project.time.start_time_seconds=2.0;
+        let before=project.clone();let mut editor=Editor::new(project);
+        let summary=editor.import_vocal_transcription(&result,0.75,false).unwrap();
+        assert_eq!(summary.tracks,1);
+        assert_eq!(editor.project.time,before.time);
+        assert!(!editor.group().unwrap().pitch_controls.is_empty());
+        editor.undo();assert_eq!(editor.project,before);
+        editor.redo();assert!(!editor.group().unwrap().pitch_controls.is_empty());
     }
 }

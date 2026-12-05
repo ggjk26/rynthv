@@ -60,6 +60,7 @@ pub struct App {
     pub audio_drag: Option<ui::instrumental::AudioDrag>,
     pub audio_import: Option<instrumental::AudioImport>,
     pub midi_import: Option<MidiImport>,
+    pub vocal_midi: ui::settings::VocalMidiTool,
     pub rename: Option<ui::rename::Rename>,
     pub time_edit: Option<ui::time_edit::TimeEdit>,
     pub bpm_edit: Option<ui::tempo_input::BpmEdit>,
@@ -158,6 +159,7 @@ impl App {
             audio_drag: None,
             audio_import: None,
             midi_import: None,
+            vocal_midi: Default::default(),
             rename: None,
             time_edit: None,
             bpm_edit: None,
@@ -467,7 +469,7 @@ impl App {
         }
         if self.settings {
             ui::settings::show(self, ctx);
-        }
+        }else{self.vocal_midi.stop_review_audio();}
         ui::voice_library::dialogs(self, ctx);
     }
 }

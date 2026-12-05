@@ -19,6 +19,7 @@ pub(super) struct Lane {
     pub start: i64,
     pub end: i64,
     pub notes: Vec<Note>,
+    pub pitch_controls: Vec<crate::model::PitchControl>,
 }
 
 struct PlannedLane<'a> {
@@ -146,6 +147,7 @@ impl PlannedLane<'_> {
             start: self.start,
             end: self.end,
             notes,
+            pitch_controls:Vec::new(),
         }
     }
 }

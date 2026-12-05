@@ -3,6 +3,8 @@ mod preferences;
 mod graphics;
 mod shortcuts;
 mod widgets;
+mod vocal_midi;
+pub use vocal_midi::Tool as VocalMidiTool;
 
 use crate::{
     app::App,
@@ -28,17 +30,19 @@ enum Page {
     Recording,
     Rendering,
     Voicebanks,
+    VocalMidi,
     Shortcuts,
 }
 
 impl Page {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::General,
         Self::Audio,
         Self::Editing,
         Self::Recording,
         Self::Rendering,
         Self::Voicebanks,
+        Self::VocalMidi,
         Self::Shortcuts,
     ];
     fn label(self, language: UiLanguage) -> &'static str {
@@ -49,6 +53,7 @@ impl Page {
             Self::Recording => language.text("录制", "Recording", "録音"),
             Self::Rendering => language.text("渲染", "Rendering", "レンダリング"),
             Self::Voicebanks => language.text("声库目录", "Voice folders", "歌声フォルダー"),
+            Self::VocalMidi => language.text("人声转 MIDI", "Vocal to MIDI", "歌声 MIDI 変換"),
             Self::Shortcuts => language.text("快捷键", "Shortcuts", "ショートカット"),
         }
     }
@@ -157,6 +162,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                         Page::Recording => pages::recording(ui, app.preferences.language),
                         Page::Rendering => pages::rendering(app, ui),
                         Page::Voicebanks => crate::ui::voice_library::settings(app, ui),
+                        Page::VocalMidi => vocal_midi::show(app, ui),
                         Page::Shortcuts => shortcuts::show(ui, app.preferences.language),
                     }
                 });
@@ -168,6 +174,7 @@ pub fn show(app: &mut App, ctx: &Context) {
     if close || modal.should_close() {
         app.settings = false;
     }
+    if !app.settings||page!=Page::VocalMidi{app.vocal_midi.stop_review_audio();}
 }
 
 fn navigation(ui: &mut Ui, page: Page, selected: bool, language: UiLanguage) -> Response {
@@ -204,7 +211,7 @@ fn navigation(ui: &mut Ui, page: Page, selected: bool, language: UiLanguage) -> 
                 .circle_stroke(icon.center(), 7.0, Stroke::new(1.0, MUTED));
         }
         Page::Rendering => Icon::Render.paint(ui, icon, MUTED),
-        Page::Voicebanks => Icon::Microphone.paint(ui, icon, MUTED),
+        Page::Voicebanks | Page::VocalMidi => Icon::Microphone.paint(ui, icon, MUTED),
         Page::Audio => widgets::speaker(ui, icon),
         Page::Shortcuts => widgets::keyboard(ui, icon),
     }

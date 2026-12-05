@@ -81,7 +81,7 @@ impl LyricFrontend {
         Ok(language)
     }
 
-    pub(super) fn resolve(&self, language: Language, lyrics: &str) -> Result<Vec<Vec<String>>> {
+    pub(crate) fn resolve(&self, language: Language, lyrics: &str) -> Result<Vec<Vec<String>>> {
         let dictionary = self
             .dictionaries
             .get(&language)

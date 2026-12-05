@@ -17,3 +17,5 @@ pub mod score;
 pub mod settings;
 pub mod stages;
 pub mod voice;
+
+pub mod vocal_midi;

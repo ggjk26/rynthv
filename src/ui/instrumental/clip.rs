@@ -8,12 +8,14 @@ use eframe::egui::*;
 
 pub fn show(app: &mut App, ui: &mut Ui, body: Rect, track: &Track) {
     let lang = app.preferences.language;
-    let row = ui.interact(body, Id::new(("audio-row", track.id)), Sense::click());
+    let row = ui.interact(body.intersect(ui.clip_rect()), Id::new(("audio-row", track.id)), Sense::click());
     row.context_menu(|ui| {
         if ui.button(lang.text("导入 / 替换音频…", "Import / replace audio…", "音声をインポート／置換…")).clicked() {
             ui.close();
             app.import_audio(Some(track.id), ui.ctx());
         }
+        ui.separator();
+        ui.menu_button(lang.text("创建音轨", "Create track", "トラックを作成"), |ui| super::create_menu(app,ui));
     });
     let Some(clip) = track.audio_clip() else {
         let response = ui.interact(body, Id::new(("empty-audio", track.id)), Sense::click());
@@ -40,6 +42,8 @@ pub fn show(app: &mut App, ui: &mut Ui, body: Rect, track: &Track) {
                 ui.close();
                 app.import_audio(Some(track.id), ui.ctx());
             }
+            ui.separator();
+            ui.menu_button(lang.text("创建音轨", "Create track", "トラックを作成"), |ui| super::create_menu(app,ui));
         });
         return;
     };
@@ -67,7 +71,7 @@ pub fn show(app: &mut App, ui: &mut Ui, body: Rect, track: &Track) {
     let error = app.synthesis.instrumentals.error(&clip.path);
     let asset = app.synthesis.instrumentals.asset(&clip.path);
     let title = if error.is_some() {
-        format!("{} · {}", clip.name(), lang.text("加载失败", "Load failed", "読み込み失敗"))
+        format!("{} · {}", clip.name(), lang.text("加载失败 · 已跳过", "Load failed · skipped", "読み込み失敗・除外"))
     } else if asset.is_none() {
         format!("{} · {}", clip.name(), lang.text("加载中…", "Loading…", "読み込み中…"))
     } else {

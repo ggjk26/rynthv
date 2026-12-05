@@ -1,0 +1,231 @@
+use crate::{synthesis::vocal_midi::qwen::{self, Action, Config, MODELS}, ui::settings::UiLanguage};
+use eframe::egui::*;
+use std::{sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}, path::PathBuf};
+
+#[derive(Default)]
+pub(super) struct Manager {
+    job: Option<(Receiver<Result<String,String>>,Arc<AtomicBool>)>,
+    message: Option<Result<String,String>>,
+    progress:qwen::ProgressSink,
+}
+impl Drop for Manager {
+    fn drop(&mut self) { if let Some((_, cancel)) = &self.job { cancel.store(true,Ordering::Relaxed); } }
+}
+impl Manager {
+    pub(super) fn busy(&self) -> bool { self.job.is_some() }
+    fn start(&mut self, config: &Config, action: Action, ctx: &Context) {
+        let config = config.clone();
+        let ctx = ctx.clone();
+        let (tx,rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = cancel.clone();
+        self.message = None;
+        self.progress=qwen::ProgressSink::default();
+        let progress=self.progress.clone();
+        match std::thread::Builder::new().name("qwen-model-manager".into()).spawn(move || {
+            let result=qwen::with_progress(progress,||qwen::manage(&config,action,&worker));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        }) {
+            Ok(_) => self.job = Some((rx,cancel)),
+            Err(e) => self.message = Some(Err(e.to_string())),
+        }
+    }
+    fn poll(&mut self) {
+        if let Some((rx,_)) = &self.job {
+            let result = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Disconnected) => Some(Err("Model worker stopped".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result { self.job = None; self.message = Some(result); }
+        }
+    }
+}
+
+pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage, ui: &mut Ui, transcription_busy: bool) {
+    let t = |zh: &'static str,en: &'static str,ja: &'static str| lang.text(zh,en,ja);
+    manager.poll();
+    let busy = manager.busy();
+    ui.separator();
+    ui.heading(t("模型与运行环境","Models and runtime","モデルと実行環境"));
+    ui.add_enabled_ui(!busy && !transcription_busy,|ui| {
+        if ui.button(t("精度优先：Qwen 1.7B + RMVPE","Accuracy preset: Qwen 1.7B + RMVPE","精度優先：Qwen 1.7B + RMVPE")).clicked(){
+            config.enabled=true;config.asr=0;config.rmvpe=true;config.rosvot=false;
+            config.rmvpe_threshold=0.03;config.slice_mode="smart".into();
+        }
+        if ui.button(t("已分离 / 带混音人声：Qwen + RMVPE","Mixed vocal stem preset: Qwen + RMVPE","分離済み・ミックス歌声：Qwen + RMVPE")).clicked(){
+            config.enabled=true;config.asr=0;config.rmvpe=true;config.rosvot=false;
+            config.separation=false;config.mixed_vocals=true;config.center_strength=0.65;config.rmvpe_threshold=0.03;config.slice_mode="smart".into();
+        }
+        ui.checkbox(&mut config.enabled,t("使用 Qwen 自动识别歌词","Automatically recognize lyrics with Qwen","Qwen で歌詞を自動認識"));
+        ui.group(|ui|{
+            ui.strong(t("对齐后端（二选一）","Alignment backend (exclusive)","アラインメント（排他選択）"));
+            ui.radio_value(&mut config.aligner,"qwen".into(),"Qwen3-ForcedAligner-0.6B");
+            ui.radio_value(&mut config.aligner,"tifa".into(),"TiFA ONNX");
+            ui.weak(t("Qwen ASR 仍负责歌词识别；仅运行所选对齐器。","Qwen ASR recognizes lyrics; only the selected aligner runs.","Qwen ASR で歌詞認識し、選択したアライナーのみ実行。"));
+        });
+        if config.uses_tifa(){ui.group(|ui|{
+            ui.strong("TiFA ONNX");
+            ui.hyperlink_to("Vocal2Midi","https://github.com/Xiantaidu/Vocal2Midi");
+            ui.weak(t("选择已安装依赖的可信本地 Vocal2Midi 源码与完整 TiFA 模型包；独立 Python 环境。仅中英日，必须切片。","Use a trusted local Vocal2Midi checkout with dependencies and complete TiFA model bundle in a separate Python environment. Chinese/English/Japanese; slicing required.","信頼できるローカル Vocal2Midi と完全な TiFA モデル、独立 Python 環境を指定。中英日・分割必須。"));
+            for (label,path,folder) in [(t("TiFA Python…","TiFA Python…","TiFA Python…"),&mut config.tifa_python,false),(t("Vocal2Midi 源码…","Vocal2Midi checkout…","Vocal2Midi ソース…"),&mut config.tifa_root,true),(t("TiFA 模型目录…","TiFA model folder…","TiFA モデル…"),&mut config.tifa_model,true)]{
+                if ui.button(label).clicked(){let pick=if folder{rfd::FileDialog::new().pick_folder()}else{rfd::FileDialog::new().pick_file()};if let Some(p)=pick{*path=p;}}
+                ui.weak(path.display().to_string());
+            }
+            ComboBox::from_id_salt("tifa-device").selected_text(&config.tifa_device).show_ui(ui,|ui|{for (id,label) in [("cpu","CPU"),("cuda","CUDA"),("dml","DirectML")]{ui.selectable_value(&mut config.tifa_device,id.into(),label);}});
+            if ui.add_enabled(config.tifa_present(),Button::new(t("检测 TiFA 环境","Check TiFA environment","TiFA 環境確認"))).clicked(){manager.start(config,Action::TifaProbe,ui.ctx());}
+        });}
+        ui.group(|ui|{
+            ui.strong(t("ASR 智能音频切片","ASR phrase slicing","ASR 音声分割"));
+            ui.add_enabled_ui(config.enabled,|ui|{
+                let label=match config.slice_mode.as_str(){"smart"=>t("智能（RMVPE / 能量）","Smart (RMVPE / energy)","スマート（RMVPE / エネルギー）"),"energy"=>t("能量切片","Energy slicing","エネルギー分割"),_=>t("关闭（模型默认）","Off (model default)","無効（モデル既定）")};
+                ComboBox::from_id_salt("asr-slice-mode").selected_text(label).show_ui(ui,|ui|{
+                    for (id,label) in [("off",t("关闭（模型默认）","Off (model default)","無効（モデル既定）")),("energy",t("能量切片","Energy slicing","エネルギー分割")),("smart",t("智能（RMVPE / 能量）","Smart (RMVPE / energy)","スマート（RMVPE / エネルギー）"))]{
+                        ui.selectable_value(&mut config.slice_mode,id.into(),label);
+                    }
+                });
+                config.slice_min=config.slice_min.clamp(2,30);
+                config.slice_max=config.slice_max.clamp(config.slice_min,30);
+                ui.add_enabled_ui(config.slice_mode!="off",|ui|{
+                    ui.add(Slider::new(&mut config.slice_min,2..=30).suffix(" s").text(t("目标最短片段","Target minimum slice","目標最短区間")));
+                    config.slice_max=config.slice_max.max(config.slice_min);
+                    ui.add(Slider::new(&mut config.slice_max,config.slice_min..=30).suffix(" s").text(t("最大片段","Maximum core slice","最大コア区間")));
+                });
+                ui.weak(t("智能模式复用 RMVPE 有声掩码；关闭 RMVPE 时回退到能量切片。保留绝对时间轴、短片段和 250 ms 边界上下文。","Smart mode reuses the RMVPE voiced mask, falling back to energy without RMVPE. Preserves absolute time, short slices and 250 ms edge context.","スマート分割は RMVPE の有声マスクを再利用し、無効時はエネルギー分割。絶対時刻・短区間・250 ms の文脈を保持。"));
+                ui.add_enabled(!config.uses_tifa()&&config.slice_mode!="off",Checkbox::new(&mut config.sliced_reference,t("已知英语歌词：ASR 匹配后分片强制对齐（实验性）","Known English lyrics: match ASR then align slices (experimental)","既知の英語歌詞：ASR 照合後に区間アラインメント（実験的）")));
+                ui.weak(t("仅英语且启用切片时生效；需完整 ASR 与对齐器模型，匹配不明确则停止。","English and slicing only; requires ASR and aligner models. Ambiguous reference matching stops.","英語・分割有効時のみ。ASR とアライナーが必要。曖昧な照合は中止。"));
+            });
+        });
+        ui.group(|ui|{
+            ui.strong(t("残留混音处理","Residual mix conditioning","残留ミックス処理"));
+            ui.checkbox(&mut config.mixed_vocals,t("启用中央人声增强与音高候选校正","Center focus and pitch candidate correction","中央歌声強調と音高候補補正"));
+            ui.add_enabled_ui(config.mixed_vocals,|ui|{
+                ui.add(Slider::new(&mut config.center_strength,0.0..=1.0).step_by(0.05).text(t("增强强度","Focus strength","強調強度")));
+                ui.weak(t("适用于 KIM Vocals 2 等已分离素材；不会消除所有中央和声。0 仅关闭频谱增强，仍保留 RMVPE 抗干扰处理。","For separated stems such as KIM Vocals 2; centered harmonies may remain. Zero disables spectral focus but retains RMVPE ambiguity handling.","KIM Vocals 2 等の分離済み音声向け。中央のハモリは残ることがあります。0 はスペクトル強調のみ無効。"));
+            });
+        });
+        ui.weak(t("建议使用独立 Python 3.12 环境，预装对应 CPU/CUDA 版 PyTorch。不会修改歌声合成环境。","Use a dedicated Python 3.12 environment with CPU/CUDA PyTorch installed. Keep it separate from synthesis.","合成環境とは別の Python 3.12 環境に CPU/CUDA PyTorch を導入してください。"));
+        ui.horizontal(|ui| {
+            if ui.button(t("选择 Python…","Choose Python…","Python を選択…")).clicked() {
+                if let Some(path) = rfd::FileDialog::new().pick_file() { config.python = path; manager.message = None; }
+            }
+            if ui.button(t("清除","Clear","クリア")).clicked() { config.python = PathBuf::new(); manager.message = None; }
+        });
+        ui.label(if config.python.as_os_str().is_empty() { t("未配置 Python","Python not configured","Python 未設定").to_owned() } else { config.python.display().to_string() });
+        let python_ok = config.python_path().is_ok();
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(python_ok,Button::new(t("检测环境","Check environment","環境を確認"))).clicked() { manager.start(config,Action::Probe,ui.ctx()); }
+            if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("安装 Qwen 依赖","Install Qwen dependencies","Qwen 依存関係を導入"))).on_hover_text(t("在所选 Python 环境中执行 pip install qwen-asr==0.0.6","Runs pip install qwen-asr==0.0.6 in the selected environment","選択環境で pip install qwen-asr==0.0.6 を実行")).clicked() { manager.start(config,Action::Install,ui.ctx()); }
+        });
+        ComboBox::from_id_salt("qwen-device").selected_text(&config.device).show_ui(ui,|ui| {
+            for (id,label) in [("auto",t("自动","Auto","自動")),("cuda","CUDA"),("cpu","CPU")] { ui.selectable_value(&mut config.device,id.into(),label); }
+        });
+        ComboBox::from_id_salt("qwen-language").selected_text(&config.language).show_ui(ui,|ui| {
+            for id in ["auto","Chinese","Cantonese","English","Japanese","Korean","Spanish","French","German","Russian","Italian","Portuguese"] { ui.selectable_value(&mut config.language,id.into(),id); }
+        });
+        ui.separator();
+        ui.label(t("模型保存目录（Hugging Face 官方仓库）","Model storage (official Hugging Face repositories)","モデル保存先（公式 Hugging Face リポジトリ）"));
+        ui.horizontal(|ui| {
+            if ui.button(t("更改目录…","Change folder…","フォルダーを変更…")).clicked() {
+                if let Some(path) = rfd::FileDialog::new().pick_folder() { config.root = path; }
+            }
+            if ui.button(t("默认","Default","既定")).clicked() { config.root = PathBuf::new(); }
+        });
+        if let Ok(root)=config.model_root(){ui.label(root.display().to_string());}
+        ui.checkbox(&mut config.auto_download,t("识别时自动下载缺失模型（推荐）","Automatically download missing models on transcription","解析時に不足モデルを自動取得"));
+        ui.weak(t("优先使用指定路径、程序根目录 models、旧版缓存及 Hugging Face 缓存；仅在开始识别时下载所需模型。","Use explicit paths, installation models folder, legacy and Hugging Face caches first. Missing required models download when transcription starts.","指定パス、インストール先 models、旧キャッシュ、Hugging Face キャッシュを優先。解析開始時に不足モデルを取得。"));
+        if ui.add_enabled(python_ok,Button::new(t("检查并下载已启用模型","Find and download enabled models","有効モデルを検索・取得"))).clicked(){manager.start(config,Action::PrepareEnabled,ui.ctx());}
+        ui.weak(t("模型需要数 GB 磁盘空间；文件存在不代表已通过推理验证。","Models require several GB of disk space. File presence is not an inference test.","数 GB の空き容量が必要です。ファイルの存在は推論の検証を意味しません。"));
+        ui.group(|ui| {
+            ui.strong("Demucs 4.1.0");
+            ui.checkbox(&mut config.separation,t("启用人声分离","Separate vocals","ボーカル分離"));
+            ui.hyperlink_to(t("官方版本","Official release","公式リリース"),"https://pypi.org/project/demucs/4.1.0/");
+            ComboBox::from_id_salt("demucs-model").selected_text(config.demucs_name()).show_ui(ui,|ui| {
+                ui.selectable_value(&mut config.demucs_model,"htdemucs".into(),"HTDemucs");
+                ui.selectable_value(&mut config.demucs_model,"htdemucs_ft".into(),"HTDemucs-ft");
+            });
+            if let Ok(path) = config.demucs_path() { ui.weak(path.display().to_string()); }
+            ui.label(if config.demucs_present() { t("缓存模型存在","Cached model present","キャッシュあり") } else { t("未下载","Not downloaded","未取得") });
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("安装 4.1.0","Install 4.1.0","4.1.0 を導入"))).clicked() { manager.start(config,Action::InstallDemucs,ui.ctx()); }
+                if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("下载 / 验证","Download / verify","取得・検証"))).clicked() { manager.start(config,Action::DownloadDemucs,ui.ctx()); }
+                if ui.button(t("缓存目录…","Cache folder…","キャッシュ先…")).clicked() {
+                    if let Some(p)=rfd::FileDialog::new().pick_folder() { config.demucs_cache=p; }
+                }
+                if ui.button(t("默认路径","Default path","既定パス")).clicked() { config.demucs_cache=PathBuf::new(); }
+            });
+        });
+        ui.group(|ui| {
+            ui.strong("RMVPE (ONNX)");
+            ui.checkbox(&mut config.rmvpe,t("使用神经网络音高检测","Use neural pitch estimation","ニューラル音高検出"));
+            ui.hyperlink_to("rmvpe-onnx 0.2.3","https://pypi.org/project/rmvpe-onnx/0.2.3/");
+            ComboBox::from_id_salt("rmvpe-device").selected_text(&config.rmvpe_device).show_ui(ui,|ui| {
+                for (id,label) in [("cpu","CPU"),("cuda","CUDA"),("dml","DirectML"),("auto",t("自动","Auto","自動"))] {
+                    ui.selectable_value(&mut config.rmvpe_device,id.into(),label);
+                }
+            });
+            ui.weak(t("CUDA / DirectML 需另行安装兼容的 ONNX Runtime 运行时。","CUDA / DirectML require a compatible ONNX Runtime variant.","CUDA / DirectML には対応する ONNX Runtime が必要です。"));
+            ui.add(Slider::new(&mut config.rmvpe_threshold,0.01..=0.99).step_by(0.01).text(t("清浊音阈值","Voicing threshold","有声しきい値")));
+            if let Ok(path)=config.rmvpe_path() { ui.weak(path.display().to_string()); }
+            ui.label(if config.rmvpe_present() { t("模型文件存在","Model file present","モデルあり") } else { t("未下载","Not downloaded","未取得") });
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("安装依赖","Install dependencies","依存関係を導入"))).clicked() { manager.start(config,Action::InstallRmvpe,ui.ctx()); }
+                if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("下载模型","Download model","モデル取得"))).clicked() { manager.start(config,Action::DownloadRmvpe,ui.ctx()); }
+                if ui.button(t("选择 ONNX…","Select ONNX…","ONNX を選択…")).clicked() {
+                    if let Some(p)=rfd::FileDialog::new().add_filter("ONNX",&["onnx"]).pick_file() { config.rmvpe_model=p; }
+                }
+                if ui.button(t("默认路径","Default path","既定パス")).clicked() { config.rmvpe_model=PathBuf::new(); }
+            });
+        });
+        if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("检测分离及音高环境","Check separation and pitch environment","分離・音高環境の確認"))).clicked() { manager.start(config,Action::ProbeExtra,ui.ctx()); }
+        ui.weak(t("ROSVOT 暂停开发；当前专注 Qwen + RMVPE。","ROSVOT paused; focus on Qwen + RMVPE.","ROSVOT は休止中。Qwen + RMVPE を優先。"));
+        ui.separator();
+        config.asr = config.selected();
+        ui.radio_value(&mut config.asr,0,"Qwen3-ASR-1.7B");
+        ui.radio_value(&mut config.asr,1,"Qwen3-ASR-0.6B");
+        let download_label=if config.uses_tifa(){t("下载所选 ASR（TiFA 使用本地模型）","Download selected ASR (local TiFA model)","ASR を取得（TiFA はローカル）")}else{t("一键下载所选 ASR + 对齐器","Download selected ASR + aligner","ASR とアライナーを一括取得")};
+        if ui.add_enabled(python_ok && !manager.busy(),Button::new(download_label)).clicked() { manager.start(config,Action::DownloadPair,ui.ctx()); }
+        for (i,name) in MODELS.iter().enumerate() {
+            if i==2&&config.uses_tifa(){continue;}
+            ui.group(|ui| {
+                ui.strong(*name);
+                let path = config.model(i);
+                let present = path.as_ref().is_ok_and(|p| qwen::model_files_present(p));
+                ui.label(if present { t("模型文件存在","Model files present","モデルファイルあり") } else { t("未下载 / 不完整","Missing / incomplete","未取得・不完全") });
+                if let Ok(path) = &path { ui.weak(path.display().to_string()); }
+                ui.hyperlink_to(t("官方模型说明","Official model card","公式モデル情報"),format!("https://huggingface.co/Qwen/{name}"));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("下载 / 修复","Download / repair","取得・修復"))).clicked() { manager.start(config,Action::Download(i),ui.ctx()); }
+                    if ui.button(t("选择已有模型…","Use existing model…","既存モデルを選択…")).clicked() {
+                        if let Some(path) = rfd::FileDialog::new().pick_folder() { config.overrides[i] = path; }
+                    }
+                    if ui.button(t("默认路径","Default path","既定パス")).clicked() { config.overrides[i] = PathBuf::new(); }
+                });
+            });
+        }
+    });
+    if let Some((_,cancel)) = &manager.job {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(t("模型任务执行中…","Model task running…","モデル処理中…"));
+            if ui.button(t("取消","Cancel","キャンセル")).clicked() { cancel.store(true,Ordering::Relaxed); }
+        });
+        show_progress(ui,&manager.progress);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+    }
+    if let Some(result) = &manager.message {
+        match result {
+            Ok(message) => { ui.label(message); },
+            Err(error) => { ui.colored_label(Color32::LIGHT_RED,error); },
+        }
+    }
+}
+
+pub(super) fn show_progress(ui:&mut Ui,sink:&qwen::ProgressSink){
+    let state=sink.lock().ok().map(|s|s.clone());
+    if let Some(state)=state.filter(|s|!s.stage.is_empty()){
+        ui.label(state.stage);
+        if !state.detail.is_empty(){ui.weak(state.detail);}
+    }
+}
