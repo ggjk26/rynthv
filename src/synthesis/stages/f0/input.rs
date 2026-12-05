@@ -1,4 +1,4 @@
-use crate::synthesis::voice::{PreparedModule, Result, VoiceError};
+use crate::synthesis::voice::{Result, VoiceError};
 
 use super::{
     F0Stage, TimedPhone,
@@ -70,22 +70,7 @@ impl F0Stage<'_> {
                 ));
             }
             let resolved = self.tree.resolve_phone(&phone.language, &phone.token)?;
-            let table = self
-                .tree
-                .nodes()
-                .iter()
-                .find_map(|node| match &node.module {
-                    PreparedModule::PhoneSet(table)
-                        if table.name == resolved.selected_phone_set =>
-                    {
-                        Some(table)
-                    }
-                    _ => None,
-                })
-                .ok_or_else(|| VoiceError::new("F0 phone classification table is missing"))?;
-            let is_vowel = table
-                .lookup(&phone.token)
-                .is_some_and(|phone| matches!(phone.class, "vowel" | "diphthong"));
+            let is_vowel = matches!(resolved.source_class, Some("vowel" | "diphthong"));
             vowel_mask.extend(std::iter::repeat_n(is_vowel, phone.frames));
             phone_ids.push(resolved.unified_phone_index);
             language_ids.push(resolved.language_index);

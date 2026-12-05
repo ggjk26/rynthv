@@ -58,6 +58,11 @@ pub(super) fn prepare_operator(
                 LayerNorm::new(config.channels, config.epsilon, gain, bias).map_err(voice_error)?,
             )
         }
+        crate::synthesis::inference::ops::rms_normalization::RMS_NORM_TYPE_ID => {
+            count(children, 1, "RMS normalization")?;
+            PreparedModule::RmsNorm(crate::synthesis::inference::ops::rms_normalization::RmsNorm::new(
+                payload, vector(nodes,children[0])?).map_err(voice_error)?)
+        }
         CHANNEL_AFFINE_TYPE_ID => {
             empty(payload)?;
             count(children, 2, "Channel affine")?;

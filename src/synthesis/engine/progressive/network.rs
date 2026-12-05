@@ -80,7 +80,7 @@ impl<'tree> Network<'tree> {
                 let modulation = acoustic.modulation()?;
                 let impulses = acoustic.impulses();
                 let controls = AcousticControls::sample(
-                    acoustic, &voice.style_names,
+                    acoustic, &voice.acoustic_style_names()?,
                     crate::synthesis::score::FRAME_SECONDS, acoustic.pitch.pitch.len(),
                 )?;
                 let output = network.render_prepared(&TimbreRequest {
@@ -99,7 +99,7 @@ impl<'tree> Network<'tree> {
             Self::Sv2(network) => {
                 let controls = AcousticControls::sample(
                     acoustic,
-                    &voice.style_names,
+                    &voice.acoustic_style_names()?,
                     crate::synthesis::score::FRAME_SECONDS,
                     acoustic.pitch.pitch.len(),
                 )?;

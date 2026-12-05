@@ -14,6 +14,7 @@ impl ModelRuntime<'_> {
             PreparedModule::Gru(layer) => Some(layer.input_channels()),
             PreparedModule::BidirectionalGru(layer) => Some(layer.input_channels()),
             PreparedModule::LayerNorm(layer) => Some(layer.channels()),
+            PreparedModule::RmsNorm(layer) => Some(layer.channels()),
             PreparedModule::ChannelAffine(layer) => Some(layer.channels()),
             PreparedModule::RangeNormalizer(layer) => Some(layer.channels()),
             PreparedModule::StandardNormalizer(layer) => Some(layer.channels()),

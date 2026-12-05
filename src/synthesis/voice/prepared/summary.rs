@@ -12,6 +12,7 @@ pub struct PreparedTreeSummary {
     pub phone_set_nodes: usize,
     pub prepared_operator_counts: BTreeMap<String, usize>,
     pub phone_sets: Vec<PhoneSetSummary>,
+    pub phonetic_maps: Vec<PhoneticMapSummary>,
     pub unsupported_nodes: usize,
     pub unsupported_types: BTreeMap<String, usize>,
     pub tensor_shapes: Vec<TensorShapeSummary>,
@@ -28,6 +29,17 @@ pub struct PhoneSetSummary {
     pub symbols: usize,
     pub classes: usize,
     pub mapped_symbols: usize,
+}
+
+#[derive(Serialize)]
+pub struct PhoneticMapSummary {
+    pub node_index: usize,
+    pub languages: Vec<String>,
+    pub entries: usize,
+    pub feature_width: usize,
+    pub validation_error: Option<String>,
+    /// The resource can be read but the matching neural frontend is not yet wired.
+    pub inference_supported: bool,
 }
 
 #[derive(Serialize)]
@@ -58,6 +70,7 @@ impl PreparedTree {
             phone_set_nodes: 0,
             prepared_operator_counts: BTreeMap::new(),
             phone_sets: Vec::new(),
+            phonetic_maps: Vec::new(),
             unsupported_types: BTreeMap::new(),
             tensor_shapes: Vec::new(),
             executable_nodes: Vec::new(),
@@ -68,6 +81,15 @@ impl PreparedTree {
         };
         let mut shapes = BTreeMap::<_, TensorShapeSummary>::new();
         for (index, node) in self.nodes.iter().enumerate() {
+            if node.type_id==super::super::PHONETIC_MAP_TYPE_ID{
+                let (languages,entries,error)=match self.phonetic_map(index){
+                    Ok(map)=>(map.languages.clone(),map.len(),None),
+                    Err(e)=>(Vec::new(),0,Some(e.to_string())),
+                };
+                summary.phonetic_maps.push(PhoneticMapSummary{node_index:index,
+                    languages,entries,feature_width:73,validation_error:error,inference_supported:false});
+                // Deliberately leave this node in unsupported execution counts.
+            }
             match &node.module {
                 PreparedModule::Tensor(_) | PreparedModule::PackedTensor(..) => {
                     summary.tensor_nodes += 1;
@@ -193,6 +215,7 @@ fn descriptor(
             Some(op.channels()),
             false,
         ),
+        PreparedModule::RmsNorm(op) => ("rms_norm",Some(op.channels()),Some(op.channels()),false),
         PreparedModule::ChannelAffine(op) => (
             "channel_affine",
             Some(op.channels()),

@@ -59,7 +59,7 @@ impl VoiceConfiguration {
         for line in text.lines() {
             let (key, value) = line
                 .split_once(' ')
-                .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+                .filter(|(key, value)| !key.is_empty() && (!value.is_empty() || *key=="style_config"))
                 .ok_or_else(|| VoiceError::new("Unsupported voice configuration line grammar"))?;
             if fields.insert(key.to_owned(), value.to_owned()).is_some() {
                 return Err(VoiceError::new(
@@ -80,17 +80,23 @@ impl VoiceConfiguration {
             .split_whitespace()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let styles = take(&mut fields, "style_config")?
-            .split(',')
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        if !supported_languages.contains(&default_language) || styles.iter().any(String::is_empty) {
+        // An explicitly empty mode catalogue is valid for model-version 2.
+        // Keep it distinct from missing metadata: no modes are exposed by
+        // default, but embedded model column names remain authoritative.
+        let declared = take(&mut fields, "style_config")?;
+        let styles = if model_version==2 && declared.is_empty(){Vec::new()}else{
+            declared.split(',').map(str::to_owned).collect::<Vec<_>>()
+        };
+        if !supported_languages.contains(&default_language) || styles.iter().any(|name|name.trim().is_empty()) {
             return Err(VoiceError::new("Invalid voice language or style metadata"));
         }
         if styles.iter().any(|style| style.contains('=')) {
             return Err(VoiceError::new(
                 "Extended voice style configuration grammar is not implemented",
             ));
+        }
+        if model_version==2 && styles.iter().enumerate().any(|(i,name)|styles[..i].contains(name)){
+            return Err(VoiceError::new("Duplicate declared vocal-mode name"));
         }
         Ok(Self {
             family: if model_version == 1 {
@@ -176,4 +182,24 @@ fn take(fields: &mut BTreeMap<String, String>, key: &str) -> Result<String> {
     fields
         .remove(key)
         .ok_or_else(|| VoiceError::new(format!("Missing voice configuration field: {key}")))
+}
+
+#[cfg(test)]
+mod style_config_tests{
+    use super::*;
+    fn parse(version:u8,styles:Option<&str>)->Result<VoiceConfiguration>{
+        let mut config=format!("model-version {version}\nname Test\nversion 106\nvendor Test\ndefault_language english\nsupported_languages english\n");
+        if let Some(styles)=styles{config.push_str(&format!("style_config {styles}\n"));}
+        VoiceConfiguration::parse(config.as_bytes())
+    }
+    #[test]
+    fn sv2_accepts_explicitly_empty_but_not_absent_or_duplicate_catalogue(){
+        assert!(parse(2,Some("")).unwrap().styles.is_empty());
+        assert!(parse(2,None).is_err());
+        assert!(parse(2,Some("Soft,Soft")).is_err());
+        assert!(parse(2,Some("Soft, ")).is_err());
+        assert!(parse(2,Some("Soft=1")).is_err());
+        assert_eq!(parse(2,Some("Powerful,Soft")).unwrap().styles,["Powerful","Soft"]);
+        assert!(parse(1,Some("")).is_err());
+    }
 }

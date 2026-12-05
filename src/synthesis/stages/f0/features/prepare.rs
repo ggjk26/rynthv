@@ -110,7 +110,7 @@ pub(super) fn is_empty_slot(tree: &PreparedTree, index: usize) -> Result<bool> {
     Ok(true)
 }
 
-fn affine_shape(tree: &PreparedTree, index: usize) -> Result<(usize, usize)> {
+pub(super) fn affine_shape(tree: &PreparedTree, index: usize) -> Result<(usize, usize)> {
     if let PreparedModule::Affine(affine) = &tree.node(index)?.module {
         Ok((affine.input_features, affine.output_features))
     } else {
@@ -120,7 +120,7 @@ fn affine_shape(tree: &PreparedTree, index: usize) -> Result<(usize, usize)> {
     }
 }
 
-fn prepare_embedding(tree: &PreparedTree, index: usize) -> Result<Embedding> {
+pub(super) fn prepare_embedding(tree: &PreparedTree, index: usize) -> Result<Embedding> {
     let node = tree.node(index)?;
     if node.type_id != EMBEDDING_TYPE_ID || node.children.len() != 1 {
         return Err(VoiceError::new(

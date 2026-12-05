@@ -53,6 +53,7 @@ pub struct PreparedTree {
     nodes: Vec<PreparedNode>,
     root: usize,
     duration_input: Option<DurationInputLayout>,
+    phone_tables: OnceLock<Result<phones::PhoneTables>>,
     // Keep the verified immutable source for unresolved modules and future stages.
     source: source::ModelSource,
 }
@@ -81,6 +82,7 @@ pub enum PreparedModule {
     ModuleList,
     Embedding(Embedding),
     LayerNorm(LayerNorm),
+    RmsNorm(crate::synthesis::inference::ops::rms_normalization::RmsNorm),
     ChannelAffine(ChannelAffine),
     RangeNormalizer(RangeNormalizer),
     StandardNormalizer(StandardNormalizer),
@@ -222,6 +224,7 @@ impl PreparedTree {
             nodes,
             root,
             duration_input,
+            phone_tables: OnceLock::new(),
             source,
         })
     }
@@ -252,6 +255,15 @@ impl PreparedTree {
             Cow::Borrowed(bytes) => Cow::Borrowed(&bytes[16..]),
             Cow::Owned(bytes) => Cow::Owned(bytes[16..].to_vec()),
         })
+    }
+
+    /// Read an explicit descriptor resource for diagnostics. This is not
+    /// an executable node and must not be routed through categorical input.
+    pub fn phonetic_map(&self,index:usize)->Result<super::PhoneticMap>{
+        if !self.node(index)?.children.is_empty(){
+            return Err(VoiceError::new("Phonetic descriptor resource is not a leaf"));
+        }
+        super::PhoneticMap::parse(&self.resource_bytes(index)?)
     }
 
     pub fn tensor(&self, index: usize) -> Result<&TensorStorage> {

@@ -7,6 +7,8 @@ mod expand;
 mod prepare;
 mod project;
 mod rows;
+pub mod phonetic_context;
+pub mod phonetic_projection;
 
 pub use expand::{ExpandedFeatures, ExpansionInput, FeatureRows};
 use std::sync::Arc;
