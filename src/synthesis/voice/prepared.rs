@@ -81,6 +81,7 @@ pub enum PreparedModule {
     ModuleList,
     Embedding(Embedding),
     LayerNorm(LayerNorm),
+    RmsNorm(crate::synthesis::inference::ops::rms_normalization::RmsNorm),
     ChannelAffine(ChannelAffine),
     RangeNormalizer(RangeNormalizer),
     StandardNormalizer(StandardNormalizer),
