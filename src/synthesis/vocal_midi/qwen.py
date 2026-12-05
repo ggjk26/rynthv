@@ -22,6 +22,25 @@ def device_info(requested):
     dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16) if device != "cpu" else torch.float32
     return torch, device, dtype
 
+def probe_runtime(device, pitch_device, requirements):
+    """Run real imports/device checks in the candidate interpreter."""
+    import importlib
+    required = set(requirements.split(","))
+    if "torch" in required or "qwen" in required or "demucs" in required:
+        torch, target, _ = device_info(device)
+        # Exercise the selected backend, not merely the package metadata.
+        (torch.ones(1, device=target) + 1).cpu()
+    for name in ("qwen_asr", "demucs", "huggingface_hub", "soundfile", "scipy", "rmvpe_onnx"):
+        if name in required or (name == "qwen_asr" and "qwen" in required):
+            importlib.import_module(name)
+    if "rmvpe_onnx" in required:
+        import onnxruntime as ort
+        provider = {"cpu": "CPUExecutionProvider", "cuda": "CUDAExecutionProvider",
+                    "dml": "DmlExecutionProvider"}.get(pitch_device)
+        if provider and provider not in ort.get_available_providers():
+            raise RuntimeError("Missing ONNX Runtime provider: " + provider)
+    print("Compatible Python:", sys.executable, sys.version.split()[0], flush=True)
+
 def probe(device):
     import importlib.metadata
     import qwen_asr
@@ -71,6 +90,55 @@ def retry_download(fetch, sleep=None):
             print(f"Temporary network failure; retry {attempt + 2}/3 in {delay}s", flush=True)
             sleep(delay)
 
+def tracked_snapshot(repo, path, patterns):
+    """Report logical file progress, including reusable partial files.
+    The rate measures local download growth, not network wire throughput.
+    """
+    import fnmatch
+    import threading
+    import time
+    from huggingface_hub import HfApi, snapshot_download
+    info = retry_download(lambda: HfApi().model_info(repo, files_metadata=True))
+    files = [(f.rfilename, f.size) for f in info.siblings
+             if any(fnmatch.fnmatch(f.rfilename, p) for p in patterns)]
+    if not files or any(size is None or size < 0 for _, size in files):
+        return retry_download(lambda: snapshot_download(repo_id=repo, revision=info.sha,
+                              local_dir=str(path), allow_patterns=patterns))
+    total = sum(size for _, size in files)
+    stop = threading.Event()
+    def size_of(p):
+        try:
+            return p.stat().st_size if p.is_file() else 0
+        except OSError:
+            return 0
+    def downloaded():
+        n = 0
+        for name, size in files:
+            final = size_of(path / name)
+            cache = path / ".cache" / "huggingface" / "download" / name
+            # HF stores incomplete local downloads alongside its metadata.
+            partial = max((size_of(p) for p in cache.parent.glob(cache.name + ".*.incomplete")), default=0)
+            n += min(size, max(final, partial))
+        return n
+    def report():
+        previous, last = downloaded(), time.monotonic()
+        while not stop.wait(1):
+            current, now = downloaded(), time.monotonic()
+            rate = max(0, current - previous) / max(.001, now - last)
+            print(f"Download: {current/2**20:.1f}/{total/2**20:.1f} MiB | "
+                  f"remaining {max(0,total-current)/2**20:.1f} MiB | {rate/2**20:.2f} MiB/s", flush=True)
+            previous, last = current, now
+    thread = threading.Thread(target=report, daemon=True)
+    thread.start()
+    try:
+        result = retry_download(lambda: snapshot_download(repo_id=repo, revision=info.sha,
+                                local_dir=str(path), allow_patterns=patterns))
+        print(f"Downloaded: {total/2**20:.1f}/{total/2**20:.1f} MiB | remaining 0 MiB", flush=True)
+        return result
+    finally:
+        stop.set()
+        thread.join()
+
 def download(name, destination):
     os.environ["HF_HUB_OFFLINE"] = "0"
     from huggingface_hub import snapshot_download
@@ -79,8 +147,8 @@ def download(name, destination):
     path = pathlib.Path(destination)
     path.mkdir(parents=True, exist_ok=True)
     print("Downloading Qwen/" + name, flush=True)
-    retry_download(lambda: snapshot_download(repo_id="Qwen/" + name, local_dir=str(path),
-                      allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "*.tiktoken", "*.vocab", "*.merges", "README.md", "LICENSE*"]))
+    tracked_snapshot("Qwen/" + name, path,
+                     ["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "*.tiktoken", "*.vocab", "*.merges", "README.md", "LICENSE*"])
     print("Downloaded:", path)
 
 def intervals(result):
@@ -302,7 +370,7 @@ def separate(root, name, audio, output, device):
     sf.write(output, vocals, separator.samplerate, subtype="FLOAT")
     print("Separated vocals:", output)
 
-def download_rmvpe(path):
+def download_rmvpe(path, repair="0"):
     import hashlib
     os.environ["HF_HUB_OFFLINE"] = "0"
     from huggingface_hub import hf_hub_download
@@ -319,15 +387,26 @@ def download_rmvpe(path):
         print("RMVPE verified:", dest)
         return
     # Do not overwrite arbitrary user-selected models on mismatch.
-    if dest.exists():
+    if dest.exists() and (repair != "1" or dest.is_symlink() or not dest.is_file()):
         raise RuntimeError("Existing RMVPE file does not match the canonical checksum; choose a fresh path or remove it manually.")
+    original = dest.stat() if dest.exists() else None
     staging = dest.parent / ".download"
     print("Downloading RMVPE ONNX", flush=True)
-    source = pathlib.Path(retry_download(lambda: hf_hub_download(repo_id="lj1995/VoiceConversionWebUI", filename="rmvpe.onnx", local_dir=str(staging))))
+    tracked_snapshot("lj1995/VoiceConversionWebUI", staging, ["rmvpe.onnx"])
+    source = staging / "rmvpe.onnx"
     if digest(source) != expected:
         source.unlink(missing_ok=True)
         raise RuntimeError("RMVPE download SHA-256 mismatch")
-    if dest.exists():
+    if original is not None:
+        import uuid
+        current = dest.stat()
+        if dest.is_symlink() or (current.st_size, current.st_mtime_ns, current.st_ino) != (original.st_size, original.st_mtime_ns, original.st_ino):
+            raise RuntimeError("RMVPE destination changed during download; refusing to overwrite")
+        backup = dest.with_name(dest.name + ".corrupt-" + uuid.uuid4().hex)
+        # Preserve original bytes before atomically publishing verified replacement.
+        os.link(dest, backup)
+        print("Original model preserved:", backup, flush=True)
+    elif dest.exists():
         raise RuntimeError("RMVPE destination appeared during download; refusing to overwrite")
     os.replace(source, dest)
     print("RMVPE verified:", dest)
@@ -783,6 +862,26 @@ def rmvpe_pitch(path, audio, output, device, threshold, mixed="0", labels_path="
         finish_rmvpe(mono,lattice,salience,confidence_grid,energy,onsets,mixed,threshold,labels_path,output)
     print("RMVPE provider:",actual,"| Frames:",count)
 
+def protect_pitch_tails(rejected, decoded, confidence, onsets, threshold):
+    import numpy as np
+    out=np.asarray(rejected,dtype=bool).copy()
+    f=np.asarray(decoded)
+    anchor=None
+    age=0
+    for i in range(len(f)):
+        if not np.isfinite(f[i]) or f[i]<=0 or onsets[i]>=.65:
+            anchor=None
+        if np.isfinite(f[i]) and f[i]>0 and not out[i] and confidence[i]>=max(.15,threshold):
+            anchor=float(f[i])
+            age=0
+        elif anchor is not None:
+            age+=1
+            if age>12 or not np.isfinite(f[i]) or f[i]<=0 or abs(12*np.log2(f[i]/anchor))>.75:
+                anchor=None
+            elif out[i] and confidence[i]>=threshold:
+                out[i]=False
+    return out
+
 def finish_rmvpe(mono,lattice,salience,confidence,energy,onsets,mixed,threshold,labels_path,output):
     import numpy as np
     count=len(energy)
@@ -792,11 +891,12 @@ def finish_rmvpe(mono,lattice,salience,confidence,energy,onsets,mixed,threshold,
         local_peak=maximum_filter1d(energy,size=101,mode="nearest")
         weak=(energy<local_peak*.025)&(confidence<max(.12,threshold))&~protected&(onsets<.45)
         decay=weak_decay_mask(energy,confidence,onsets,protected,threshold)
-        rejected=weak|decay
-        lattice[rejected]=0
-        salience[rejected]=0
         harmonic=harmonic_support(mono,lattice)
         decoded=decode_pitch_lattice(lattice,salience,onsets,harmonic)
+        # A steady, measured continuation is stronger evidence than volume
+        # alone. Protect up to 120 ms of a weak tail adjoining a reliable note.
+        rejected=protect_pitch_tails(weak|decay,decoded,confidence,onsets,threshold)
+        decoded[rejected]=np.nan
         print("Global pitch lattice:",count,"frames; weak decay candidates:",int(decay.sum()))
     else:
         decoded=np.where(lattice[:,0]>0,lattice[:,0],np.nan)
@@ -979,7 +1079,9 @@ def main():
     action, *args = sys.argv[1:]
     if action not in ("rosvot", "rosvot_probe", "rosvot_setup", "rosvot_install_helper"):
         check_python()
-    if action == "probe":
+    if action == "probe_runtime":
+        probe_runtime(*args)
+    elif action == "probe":
         probe(*args)
     elif action == "install":
         install()
