@@ -128,6 +128,7 @@ impl PreparedVoice {
                 )?;
                 F0Stage::prepare(self.model("f0")?)?;
                 let timbre = self.model("timbre")?;
+                self.acoustic_style_names()?;
                 if LegacyTimbreNetwork::matches(timbre)? {
                     LegacyTimbreNetwork::prepare(timbre)?;
                 } else {
@@ -137,6 +138,39 @@ impl PreparedVoice {
         }
         VocoderStage::prepare(self.model("vocoder")?)?;
         Ok(())
+    }
+
+    /// SV2 acoustic coefficients follow the model's serialized basis order,
+    /// not the presentation order of the public voice configuration.
+    /// DDS keeps its existing style mapping (including Flat profiles).
+    pub(crate) fn acoustic_style_names(&self) -> Result<Vec<String>> {
+        if self.family != VoiceFamily::Sv2 {
+            return Ok(self.style_names.clone());
+        }
+        use crate::synthesis::stages::f0::style::{STYLE_TYPE,parse_style_names};
+        let tree=self.model("timbre")?;
+        let root=tree.node(tree.root_index())?;
+        let slot=*root.children.get(1).ok_or_else(||VoiceError::new("Missing acoustic vocal-mode slot"))?;
+        let node=tree.node(slot)?;
+        if node.children.len()!=2{
+            return Err(VoiceError::new("Acoustic vocal-mode slot has invalid ownership"));
+        }
+        let rows=tree.node(node.children[0])?.children.len();
+        let count=rows.checked_sub(1).ok_or_else(||VoiceError::new("Acoustic vocal-mode basis lacks its neutral row"))?;
+        if node.type_id==STYLE_TYPE {
+            let names=parse_style_names(&tree.payload(slot)?)?;
+            if names.len()!=count{
+                return Err(VoiceError::new("Acoustic vocal-mode names differ from vector count"));
+            }
+            Ok(names)
+        }else{
+            // Keep older, unnamed layouts usable only when their existing
+            // configured column count actually agrees with the basis.
+            if self.style_names.len()!=count{
+                return Err(VoiceError::new("Unnamed acoustic basis differs from configured vocal modes"));
+            }
+            Ok(self.style_names.clone())
+        }
     }
 
     pub(crate) fn sv1_duration(&self) -> Result<Sv1DurationStage<'_>> {
