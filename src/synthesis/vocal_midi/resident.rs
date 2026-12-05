@@ -1,7 +1,7 @@
 //! Bounded resident workers for local Qwen and Demucs inference.
 //! One slot per backend, one executing Python stage at a time. CUDA weights
 //! are parked on CPU before completion; unsafe models fall back to one-shot.
-use super::{Config,Scratch,main_snapshot,publish,run_once,worker_stage,write_worker_scripts};
+use super::{Config,Scratch,fingerprint,main_snapshot,publish,run_once,worker_stage,write_worker_scripts};
 use serde::Deserialize;
 use std::{
     ffi::OsString,fs,io::{Read,Seek,SeekFrom,Write},path::{Path,PathBuf},
@@ -51,7 +51,7 @@ fn model_stamps(root:&Path)->Option<Vec<FileStamp>>{
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Backend{Qwen,Demucs}
-#[derive(Debug,PartialEq,Eq)]
+#[derive(Clone,Debug,PartialEq,Eq)]
 struct Key{
     backend:Backend,
     action:String,
@@ -61,7 +61,7 @@ struct Key{
     roots:Vec<PathBuf>,
     models:Vec<FileStamp>,
 }
-fn key(config:&Config,args:&[OsString])->Option<Key>{
+fn worker_key(config:&Config,args:&[OsString])->Option<Key>{
     let action=args.first()?.to_str()?;
     let path=|i:usize|args.get(i).map(|value|PathBuf::from(value.as_os_str()));
     let (backend,roots,device_idx)=match action{
@@ -90,6 +90,82 @@ fn key(config:&Config,args:&[OsString])->Option<Key>{
     Some(Key{backend,action:action.into(),python,python_path,device:args.get(device_idx)?.to_str()?.into(),roots,models})
 }
 
+// Output reuse is independent of the lifetime of the heavyweight workers.
+// Only a single successful result per backend is retained in RAM. No
+// persistent user-audio files or lyrics are written outside job scratch.
+const STEM_LIMIT:u64=128*1024*1024;
+const LABEL_LIMIT:u64=4*1024*1024;
+#[derive(Debug,PartialEq,Eq)]
+struct StageKey{
+    model:Key,
+    audio:[u8;32],
+    settings:Vec<OsString>,
+    auxiliary:Vec<Option<[u8;32]>>,
+}
+struct StageSpec{
+    key:StageKey,
+    output:PathBuf,
+}
+struct StageMemo{
+    key:StageKey,
+    bytes:Vec<u8>,
+}
+fn stage_spec(model:&Key,args:&[OsString],cancel:&AtomicBool)->Result<Option<StageSpec>,String>{
+    let (audio,output,settings,extra)=match model.action.as_str(){
+        "separate" if args.len()==6=>(3,4,&args[6..6],vec![]),
+        "align_text" if args.len()==7=>(2,4,&args[6..7],vec![args.get(3)]),
+        "transcribe" if (10..=12).contains(&args.len())=>(3,4,&args[6..10],vec![args.get(10),args.get(11)]),
+        _=>return Ok(None),
+    };
+    let mut auxiliary=Vec::new();
+    for value in extra{
+        auxiliary.push(match value.filter(|v|!v.is_empty()){
+            Some(path)=>Some(fingerprint(Path::new(path),cancel)?),
+            None=>None,
+        });
+    }
+    Ok(Some(StageSpec{
+        key:StageKey{model:model.clone(),audio:fingerprint(Path::new(&args[audio]),cancel)?,
+            settings:settings.to_vec(),auxiliary},
+        output:PathBuf::from(args[output].as_os_str()),
+    }))
+}
+fn store_stage(spec:StageSpec,cancel:&AtomicBool)->Option<StageMemo>{
+    let limit=match spec.key.model.backend{Backend::Qwen=>LABEL_LIMIT,Backend::Demucs=>STEM_LIMIT};
+    let mut file=fs::File::open(&spec.output).ok()?;
+    let size=file.metadata().ok()?.len();
+    if size==0||size>limit{return None;}
+    // Validate timed lyrics with the same parser used by final synthesis.
+    if spec.key.model.backend==Backend::Qwen&&super::super::read_labels(&spec.output).ok()?.is_empty(){
+        return None;
+    }
+    let mut bytes=Vec::with_capacity(size as usize);
+    let mut buf=[0u8;64*1024];
+    loop{
+        if cancel.load(Ordering::Relaxed){return None;}
+        let n=file.read(&mut buf).ok()?;
+        if n==0{break;}
+        if bytes.len() as u64+n as u64>limit{return None;}
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    if bytes.len() as u64!=size{return None;}
+    // The producer is the successful soundfile WAV writer. Check the
+    // container marker; downstream audio decoding remains authoritative.
+    if spec.key.model.backend==Backend::Demucs&&(bytes.len()<12||&bytes[..4]!=b"RIFF"||&bytes[8..12]!=b"WAVE"){
+        return None;
+    }
+    Some(StageMemo{key:spec.key,bytes})
+}
+fn restore_stage(memo:&StageMemo,output:&Path,cancel:&AtomicBool)->Result<(),String>{
+    let mut file=fs::File::create(output).map_err(|e|e.to_string())?;
+    for chunk in memo.bytes.chunks(256*1024){
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+        file.write_all(chunk).map_err(|e|e.to_string())?;
+    }
+    if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+    Ok(())
+}
+
 struct ProbeMemo{
     python:FileStamp,
     args:Vec<OsString>,
@@ -101,14 +177,21 @@ struct Pool{
     qwen:Option<Worker>,
     demucs:Option<Worker>,
     probe:Option<ProbeMemo>,
+    labels:Option<StageMemo>,
+    stem:Option<StageMemo>,
 }
 impl Pool{
     fn slot(&mut self,backend:Backend)->&mut Option<Worker>{
         match backend{Backend::Qwen=>&mut self.qwen,Backend::Demucs=>&mut self.demucs}
     }
-    fn clear(&mut self){self.qwen.take();self.demucs.take();self.probe.take();}
+    fn stage(&mut self,backend:Backend)->&mut Option<StageMemo>{
+        match backend{Backend::Qwen=>&mut self.labels,Backend::Demucs=>&mut self.stem}
+    }
+    fn clear(&mut self){
+        self.qwen.take();self.demucs.take();self.probe.take();self.labels.take();self.stem.take();
+    }
 }
-static POOL:Mutex<Pool>=Mutex::new(Pool{qwen:None,demucs:None,probe:None});
+static POOL:Mutex<Pool>=Mutex::new(Pool{qwen:None,demucs:None,probe:None,labels:None,stem:None});
 
 struct Worker{
     key:Key,
@@ -235,7 +318,7 @@ fn lock_pool(cancel:&AtomicBool)->Result<MutexGuard<'static,Pool>,String>{
 pub(super) fn release(cancel:&AtomicBool)->Result<String,String>{
     publish("Release cached models","Waiting for active Python stage");
     lock_pool(cancel)?.clear();
-    Ok("Released resident Qwen and Demucs models.".into())
+    Ok("Released resident Qwen and Demucs models and cached stage results.".into())
 }
 pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Duration)->Result<String,String>{
     // Serialize all vocal Python stages, including RMVPE and downloads.
@@ -245,8 +328,8 @@ pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Dur
     // invalidate the corresponding backend. RMVPE verification is frequent.
     match action{
         "install"|"install_extra"=>pool.clear(),
-        "download"|"transcribe_for_tifa"|"tifa_align"=>{pool.qwen.take();},
-        "download_demucs"=>{pool.demucs.take();},
+        "download"|"transcribe_for_tifa"|"tifa_align"=>{pool.qwen.take();pool.labels.take();},
+        "download_demucs"=>{pool.demucs.take();pool.stem.take();},
         "rosvot"|"rosvot_setup"|"rosvot_install_helper"=>pool.clear(),
         _=>{},
     }
@@ -270,11 +353,11 @@ pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Dur
             return Ok(message);
         }
     }
-    let Some(key)=key(config,args)else{
+    let Some(key)=worker_key(config,args)else{
         // Unknown model layout: use a cold process instead of an unsafe key.
         match action{
-            "transcribe"|"align_text"=>{pool.qwen.take();},
-            "separate"=>{pool.demucs.take();},
+            "transcribe"|"align_text"=>{pool.qwen.take();pool.labels.take();},
+            "separate"=>{pool.demucs.take();pool.stem.take();},
             _=>{},
         }
         return run_once(config,args,cancel,timeout);
@@ -284,7 +367,26 @@ pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Dur
         pool.slot(key.backend).take();
         return run_once(config,args,cancel,timeout);
     }
-    let slot=pool.slot(key.backend);
+    let backend=key.backend;
+    // An inaccessible input should still get the original worker's normal
+    // diagnostics, not make optional caching a new hard requirement.
+    let spec=match stage_spec(&key,args,cancel){
+        Ok(spec)=>spec,
+        Err(e) if cancel.load(Ordering::Relaxed)=>return Err(e),
+        Err(_)=>None,
+    };
+    if let Some(spec)=spec.as_ref(){
+        let memo=pool.stage(backend);
+        if let Some(memo)=memo.as_ref().filter(|m|m.key==spec.key){
+            restore_stage(memo,&spec.output,cancel)?;
+            let detail=match backend{Backend::Qwen=>"Reused timed lyrics for identical input/settings",Backend::Demucs=>"Reused separated vocal audio for identical input/settings"};
+            publish(&worker_stage(args),detail);
+            return Ok(detail.into());
+        }
+        // Drop the previous large result before allocating a replacement.
+        memo.take();
+    }else{pool.stage(backend).take();}
+    let slot=pool.slot(backend);
     if !slot.as_mut().is_some_and(|w|w.reusable(&key)){
         slot.take();
         match Worker::start(key){
@@ -296,17 +398,26 @@ pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Dur
         }
     }
     let outcome=slot.as_mut().expect("worker initialized").execute(args,cancel,timeout);
-    match outcome{
-        Ok(Outcome::Done(message,true))=>Ok(message),
-        Ok(Outcome::Done(message,false))=>{slot.take();Ok(message)},
+    let message=match outcome{
+        Ok(Outcome::Done(message,true))=>message,
+        Ok(Outcome::Done(message,false))=>{slot.take();message},
         Ok(Outcome::ColdRetry)=>{
             // No audio inference occurred before the reported restore failure.
             slot.take();
             publish(&worker_stage(args),"Model restore unavailable; restarting isolated inference");
-            run_once(config,args,cancel,timeout)
+            run_once(config,args,cancel,timeout)?
         }
-        Err(error)=>{slot.take();Err(error)},
+        Err(error)=>{slot.take();return Err(error);}
+    };
+    if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+    if let Some(spec)=spec{
+        // Do not publish results if model files changed during inference.
+        if worker_key(config,args).as_ref()==Some(&spec.key.model){
+            *pool.stage(backend)=store_stage(spec,cancel);
+        }
     }
+    if cancel.load(Ordering::Relaxed){pool.stage(backend).take();return Err("Cancelled".into());}
+    Ok(message)
 }
 
 #[cfg(test)]
