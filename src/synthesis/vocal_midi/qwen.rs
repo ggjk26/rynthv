@@ -419,7 +419,7 @@ fn requirements(config:&Config, external_labels:bool,known_text:bool)->String{
     if config.separation{req.push("demucs");}
     if config.rmvpe&&!config.rosvot{req.push("rmvpe_onnx");}
     if config.mixed_vocals||config.separation||config.rmvpe{req.extend(["soundfile","scipy"]);}
-    if config.auto_download&&!config.missing_models(external_labels,known_text).is_empty(){req.push("huggingface_hub");}
+    if config.auto_download&&(!config.required_qwen(external_labels,known_text).is_empty()||config.separation||(config.rmvpe&&!config.rosvot)){req.push("huggingface_hub");}
     req.join(",")
 }
 fn resolve_runtime(config:&Config,required:&str,cancel:&AtomicBool)->Result<Config,String>{
@@ -539,6 +539,51 @@ pub fn prepare_models(config:&Config,external_labels:bool,known_text:bool,cancel
     if messages.is_empty(){Ok("All required models are present; no downloads needed.".into())}else{Ok(messages.join("\n"))}
 }
 
+// Cache just one immutable raw RMVPE result, not resident GPU models.
+#[derive(PartialEq, Eq)]
+struct PitchKey{
+    audio:[u8;32], model:[u8;32], python:PathBuf, provider:String, threshold:u32, mixed:bool,
+}
+static PITCH_CACHE:std::sync::Mutex<Option<(PitchKey,Vec<u8>)>>=std::sync::Mutex::new(None);
+fn fingerprint(path:&Path,cancel:&AtomicBool)->Result<[u8;32],String>{
+    use sha2::{Digest,Sha256};
+    let mut file=fs::File::open(path).map_err(|e|e.to_string())?;
+    let mut hash=Sha256::new();
+    let mut buf=vec![0;256*1024];
+    loop{
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+        let n=file.read(&mut buf).map_err(|e|e.to_string())?;
+        if n==0{break;}
+        hash.update(&buf[..n]);
+    }
+    Ok(hash.finalize().into())
+}
+fn cached_rmvpe(config:&Config,source:&Path,f0:&Path,cache:&Path,threshold:f32,cancel:&AtomicBool)->Result<(),String>{
+    let model=config.rmvpe_path()?;
+    let key=PitchKey{audio:fingerprint(source,cancel)?,model:fingerprint(&model,cancel)?,python:config.python_path()?,
+        provider:config.rmvpe_device.clone(),threshold:threshold.to_bits(),mixed:config.mixed_vocals};
+    if let Ok(slot)=PITCH_CACHE.lock(){
+        if let Some((old,bytes))=slot.as_ref(){
+            if old==&key{
+                if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+                fs::write(cache,bytes).map_err(|e|e.to_string())?;
+                publish("RMVPE: cached pitch evidence","Reused identical input/model/settings; no model reload");
+                return Ok(());
+            }
+        }
+    }
+    run(config,&[arg("rmvpe"),model.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),
+        arg(&config.rmvpe_device),arg(&threshold.to_string()),arg(if config.mixed_vocals{"1"}else{"0"}),
+        OsString::new(),cache.as_os_str().to_owned()],cancel,Duration::from_secs(3600))?;
+    if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+    // 90k frames, four candidates and five evidence arrays are below this bound.
+    let mut bytes=Vec::new();
+    fs::File::open(cache).map_err(|e|e.to_string())?.take(8*1024*1024+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    if bytes.len()<=8*1024*1024{
+        if let Ok(mut slot)=PITCH_CACHE.lock(){*slot=Some((key,bytes));}
+    }
+    Ok(())
+}
 pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, known_text: Option<&str>, options: super::Options, cancel: &AtomicBool) -> Result<super::VocalTranscription,String> {
     if !config.pipeline_can_start(external_labels.is_some(),known_text.is_some()) { return Err("Configure the required environment/models first.".into()); }
     if !path.is_file(){return Err("Input audio file is missing".into());}
@@ -598,8 +643,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         &&config.rmvpe&&!config.rosvot&&(slice_mode=="smart"||(tifa&&slice_mode=="off"));
     let threshold=if config.rmvpe_threshold.is_finite(){config.rmvpe_threshold.clamp(0.01,0.99)}else{0.03};
     if precompute{
-        run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),
-            arg(&config.rmvpe_device),arg(&threshold.to_string()),arg(if config.mixed_vocals{"1"}else{"0"}),OsString::new(),pitch_cache.as_os_str().to_owned()],cancel,Duration::from_secs(3600))?;
+        cached_rmvpe(config,&source,&f0,&pitch_cache,threshold,cancel)?;
     }
     let labels = if tifa {
         // Separate processes ensure the ASR model is released before TiFA
@@ -649,11 +693,10 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         super::VocalTranscription::plain(super::from_external_midi(path,&midi,labels,options,duration)?)
     } else if config.rmvpe {
         let label_arg=labels.map(|p|p.as_os_str().to_owned()).unwrap_or_default();
-        if precompute{
-            run(config,&[arg("finalize_rmvpe"),source.as_os_str().to_owned(),pitch_cache.as_os_str().to_owned(),f0.as_os_str().to_owned(),label_arg],cancel,Duration::from_secs(3600))?;
-        }else{
-            run(config,&[arg("rmvpe"),config.rmvpe_path()?.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),arg(&config.rmvpe_device),arg(&threshold.to_string()),arg(if config.mixed_vocals {"1"} else {"0"}),label_arg],cancel,Duration::from_secs(3600))?;
+        if !precompute{
+            cached_rmvpe(config,&source,&f0,&pitch_cache,threshold,cancel)?;
         }
+        run(config,&[arg("finalize_rmvpe"),source.as_os_str().to_owned(),pitch_cache.as_os_str().to_owned(),f0.as_os_str().to_owned(),label_arg],cancel,Duration::from_secs(3600))?;
         let mut data = Vec::new();
         fs::File::open(&f0).map_err(|e|e.to_string())?.take(12*1024*1024+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
         if data.len()>12*1024*1024 { return Err("RMVPE F0 output exceeds 12 MiB".into()); }
