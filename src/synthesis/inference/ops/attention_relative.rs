@@ -106,6 +106,19 @@ impl RelativeAttention {
         value_channels: usize,
         options: AttentionOptions<'_>,
     ) -> Result<Vec<f32>, AttentionError> {
+        self.execute_with_distance_penalty(query,key,value,heads,key_channels,value_channels,options,0.0)
+    }
+
+    /// The phonetic rotary attention schema declares a distance penalty.
+    /// Existing callers retain exactly the original zero-penalty path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_with_distance_penalty(
+        &self,query:&[f32],key:&[f32],value:&[f32],heads:usize,
+        key_channels:usize,value_channels:usize,options:AttentionOptions<'_>,distance_penalty:f32,
+    )->Result<Vec<f32>,AttentionError>{
+        if !distance_penalty.is_finite()||distance_penalty<0.0{
+            return Err(AttentionError::InvalidDimensions);
+        }
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("kernel.relative_attention");
         let query_width = checked_width(heads, key_channels)?;
@@ -164,6 +177,9 @@ impl RelativeAttention {
                     }
                     let distance =
                         query_index as i64 + i64::from(options.position_offset) - key_index as i64;
+                    if distance_penalty!=0.0{
+                        *score-=distance.unsigned_abs() as f32*distance_penalty;
+                    }
                     if let Some(window) = options.window.filter(|&window| window != 0)
                         && distance.unsigned_abs() > window as u64
                     {
@@ -249,4 +265,19 @@ fn relative_dot(left: &[f32], right: &[f32]) -> f32 {
         sum += left[index] * right[index];
     }
     sum
+}
+
+#[cfg(test)]
+mod distance_penalty_tests{
+    use super::*;
+    #[test]
+    fn penalty_prefers_nearby_keys_without_changing_default(){
+        let attention=RelativeAttention::new(None,None).unwrap();
+        let q=[0.0,0.0];let k=[0.0,0.0];let v=[1.0,9.0];
+        let normal=attention.execute(&q,&k,&v,1,1,1,AttentionOptions::default()).unwrap();
+        assert_eq!(normal,attention.execute_with_distance_penalty(&q,&k,&v,1,1,1,AttentionOptions::default(),0.0).unwrap());
+        let penalized=attention.execute_with_distance_penalty(&q,&k,&v,1,1,1,AttentionOptions::default(),4.0).unwrap();
+        assert!(penalized[0]<normal[0]&&penalized[1]>normal[1]);
+        assert!(attention.execute_with_distance_penalty(&q,&k,&v,1,1,1,AttentionOptions::default(),f32::NAN).is_err());
+    }
 }
