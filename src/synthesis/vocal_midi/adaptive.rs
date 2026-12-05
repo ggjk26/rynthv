@@ -49,6 +49,44 @@ fn plateau(frames:&[Option<f32>],max_spread:f32)->Option<f32>{
     median(frames.iter().flatten().copied().collect())
 }
 
+// Prefer a stable pitch core over a median dominated by an expressive
+// scoop or release. This only affects note pitch, never the measured F0.
+fn note_center(frames:&[Option<f32>])->f32{
+    let base=median(frames.iter().flatten().copied().collect()).unwrap();
+    if frames.len()<12{return base;}
+    let mut best=(0usize,base);
+    let mut i=0;
+    while i+8<=frames.len(){
+        let Some(center)=plateau(&frames[i..i+8],0.55)else{i+=1;continue;};
+        let mut end=i+8;
+        while end<frames.len()&&frames[end].is_some_and(|p|(p-center).abs()<=0.35){end+=1;}
+        if end-i>best.0{best=(end-i,center);}
+        i=end;
+    }
+    // Require a substantial core; do not quantize wide vibrato according
+    // to a brief turning point or a passing portamento pitch.
+    if best.0>=12&&best.0*2>=frames.len()&&(best.1-base).abs()<=2.0{best.1}else{base}
+}
+
+// A returning excursion is a stronger indication of vibrato/ornament
+// than a new note when it has no matching acoustic or lyric attack.
+// A sustained destination (or any corroborated boundary) still splits.
+fn returning_excursion(frames:&[Option<f32>],j:usize,end:usize,center:f32,candidate:f32,boundary:&Boundaries)->bool{
+    if (candidate-center).abs()>2.5||boundary.near(j,3){return false;}
+    let look=(j+36).min(end);
+    let direction=(candidate-center).signum();
+    let mut departed=false;
+    let mut back=0;
+    for k in j..look{
+        if boundary.near(k,1){return false;}
+        let Some(p)=frames[k]else{return false;};
+        if (p-center)*direction>=0.75{departed=true;}
+        if departed&&(p-center).abs()<=0.40{back+=1;if back>=3{return true;}}
+        else{back=0;}
+    }
+    false
+}
+
 /// Similar sustained-pitch rule to the conservative baseline, with an
 /// evidence-supported fast path. A minimum note duration is never relaxed
 /// solely because the audio contains fast vibrato.
@@ -116,6 +154,7 @@ pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration
                     let direction=(candidate-center).signum();
                     if (candidate-center).abs()>=0.85&&values[values.len()-1]-values[0]<=1.1
                         &&values.iter().filter(|&&p|(p-center)*direction>=0.55).count()*5>=slow*4{
+                        if returning_excursion(frames,j,end,center,candidate,boundary){j+=1;continue;}
                         let halfway=(candidate+center)*0.5;
                         let lo=j.saturating_sub(slow/2).max(start+if supported{short}else{target});
                         cut=(lo..=j).find(|&k|frames[k].is_some_and(|p|(p-halfway)*direction>=0.0)).unwrap_or(j);
@@ -128,7 +167,7 @@ pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration
             let short_supported=(supported||cut_supported)&&length>=short
                 &&plateau(&frames[start..cut],0.8).is_some();
             if length>=target||short_supported{
-                let pitch=median(frames[start..cut].iter().flatten().copied().collect()).unwrap().round().clamp(0.0,127.0) as i32;
+                let pitch=note_center(&frames[start..cut]).round().clamp(0.0,127.0) as i32;
                 let onset=time.position_at(start as f64*0.01);
                 let finish=time.position_at((cut as f64*0.01).min(duration));
                 if finish>onset{notes.push(MidiNote{onset,duration:finish-onset,pitch,lyrics:None});}
@@ -143,6 +182,29 @@ pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn stable_core_resists_long_scoop_and_release(){
+        let mut f=(0..10).map(|i|Some(58.0+i as f32*0.2)).collect::<Vec<_>>();
+        f.extend([Some(60.0);24]);
+        f.extend((0..10).map(|i|Some(60.0-i as f32*0.2)));
+        assert_eq!(note_center(&f).round(),60.0);
+    }
+    #[test]
+    fn returning_excursion_guard_respects_attacks_and_sustained_destination(){
+        let mut f=vec![Some(60.0);20];
+        f.extend((0..6).map(|i|Some(60.0+i as f32*0.2)));
+        f.extend([Some(61.0);16]);
+        f.extend((0..6).map(|i|Some(61.0-i as f32*0.2)));
+        f.extend([Some(60.0);20]);
+        let b=Boundaries::new(f.len(),&[],None);
+        assert!(returning_excursion(&f,25,f.len(),60.0,61.0,&b));
+        let mut onset=vec![0.0;f.len()];onset[25]=0.9;
+        let b=Boundaries::new(f.len(),&[],Some(&onset));
+        assert!(!returning_excursion(&f,25,f.len(),60.0,61.0,&b));
+        f[42..].fill(Some(61.0));
+        let b=Boundaries::new(f.len(),&[],None);
+        assert!(!returning_excursion(&f,25,f.len(),60.0,61.0,&b));
+    }
     #[test]
     fn short_plateaus_require_evidence(){
         let mut f=vec![Some(60.0);20];f.extend([None;5]);f.extend([Some(64.0);4]);f.extend([None;5]);
