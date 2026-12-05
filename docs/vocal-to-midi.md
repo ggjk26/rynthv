@@ -167,3 +167,16 @@ Cache publication follows successful inference and output validation (timed lyri
 The resident worker idle timeout is now adjustable from 30 to 600 seconds (default 300), to allow reuse across longer separation/recognition stages. Each worker expires independently; expired processes are reaped at subsequent stage boundaries. This setting does not extend result-cache size limits or guarantee memory availability. The existing host RAM and GPU placement safeguards still apply.
 
 A valid canonical RMVPE ONNX file is checked by Rust SHA-256 directly, avoiding a separate Python download worker for the usual already-installed case. Mismatches still follow the managed backup/repair rules. Regression tests cover exact input identity, changed lyrics/slicing/evidence, cache validation and cancellation. No measured inference throughput or real-song accuracy is claimed.
+
+
+## Batched Qwen inference and final throughput controls
+
+Sliced Qwen recognition and reference alignment now accept batches of up to four items (default two), preserving absolute slice ownership, silent slices, timestamp validation and reference matching. CPU and unsliced jobs use one item. CUDA free memory below 3 GiB selects one item; a CUDA allocation failure retries only the affected batch at a smaller size, with the original order retained. Other failures remain visible. Batch size one is the conservative compatibility setting. Batching may change numerical decoding behavior; exact parity and accuracy on real songs require testing.
+
+The resident Qwen worker initializes ASR and ForcedAligner independently. Known-text alignment can reuse the aligner without restoring the ASR to GPU, and a subsequent recognition job can lazily reuse both components when the selected installed model identities are unchanged. Changed model identities and device settings still invalidate the worker.
+
+Demucs's single RAM-only stem cache grows from 128 to 384 MiB; larger-than-128 MiB entries require a known OS memory estimate with at least 1 GiB left after the proposed allocation. Unsupported or insufficient-memory systems retain the old limit. No disk cache of user audio is created. Combined stem, lyric and RMVPE result payloads are bounded by 396 MiB, excluding weights, transient buffers and allocator overhead.
+
+The completed conversion panel reports total job duration, per-stage elapsed time and successful cache hits/eligible stage attempts. Qwen/Demucs workers also report sampled process RSS and peak PyTorch allocated/reserved CUDA memory where supported; these are not whole-system RAM or total device VRAM and do not include ONNX allocator usage. Reports are scoped to the current job, not global historical benchmarks.
+
+Tests cover order-preserving batch fallback, independent model component identity, cache size guards and mode-specific result identity. Real CUDA batch parity, throughput and GPU/RAM peaks remain to be measured using actual weights.
