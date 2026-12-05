@@ -29,6 +29,7 @@ impl PreparedAffine {
                 rows,
                 columns,
                 values,
+                ..
             } => DenseMatrix::from_float(*rows, *columns, Arc::clone(values)),
             TensorStorage::QuantizedMatrix {
                 rows,
