@@ -128,7 +128,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         changed |= ui.add(Slider::new(&mut tool.options.gap_ms,0..=40).step_by(10.0).suffix(" ms").text(t("最大音高断续桥接","Maximum F0 gap bridge","最大 F0 欠落補間"))).changed();
         changed |= ui.add(Slider::new(&mut tool.options.confidence,0.5..=0.99).step_by(0.01).text(t("周期性阈值","Periodicity threshold","周期性しきい値"))).changed();
         if changed { tool.result = None; }
-        if ui.add_enabled(tool.audio.is_some() && qwen.pipeline_ready(tool.labels.is_some(),known), Button::new(t("开始识别","Transcribe","解析開始"))).clicked() {
+        if ui.add_enabled(tool.audio.is_some() && qwen.pipeline_can_start(tool.labels.is_some(),known), Button::new(t("开始识别","Transcribe","解析開始"))).clicked() {
             if let Some(path) = tool.audio.clone() {
                 let labels = tool.labels.clone();
                 let options = tool.options;
@@ -152,13 +152,17 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             }
         }
     });
-    if !qwen.pipeline_ready(tool.labels.is_some(),qwen.enabled && tool.labels.is_none() && !tool.known_text.trim().is_empty()) {
-        ui.weak(t("请先配置 Python 并下载已启用的模型，或关闭对应模型。","Configure Python and models first, or disable Qwen for pitch-only mode.","Python とモデルを設定するか、Qwen を無効にしてください。"));
+    let known=qwen.enabled&&tool.labels.is_none()&&!tool.known_text.trim().is_empty();
+    if !qwen.environment_ready(tool.labels.is_some(),known){
+        ui.weak(t("请配置所需 Python 环境、语言及手动管理的后端。","Configure required Python, language and manually managed backend.","必要な Python・言語・手動管理バックエンドを設定。"));
+    }else{
+        let missing=qwen.missing_models(tool.labels.is_some(),known);
+        if !missing.is_empty(){ui.label(format!("{}: {}",if qwen.auto_download{t("开始识别时将自动下载","Will download on transcription","解析開始時に取得")}else{t("需要下载模型","Models required","モデル取得が必要")},missing.join(", ")));}
     }
     if let Some((_, cancel)) = &tool.job {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(if tool.local_job{t("正在局部重新分割…","Resegmenting selected range…","選択範囲を再分割中…")}else{t("正在识别歌词及音高…","Transcribing lyrics and pitch…","歌詞・音高解析中…")});
+            ui.label(if tool.local_job{t("正在局部重新分割…","Resegmenting selected range…","選択範囲を再分割中…")}else{t("正在准备模型、识别歌词及音高…","Preparing models, transcribing lyrics and pitch…","モデル準備・歌詞・音高解析中…")});
             if ui.button(t("取消","Cancel","キャンセル")).clicked() { cancel.store(true,Ordering::Relaxed); }
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));

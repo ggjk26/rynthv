@@ -10,6 +10,7 @@ pub struct Config {
     pub enabled: bool,
     pub python: PathBuf,
     pub root: PathBuf,
+    pub auto_download:bool,
     pub asr: usize,
     pub device: String,
     pub language: String,
@@ -39,37 +40,76 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
+        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), auto_download:true, asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
     }
 }
 impl Config {
-    pub fn model(&self, index: usize) -> Result<PathBuf, String> {
-        let name = MODELS.get(index).ok_or("Unknown Qwen model")?;
-        if !self.overrides[index].as_os_str().is_empty() { return Ok(self.overrides[index].clone()); }
-        let root = if self.root.as_os_str().is_empty() { crate::platform::config_directory()?.join("models").join("vocal-midi") } else { self.root.clone() };
-        Ok(root.join(name))
+    pub fn model_root(&self)->Result<PathBuf,String>{
+        if !self.root.as_os_str().is_empty(){return absolute_path(&self.root);}
+        installation_models()
     }
-    fn model_root(&self) -> Result<PathBuf,String> {
-        if self.root.as_os_str().is_empty() { Ok(crate::platform::config_directory()?.join("models").join("vocal-midi")) } else { Ok(self.root.clone()) }
+    fn roots(&self)->Vec<PathBuf>{
+        let mut roots=Vec::new();
+        let mut add=|p:PathBuf|{if p.is_absolute()&&!roots.contains(&p){roots.push(p);}};
+        if let Ok(p)=self.model_root(){add(p.clone());add(p.join("vocal-midi"));}
+        if let Ok(p)=installation_models(){add(p.clone());add(p.join("vocal-midi"));}
+        if let Ok(p)=crate::platform::config_directory(){add(p.join("models").join("vocal-midi"));}
+        roots
     }
-    pub fn demucs_path(&self) -> Result<PathBuf,String> {
-        if self.demucs_cache.as_os_str().is_empty() { Ok(self.model_root()?.join("demucs-4.1.0")) } else { Ok(self.demucs_cache.clone()) }
+    fn qwen_destination(&self,index:usize)->Result<PathBuf,String>{
+        let name=MODELS.get(index).ok_or("Unknown Qwen model")?;
+        if !self.overrides[index].as_os_str().is_empty(){return absolute_path(&self.overrides[index]);}
+        Ok(self.model_root()?.join(name))
     }
-    pub fn demucs_name(&self) -> &str { if self.demucs_model == "htdemucs_ft" { "htdemucs_ft" } else { "htdemucs" } }
-    pub fn demucs_present(&self) -> bool {
-        self.demucs_path().is_ok_and(|p| {
-            fs::read_to_string(p.join(format!("{}.ready",self.demucs_name()))).is_ok_and(|s| {
-                let snapshot = PathBuf::from(s.trim());
-                snapshot.is_dir() && snapshot.join(format!("{}.yaml",self.demucs_name())).is_file()
-                    && (if self.demucs_name()=="htdemucs_ft" { &["f7e0c4bc","d12395a8","92cfc3b6","04573f0d"][..] } else { &["955717e8"][..] }).iter()
-                        .all(|sig| snapshot.join(format!("{sig}.safetensors")).metadata().is_ok_and(|m| m.is_file() && m.len()>0))
-            })
-        })
+    pub fn model(&self,index:usize)->Result<PathBuf,String>{
+        let target=self.qwen_destination(index)?;
+        if !self.overrides[index].as_os_str().is_empty()||model_files_present(&target){return Ok(target);}
+        let roots=self.roots();
+        for root in &roots{
+            let p=root.join(MODELS[index]);
+            if model_files_present(&p){return Ok(p);}
+        }
+        let repo=format!("models--Qwen--{}",MODELS[index]);
+        for cache in cache_roots(&roots){
+            if let Some(p)=main_snapshot(&cache,&repo).filter(|p|model_files_present(p)){return Ok(p);}
+        }
+        Ok(target)
     }
-    pub fn rmvpe_path(&self) -> Result<PathBuf,String> {
-        if self.rmvpe_model.as_os_str().is_empty() { Ok(self.model_root()?.join("rmvpe").join("rmvpe.onnx")) } else { Ok(self.rmvpe_model.clone()) }
+    pub fn demucs_path(&self)->Result<PathBuf,String>{
+        if !self.demucs_cache.as_os_str().is_empty(){return absolute_path(&self.demucs_cache);}
+        let target=self.model_root()?.join("demucs-4.1.0");
+        if demucs_present_at(&target,self.demucs_name()){return Ok(target);}
+        let roots=self.roots();
+        for root in &roots{
+            for p in [root.join("demucs-4.1.0"),root.join("demucs"),root.clone()]{
+                if demucs_present_at(&p,self.demucs_name()){return Ok(p);}
+            }
+        }
+        for cache in cache_roots(&roots){
+            if cache.file_name().is_some_and(|n|n=="hub"){
+                if let Some(p)=cache.parent().filter(|p|demucs_present_at(p,self.demucs_name())){return Ok(p.to_owned());}
+            }
+        }
+        Ok(target)
     }
-    pub fn rmvpe_present(&self) -> bool { self.rmvpe_path().is_ok_and(|p| p.metadata().is_ok_and(|m|m.is_file() && m.len()>0)) }
+    pub fn demucs_name(&self)->&str{if self.demucs_model=="htdemucs_ft"{"htdemucs_ft"}else{"htdemucs"}}
+    pub fn demucs_present(&self)->bool{self.demucs_path().is_ok_and(|p|demucs_present_at(&p,self.demucs_name()))}
+    pub fn rmvpe_path(&self)->Result<PathBuf,String>{
+        if !self.rmvpe_model.as_os_str().is_empty(){return absolute_path(&self.rmvpe_model);}
+        let target=self.model_root()?.join("rmvpe").join("rmvpe.onnx");
+        if nonempty_file(&target){return Ok(target);}
+        let roots=self.roots();
+        for root in &roots{
+            for p in [root.join("rmvpe").join("rmvpe.onnx"),root.join("rmvpe.onnx")]{
+                if nonempty_file(&p){return Ok(p);}
+            }
+        }
+        for cache in cache_roots(&roots){
+            if let Some(p)=main_snapshot(&cache,"models--lj1995--VoiceConversionWebUI").map(|p|p.join("rmvpe.onnx")).filter(|p|nonempty_file(p)){return Ok(p);}
+        }
+        Ok(target)
+    }
+    pub fn rmvpe_present(&self)->bool{self.rmvpe_path().is_ok_and(|p|nonempty_file(&p))}
     pub fn rosvot_path(&self) -> Result<PathBuf,String> {
         if self.rosvot_root.as_os_str().is_empty() { Ok(self.model_root()?.join("ROSVOT")) } else { Ok(self.rosvot_root.clone()) }
     }
@@ -84,6 +124,33 @@ impl Config {
     pub fn tifa_config(&self)->Self{let mut c=self.clone();c.python=self.tifa_python.clone();c}
     pub fn tifa_present(&self)->bool{self.tifa_config().python_path().is_ok()&&self.tifa_root.is_absolute()&&self.tifa_root.join("inference/TiFA/aligner.py").is_file()&&self.tifa_model.is_absolute()&&["config.json","vocabulary.json","spectrogram.onnx","prepare.onnx","score.onnx","select.onnx","model.onnx"].iter().all(|x|self.tifa_model.join(x).metadata().is_ok_and(|m|m.is_file()&&m.len()>0))}
     pub fn uses_sliced_reference(&self)->bool{!self.uses_tifa()&&self.sliced_reference&&self.language=="English"&&matches!(self.slice_mode.as_str(),"smart"|"energy")}
+    fn required_qwen(&self,external_labels:bool,known_text:bool)->Vec<usize>{
+        if external_labels||!self.enabled{return vec![];}
+        if self.uses_tifa(){return vec![self.selected()];}
+        if known_text&&!self.uses_sliced_reference(){vec![2]}else{vec![self.selected(),2]}
+    }
+    pub fn environment_ready(&self,external_labels:bool,known_text:bool)->bool{
+        if known_text&&!external_labels&&(!self.enabled||self.language=="auto"){return false;}
+        if self.enabled&&!external_labels&&self.uses_tifa()&&
+            (!self.tifa_present()||!matches!(self.language.as_str(),"English"|"Chinese"|"Japanese")
+                ||!matches!(self.tifa_device.as_str(),"cpu"|"dml"|"cuda")||(known_text&&self.language!="English")){return false;}
+        if self.rosvot&&!self.rosvot_present(){return false;}
+        let needs_python=!self.required_qwen(external_labels,known_text).is_empty()
+            ||self.separation||self.mixed_vocals||(self.rmvpe&&!self.rosvot);
+        !needs_python||self.python_path().is_ok()
+    }
+    pub fn missing_models(&self,external_labels:bool,known_text:bool)->Vec<String>{
+        let mut missing=Vec::new();
+        for i in self.required_qwen(external_labels,known_text){
+            if !self.model(i).is_ok_and(|p|model_files_present(&p)){missing.push(MODELS[i].into());}
+        }
+        if self.separation&&!self.demucs_present(){missing.push(format!("Demucs / {}",self.demucs_name()));}
+        if self.rmvpe&&!self.rosvot&&!self.rmvpe_present(){missing.push("RMVPE ONNX".into());}
+        missing
+    }
+    pub fn pipeline_can_start(&self,external_labels:bool,known_text:bool)->bool{
+        self.environment_ready(external_labels,known_text)&&(self.auto_download||self.pipeline_ready(external_labels,known_text))
+    }
     pub fn pipeline_ready(&self, external_labels: bool, known_text: bool) -> bool {
         (if external_labels||!self.enabled{!known_text||external_labels}else if self.uses_tifa(){self.ready()&&(!known_text||self.language=="English")}else{
             (!known_text || (self.python_path().is_ok() && self.language != "auto" && self.model(2).is_ok_and(|p| model_files_present(&p)) && (!self.uses_sliced_reference() || self.ready())))
@@ -106,22 +173,62 @@ impl Config {
     }
 }
 
+fn installation_models()->Result<PathBuf,String>{
+    let exe=std::env::current_exe().map_err(|e|format!("Cannot locate RynthV executable: {e}"))?;
+    Ok(exe.parent().ok_or("RynthV executable has no parent directory")?.join("models"))
+}
+fn absolute_path(path:&Path)->Result<PathBuf,String>{
+    if !path.is_absolute(){return Err("Model path must be absolute".into());}
+    Ok(path.to_owned())
+}
+fn nonempty_file(path:&Path)->bool{path.metadata().is_ok_and(|m|m.is_file()&&m.len()>0)}
+fn cache_roots(roots:&[PathBuf])->Vec<PathBuf>{
+    let mut out=Vec::new();
+    let mut add=|p:PathBuf|{if p.is_absolute()&&!out.contains(&p){out.push(p);}};
+    for r in roots{add(r.clone());add(r.join("hub"));}
+    for key in ["HF_HUB_CACHE","HUGGINGFACE_HUB_CACHE"]{
+        if let Some(p)=std::env::var_os(key){add(PathBuf::from(p));}
+    }
+    if let Some(p)=std::env::var_os("HF_HOME"){add(PathBuf::from(p).join("hub"));}
+    if let Some(p)=std::env::var_os("XDG_CACHE_HOME"){add(PathBuf::from(p).join("huggingface").join("hub"));}
+    for key in ["HOME","USERPROFILE"]{
+        if let Some(p)=std::env::var_os(key){add(PathBuf::from(p).join(".cache").join("huggingface").join("hub"));}
+    }
+    out
+}
+fn main_snapshot(cache:&Path,repo:&str)->Option<PathBuf>{
+    let root=cache.join(repo);
+    let mut data=String::new();
+    fs::File::open(root.join("refs/main")).ok()?.take(128).read_to_string(&mut data).ok()?;
+    let hash=data.trim();
+    if hash.len()!=40||!hash.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
+    let snapshot=root.join("snapshots").join(hash);
+    snapshot.is_dir().then_some(snapshot)
+}
+fn demucs_present_at(root:&Path,name:&str)->bool{
+    let repo=if name=="htdemucs_ft"{"models--adefossez--HTDemucs-ft"}else{"models--adefossez--HTDemucs"};
+    main_snapshot(&root.join("hub"),repo).is_some_and(|snapshot|
+        snapshot.join(format!("{name}.yaml")).is_file()
+        &&(if name=="htdemucs_ft"{&["f7e0c4bc","d12395a8","92cfc3b6","04573f0d"][..]}else{&["955717e8"][..]})
+            .iter().all(|sig|nonempty_file(&snapshot.join(format!("{sig}.safetensors")))))
+}
+
 // Presence check, not an integrity or successful inference guarantee.
 pub fn model_files_present(path: &Path) -> bool {
     if !path.join("config.json").is_file() { return false; }
-    if path.join("model.safetensors").metadata().is_ok_and(|m| m.len() > 0) { return true; }
+    if nonempty_file(&path.join("model.safetensors")) { return true; }
     let Ok(index) = fs::read(path.join("model.safetensors.index.json")) else { return false; };
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&index) else { return false; };
     let Some(weights) = value.get("weight_map").and_then(|v| v.as_object()) else { return false; };
     !weights.is_empty() && weights.values().all(|v| v.as_str().is_some_and(|name| {
         let name = Path::new(name);
         name.components().count() == 1 && name.extension().is_some_and(|e| e == "safetensors")
-            && path.join(name).metadata().is_ok_and(|m| m.len() > 0)
+            && nonempty_file(&path.join(name))
     }))
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Action { TifaProbe, Probe, Install, Download(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, InstallRmvpe, DownloadRmvpe, RosvotSource, RosvotWeights, RosvotHelper, RosvotProbe }
+pub enum Action { PrepareEnabled, TifaProbe, Probe, Install, Download(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, InstallRmvpe, DownloadRmvpe, RosvotSource, RosvotWeights, RosvotHelper, RosvotProbe }
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -178,13 +285,16 @@ fn run(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duratio
 
 pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<String,String> {
     let download = |index: usize| -> Result<String,String> {
-        let path = config.model(index)?;
+        let found=config.model(index)?;
+        if model_files_present(&found){return Ok(format!("Model present: {}",found.display()));}
+        let path=config.qwen_destination(index)?;
         let name = MODELS.get(index).ok_or("Unknown model")?;
         let message = run(config, &[arg("download"),arg(name),path.as_os_str().to_owned()],cancel,Duration::from_secs(7200))?;
         if !model_files_present(&path) { return Err("Download ended but model weights/config are incomplete".into()); }
         Ok(message)
     };
     match action {
+        Action::PrepareEnabled=>prepare_models(config,false,false,cancel),
         Action::TifaProbe => run(&config.tifa_config(),&[arg("tifa_probe"),config.tifa_root.as_os_str().to_owned(),config.tifa_model.as_os_str().to_owned(),arg(&config.tifa_device)],cancel,Duration::from_secs(600)),
         Action::Probe => run(config,&[arg("probe"),arg(&config.device)],cancel,Duration::from_secs(120)),
         Action::Install => run(config,&[arg("install")],cancel,Duration::from_secs(1800)),
@@ -202,8 +312,32 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
     }
 }
 
+pub fn prepare_models(config:&Config,external_labels:bool,known_text:bool,cancel:&AtomicBool)->Result<String,String>{
+    if !config.environment_ready(external_labels,known_text){return Err("Configure the selected Python environment/language and any manually managed backend first.".into());}
+    let mut messages=Vec::new();
+    let check=||if cancel.load(Ordering::Relaxed){Err("Cancelled".to_owned())}else{Ok(())};
+    for i in config.required_qwen(external_labels,known_text){
+        check()?;
+        if !config.model(i).is_ok_and(|p|model_files_present(&p)){messages.push(manage(config,Action::Download(i),cancel)?);}
+    }
+    check()?;
+    if config.separation&&!config.demucs_present(){
+        messages.push(manage(config,Action::DownloadDemucs,cancel)?);
+        if !config.demucs_present(){return Err("Demucs download finished but its cache is incomplete".into());}
+    }
+    check()?;
+    if config.rmvpe&&!config.rosvot&&!config.rmvpe_present(){
+        messages.push(manage(config,Action::DownloadRmvpe,cancel)?);
+        if !config.rmvpe_present(){return Err("RMVPE download finished but the ONNX file is missing".into());}
+    }
+    check()?;
+    if !config.pipeline_ready(external_labels,known_text){return Err("Required models are still incomplete; check the configured paths".into());}
+    if messages.is_empty(){Ok("All required models are present; no downloads needed.".into())}else{Ok(messages.join("\n"))}
+}
+
 pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, known_text: Option<&str>, options: super::Options, cancel: &AtomicBool) -> Result<super::VocalTranscription,String> {
-    if !config.pipeline_ready(external_labels.is_some(),known_text.is_some()) { return Err("Configure and download the enabled models first.".into()); }
+    if !config.pipeline_can_start(external_labels.is_some(),known_text.is_some()) { return Err("Configure the required environment/models first.".into()); }
+    if !path.is_file(){return Err("Input audio file is missing".into());}
     let mut grid=external_labels.filter(|p|super::textgrid::is_textgrid(p)).map(super::textgrid::load).transpose()?;
     let scratch = Scratch::new()?;
     let normalized=scratch.0.join("textgrid-labels.json");
@@ -214,6 +348,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         Some(normalized.as_path())
     }else{external_labels};
     if let Some(path) = external_labels { super::read_labels(path)?; }
+    if config.auto_download{prepare_models(config,external_labels.is_some(),known_text.is_some(),cancel)?;}
     if !config.separation && !config.rmvpe && !config.rosvot && !config.mixed_vocals && (!config.enabled || external_labels.is_some()) {
         let mut result=super::transcribe(path,external_labels,options,cancel)?;
         result.set_language(&config.language);
@@ -343,6 +478,41 @@ mod tests {
         assert!(!model_files_present(&scratch.0));
         fs::write(scratch.0.join("two.safetensors"),"x").unwrap();
         assert!(model_files_present(&scratch.0));
+    }
+    #[test]
+    fn local_model_discovery_and_requirements(){
+        let scratch=Scratch::new().unwrap();
+        let root=scratch.0.join("models");
+        let mut c=Config{root:root.clone(),enabled:true,language:"English".into(),..Config::default()};
+        assert_eq!(c.qwen_destination(0).unwrap(),root.join(MODELS[0]));
+        let local=root.join("vocal-midi").join(MODELS[0]);
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("config.json"),"{}").unwrap();
+        fs::write(local.join("model.safetensors"),"x").unwrap();
+        assert_eq!(c.model(0).unwrap(),local);
+        let repo=root.join("hub").join("models--Qwen--Qwen3-ForcedAligner-0.6B");
+        let hash="0123456789abcdef0123456789abcdef01234567";
+        let snapshot=repo.join("snapshots").join(hash);
+        fs::create_dir_all(&snapshot).unwrap();fs::create_dir_all(repo.join("refs")).unwrap();
+        fs::write(repo.join("refs/main"),hash).unwrap();
+        fs::write(snapshot.join("config.json"),"{}").unwrap();
+        fs::write(snapshot.join("model.safetensors"),"x").unwrap();
+        assert_eq!(main_snapshot(&root.join("hub"),"models--Qwen--Qwen3-ForcedAligner-0.6B"),Some(snapshot));
+        fs::write(repo.join("refs/main"),"../../outside").unwrap();
+        assert!(main_snapshot(&root.join("hub"),"models--Qwen--Qwen3-ForcedAligner-0.6B").is_none());
+        fs::write(root.join("rmvpe.onnx"),"x").unwrap();
+        assert_eq!(c.rmvpe_path().unwrap(),root.join("rmvpe.onnx"));
+        c.overrides[0]=root.join("manual");
+        assert_eq!(c.model(0).unwrap(),root.join("manual"));
+        assert!(c.auto_download);
+        assert_eq!(c.required_qwen(false,false),vec![0,2]);
+        assert_eq!(c.required_qwen(false,true),vec![2]);
+        assert!(c.required_qwen(true,false).is_empty());
+        c.sliced_reference=true;c.slice_mode="smart".into();
+        assert_eq!(c.required_qwen(false,true),vec![0,2]);
+        c.aligner="tifa".into();
+        assert_eq!(c.required_qwen(false,false),vec![0]);
+        assert_eq!(Config::default().model_root().unwrap(),std::env::current_exe().unwrap().parent().unwrap().join("models"));
     }
     #[test]
     fn config_defaults_to_high_quality_and_requires_explicit_enable() {

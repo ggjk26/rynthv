@@ -40,6 +40,7 @@ def install():
     probe("auto")
 
 def download(name, destination):
+    os.environ["HF_HUB_OFFLINE"] = "0"
     from huggingface_hub import snapshot_download
     if name not in (*ASR, ALIGNER):
         raise ValueError("Unsupported model")
@@ -269,7 +270,7 @@ def separate(root, name, audio, output, device):
 
 def download_rmvpe(path):
     import hashlib
-    import shutil
+    os.environ["HF_HUB_OFFLINE"] = "0"
     from huggingface_hub import hf_hub_download
     expected = "5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd"
     dest = pathlib.Path(path)
@@ -286,17 +287,14 @@ def download_rmvpe(path):
     # Do not overwrite arbitrary user-selected models on mismatch.
     if dest.exists():
         raise RuntimeError("Existing RMVPE file does not match the canonical checksum; choose a fresh path or remove it manually.")
-    source = pathlib.Path(hf_hub_download(repo_id="lj1995/VoiceConversionWebUI", filename="rmvpe.onnx"))
+    staging = dest.parent / ".download"
+    source = pathlib.Path(hf_hub_download(repo_id="lj1995/VoiceConversionWebUI", filename="rmvpe.onnx", local_dir=str(staging)))
     if digest(source) != expected:
+        source.unlink(missing_ok=True)
         raise RuntimeError("RMVPE download SHA-256 mismatch")
-    temporary = dest.with_name(dest.name + ".partial")
-    try:
-        shutil.copyfile(source, temporary)
-        if digest(temporary) != expected:
-            raise RuntimeError("RMVPE copy SHA-256 mismatch")
-        os.replace(temporary, dest)
-    finally:
-        temporary.unlink(missing_ok=True)
+    if dest.exists():
+        raise RuntimeError("RMVPE destination appeared during download; refusing to overwrite")
+    os.replace(source, dest)
     print("RMVPE verified:", dest)
 
 def center_focus(samples, rate, strength=0.65):

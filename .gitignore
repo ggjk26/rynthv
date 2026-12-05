@@ -4,3 +4,6 @@
 *.tmp
 # User-provided third-party model weights must not be committed.
 *.dnni
+
+# Local downloaded vocal transcription models
+/models/

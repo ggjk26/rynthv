@@ -129,7 +129,10 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
             }
             if ui.button(t("默认","Default","既定")).clicked() { config.root = PathBuf::new(); }
         });
-        if let Ok(p) = config.model(0) { if let Some(root) = p.parent() { ui.label(root.display().to_string()); } }
+        if let Ok(root)=config.model_root(){ui.label(root.display().to_string());}
+        ui.checkbox(&mut config.auto_download,t("识别时自动下载缺失模型（推荐）","Automatically download missing models on transcription","解析時に不足モデルを自動取得"));
+        ui.weak(t("优先使用指定路径、程序根目录 models、旧版缓存及 Hugging Face 缓存；仅在开始识别时下载所需模型。","Use explicit paths, installation models folder, legacy and Hugging Face caches first. Missing required models download when transcription starts.","指定パス、インストール先 models、旧キャッシュ、Hugging Face キャッシュを優先。解析開始時に不足モデルを取得。"));
+        if ui.add_enabled(python_ok,Button::new(t("检查并下载已启用模型","Find and download enabled models","有効モデルを検索・取得"))).clicked(){manager.start(config,Action::PrepareEnabled,ui.ctx());}
         ui.weak(t("模型需要数 GB 磁盘空间；文件存在不代表已通过推理验证。","Models require several GB of disk space. File presence is not an inference test.","数 GB の空き容量が必要です。ファイルの存在は推論の検証を意味しません。"));
         ui.group(|ui| {
             ui.strong("Demucs 4.1.0");
