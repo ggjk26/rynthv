@@ -67,6 +67,7 @@ pub struct Config {
     pub python: PathBuf,
     pub root: PathBuf,
     pub auto_download:bool,
+    pub reuse_models:bool,
     pub asr: usize,
     pub device: String,
     pub language: String,
@@ -96,7 +97,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), auto_download:true, asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
+        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), auto_download:true, reuse_models:true, asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
     }
 }
 impl Config {
@@ -353,7 +354,7 @@ fn verify_required(config:&Config,external_labels:bool,known_text:bool,cancel:&A
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Action { PrepareEnabled, TifaProbe, Probe, Install, Download(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, InstallRmvpe, DownloadRmvpe, RosvotSource, RosvotWeights, RosvotHelper, RosvotProbe }
+pub enum Action { ReleaseResident, PrepareEnabled, TifaProbe, Probe, Install, Download(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, InstallRmvpe, DownloadRmvpe, RosvotSource, RosvotWeights, RosvotHelper, RosvotProbe }
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -366,7 +367,23 @@ impl Scratch {
 impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
 fn arg(s: &str) -> OsString { s.into() }
+#[path="resident.rs"]
+mod resident;
+
 fn run(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duration) -> Result<String,String> {
+    resident::run(config,args,cancel,timeout)
+}
+
+fn write_worker_scripts(scratch:&Scratch)->Result<PathBuf,String>{
+    let script=scratch.0.join("qwen.py");
+    fs::write(&script,include_bytes!("qwen.py")).map_err(|e|e.to_string())?;
+    fs::write(scratch.0.join("slicing.py"),include_bytes!("slicing.py")).map_err(|e|e.to_string())?;
+    fs::write(scratch.0.join("lyrics_match.py"),include_bytes!("lyrics_match.py")).map_err(|e|e.to_string())?;
+    fs::write(scratch.0.join("tifa_bridge.py"),include_bytes!("tifa_bridge.py")).map_err(|e|e.to_string())?;
+    Ok(script)
+}
+
+fn run_once(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duration) -> Result<String,String> {
     if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
     let python = config.python_path()?;
     let scratch = Scratch::new()?;
@@ -376,11 +393,7 @@ fn run(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duratio
     let mut cmd = Command::new(python);
     // Windows CreateProcess limits the command line to 32767 UTF-16
     // characters. The embedded worker already exceeds that size.
-    let script=scratch.0.join("qwen.py");
-    fs::write(&script,include_bytes!("qwen.py")).map_err(|e|e.to_string())?;
-    fs::write(scratch.0.join("slicing.py"),include_bytes!("slicing.py")).map_err(|e|e.to_string())?;
-    fs::write(scratch.0.join("lyrics_match.py"),include_bytes!("lyrics_match.py")).map_err(|e|e.to_string())?;
-    fs::write(scratch.0.join("tifa_bridge.py"),include_bytes!("tifa_bridge.py")).map_err(|e|e.to_string())?;
+    let script=write_worker_scripts(&scratch)?;
     cmd.arg("-u").arg(&script).args(args)
         .env("PYTHONIOENCODING","utf-8").env_remove("PYTHONPATH").env_remove("PYTHONHOME")
         .stdin(Stdio::null()).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
@@ -442,7 +455,7 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
     let config=if config.python.as_os_str().is_empty(){
         let required=match action{
             Action::PrepareEnabled=>return prepare_models(config,false,false,cancel),
-            Action::TifaProbe|Action::RosvotSource|Action::RosvotWeights|Action::RosvotHelper|Action::RosvotProbe=>None,
+            Action::ReleaseResident|Action::TifaProbe|Action::RosvotSource|Action::RosvotWeights|Action::RosvotHelper|Action::RosvotProbe=>None,
             Action::Probe=>Some("qwen"),
             Action::Install|Action::InstallDemucs=>Some("torch"),
             Action::Download(_)|Action::DownloadPair|Action::DownloadRmvpe=>Some("huggingface_hub"),
@@ -489,6 +502,7 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
         Ok(message)
     };
     match action {
+        Action::ReleaseResident=>resident::release(cancel),
         Action::PrepareEnabled=>prepare_models(config,false,false,cancel),
         Action::TifaProbe => run(&config.tifa_config(),&[arg("tifa_probe"),config.tifa_root.as_os_str().to_owned(),config.tifa_model.as_os_str().to_owned(),arg(&config.tifa_device)],cancel,Duration::from_secs(600)),
         Action::Probe => run(config,&[arg("probe"),arg(&config.device)],cancel,Duration::from_secs(120)),

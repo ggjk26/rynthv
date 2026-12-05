@@ -9,6 +9,189 @@ import unicodedata
 ASR = ("Qwen3-ASR-1.7B", "Qwen3-ASR-0.6B")
 ALIGNER = "Qwen3-ForcedAligner-0.6B"
 
+# A resident process owns exactly one model bundle. The parent never
+# sends overlapping jobs; only local inference actions enter this protocol.
+_RESIDENT = False
+_MODEL_SLOT = None
+
+def model_modules(kind, model):
+    if kind == "demucs":
+        return [model.model]
+    if kind == "align_text":
+        return [model.model]
+    if kind == "transcribe":
+        return [model.model, model.forced_aligner.model]
+    raise ValueError("Unsupported resident model kind")
+
+def movable_modules(modules):
+    # Reject accelerate/offload hooks, quantized models and multi-device
+    # dispatch. Parking must not change their placement contracts.
+    for module in modules:
+        if getattr(module, "is_quantized", False) or getattr(module, "is_loaded_in_4bit", False) or getattr(module, "is_loaded_in_8bit", False):
+            return False
+        placement = getattr(module, "hf_device_map", None)
+        if placement and len({str(v) for v in placement.values()}) != 1:
+            return False
+        if any(getattr(child, "_hf_hook", None) is not None for child in module.modules()):
+            return False
+    return True
+
+def move_modules(modules, target):
+    import torch
+    expected = torch.device(target)
+    for module in modules:
+        module.to(expected)
+        for tensor in (*module.parameters(), *module.buffers()):
+            if tensor.device.type != expected.type or (expected.index is not None and tensor.device.index != expected.index):
+                raise RuntimeError("Resident model has unexpected tensor placement")
+
+class ResidentRestoreError(RuntimeError):
+    """A parked model failed before any inference was performed."""
+
+def load_model(kind, key, target, factory):
+    global _MODEL_SLOT
+    if not _RESIDENT:
+        return factory()
+    key = (kind, tuple(key), target)
+    if _MODEL_SLOT is not None:
+        previous, model, parked = _MODEL_SLOT
+        if previous != key:
+            # Rust is expected to restart on every key change. Refuse an
+            # accidental cross-model request rather than retaining two copies.
+            raise RuntimeError("Resident model identity changed")
+        if parked:
+            # Demucs apply_model owns per-submodel placement. Moving the
+            # complete HTDemucs-ft bag to CUDA would raise peak VRAM.
+            if kind != "demucs":
+                try:
+                    move_modules(model_modules(kind, model), target)
+                except Exception as error:
+                    raise ResidentRestoreError("Cannot restore parked model") from error
+            _MODEL_SLOT = (key, model, False)
+        print("Resident model reused:", kind, flush=True)
+        return model
+    print("Loading model:", kind, flush=True)
+    model = factory()
+    _MODEL_SLOT = (key, model, False)
+    return model
+
+def host_available_bytes():
+    """Return conservative host-memory availability without a new dependency."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                            ("total_phys", ctypes.c_uint64), ("avail_phys", ctypes.c_uint64),
+                            ("total_page", ctypes.c_uint64), ("avail_page", ctypes.c_uint64),
+                            ("total_virtual", ctypes.c_uint64), ("avail_virtual", ctypes.c_uint64),
+                            ("avail_extended", ctypes.c_uint64)]
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return min(status.avail_phys, status.avail_page)
+        elif sys.platform.startswith("linux"):
+            with open("/proc/meminfo", encoding="ascii") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1])*1024
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+def park_model():
+    """Return whether the worker can safely accept another request."""
+    global _MODEL_SLOT
+    if _MODEL_SLOT is None:
+        return False
+    key, model, parked = _MODEL_SLOT
+    available = host_available_bytes()
+    reserve = 1024**3
+    if available is None or available < reserve:
+        print("Host memory availability insufficient or unknown; releasing worker", flush=True)
+        return False
+    if key[2] == "cpu":
+        return True
+    import gc
+    import torch
+    try:
+        modules = model_modules(key[0], model)
+        required = sum(t.numel()*t.element_size() for module in modules
+                       for t in (*module.parameters(), *module.buffers()) if t.device.type != "cpu")
+        if available < required + reserve:
+            print("Insufficient host memory to park model; releasing worker", flush=True)
+            return False
+        if not movable_modules(modules):
+            print("Model uses non-movable device dispatch; releasing worker", flush=True)
+            return False
+        move_modules(modules, "cpu")
+        _MODEL_SLOT = (key, model, True)
+        gc.collect()
+        torch.cuda.empty_cache()
+        if torch.cuda.memory_allocated() > 128*1024**2:
+            print("CUDA tensors still allocated after parking; releasing worker", flush=True)
+            return False
+        print("Model parked in host memory:", key[0], flush=True)
+        return True
+    except Exception as error:
+        # The inference result is already written; do not throw it away
+        # because an optional post-job optimization was unsupported.
+        print("Model parking unavailable; releasing worker:", error, flush=True)
+        return False
+
+def resident_loop(directory, idle_seconds=120):
+    import queue
+    import threading
+    import traceback
+    global _RESIDENT
+    _RESIDENT = True
+    directory = pathlib.Path(directory)
+    commands = queue.Queue(maxsize=1)
+    def read_commands():
+        while True:
+            line = sys.stdin.buffer.readline(131073)
+            if not line:
+                # Parent exited, including during a running inference.
+                os._exit(0)
+            if len(line)>131072 or not line.endswith(b"\n"):
+                os._exit(2)
+            commands.put(line)
+    threading.Thread(target=read_commands, daemon=True).start()
+    allowed = {"transcribe": transcribe, "align_text": align_text, "separate": separate}
+    while True:
+        try:
+            line = commands.get(timeout=idle_seconds)
+        except queue.Empty:
+            # Avoid interpreter shutdown while the daemon owns stdin's lock.
+            os._exit(0)
+        request = json.loads(line)
+        ident = request["id"]
+        args = request["args"]
+        if not isinstance(ident,str) or len(ident)!=36 or not isinstance(args,list) or not args or any(not isinstance(x,str) for x in args):
+            raise ValueError("Invalid resident request")
+        if args[0] not in allowed:
+            raise ValueError("Unsupported resident action")
+        success = False
+        reusable = False
+        retry_cold = False
+        try:
+            allowed[args[0]](*args[1:])
+            success = True
+            reusable = park_model()
+        except ResidentRestoreError:
+            retry_cold = True
+            traceback.print_exc()
+        except Exception:
+            traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        # Atomic completion file; stdout/stderr are exclusively diagnostics.
+        temp = directory / "result.tmp"
+        temp.write_text(json.dumps({"id":ident,"success":success,"reusable":reusable,"retry_cold":retry_cold}), encoding="utf-8")
+        os.replace(temp, directory / "result.json")
+        if not reusable:
+            os._exit(0)
+
 def check_python():
     if not (3, 10) <= sys.version_info[:2] <= (3, 13):
         raise RuntimeError("Use a dedicated Python 3.10–3.13 environment (3.12 recommended).")
@@ -197,12 +380,12 @@ def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", 
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     from qwen_asr import Qwen3ASRModel
     torch, target, dtype = device_info(device)
-    model = Qwen3ASRModel.from_pretrained(
+    model = load_model("transcribe", (asr, aligner, str(dtype)), target, lambda: Qwen3ASRModel.from_pretrained(
         asr, dtype=dtype, device_map=target,
         max_inference_batch_size=1, max_new_tokens=512,
         forced_aligner=aligner,
         forced_aligner_kwargs=dict(dtype=dtype, device_map=target),
-    )
+    ))
     selected_language=None if language=="auto" else language
     if reference_path and (language!="English" or slice_mode=="off"):
         raise ValueError("Sliced reference alignment requires English and enabled slicing")
@@ -319,7 +502,8 @@ def align_text(aligner, audio, transcript, output, device, language):
     if not text:
         raise ValueError("Empty lyrics")
     torch, target, dtype = device_info(device)
-    model = Qwen3ForcedAligner.from_pretrained(aligner, dtype=dtype, device_map=target)
+    model = load_model("align_text", (aligner, str(dtype)), target,
+                       lambda: Qwen3ForcedAligner.from_pretrained(aligner, dtype=dtype, device_map=target))
     with torch.inference_mode():
         result = model.align(audio=audio, text=text, language=language)[0]
     labels = intervals(result)
@@ -376,8 +560,9 @@ def separate(root, name, audio, output, device):
     import torch
     from demucs.api import Separator
     _, target, _ = device_info(device)
-    separator = Separator(model="hf://" + DEMUCS_REPOS[name], device=target,
-                          segment=6, shifts=1, overlap=0.25, progress=True)
+    separator = load_model("demucs", (str(pathlib.Path(root).resolve()), name), target,
+                           lambda: Separator(model="hf://" + DEMUCS_REPOS[name], device=target,
+                                             segment=6, shifts=1, overlap=0.25, progress=True))
     # RynthV supplies decoded WAV, preserving the input timeline.
     samples, rate = sf.read(audio, dtype="float32", always_2d=True)
     original, sources = separator.separate_tensor(torch.from_numpy(samples.T.copy()), rate)
@@ -1128,7 +1313,9 @@ def main():
     action, *args = sys.argv[1:]
     if action not in ("rosvot", "rosvot_probe", "rosvot_setup", "rosvot_install_helper"):
         check_python()
-    if action == "probe_runtime":
+    if action == "resident":
+        resident_loop(*args)
+    elif action == "probe_runtime":
         probe_runtime(*args)
     elif action == "probe":
         probe(*args)
