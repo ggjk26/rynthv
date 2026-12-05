@@ -132,6 +132,7 @@ fn prepare_embedding(tree: &PreparedTree, index: usize) -> Result<Embedding> {
             rows,
             columns,
             values,
+            ..
         } => DenseMatrix::from_float(*rows, *columns, Arc::clone(values)),
         TensorStorage::QuantizedMatrix {
             rows,

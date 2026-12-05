@@ -240,22 +240,59 @@ impl VoiceCatalog {
                 .cmp(&right.display_name)
                 .then_with(|| left.database_id.cmp(&right.database_id))
                 .then_with(|| right.revision.cmp(&left.revision))
+                .then_with(|| revision_suffix(right.version_label.as_deref(),right.revision)
+                    .cmp(&revision_suffix(left.version_label.as_deref(),left.revision)))
+                .then_with(|| left.directory.cmp(&right.directory))
         });
         Ok(catalog)
     }
 }
 
 
+// Inspired by aosumi-rena/rynthv's VoiceRevision ordering. Keep the
+// persisted numeric selection key unchanged: conflicting revisions must
+// still be reported as ambiguous rather than silently rebound.
+fn revision_suffix(label:Option<&str>,revision:u32)->(u8,u32){
+    let Some(label)=label else{return (3,0);};
+    let prefix=label.bytes().take_while(u8::is_ascii_digit).count();
+    if label[..prefix].parse::<u32>().ok()!=Some(revision){return (0,0);}
+    let tail=&label[prefix..];
+    if tail.is_empty(){return (3,0);}
+    let Some(kind)=tail.as_bytes().first().copied()else{return (0,0);};
+    let rank=match kind{b'a'=>1,b'b'=>2,b'.'=>4,_=>return (0,0)};
+    let build=&tail[1..];
+    if build.is_empty()||!build.bytes().all(|b|b.is_ascii_digit())||
+        (build.len()>1&&build.starts_with('0')){return (0,0);}
+    build.parse::<u32>().map(|n|(rank,n)).unwrap_or((0,0))
+}
+
+// Adapt the upstream embedded PNG size guard to existing external artwork.
+// A header check is not a full PNG decoder; egui still validates the image.
+fn valid_png_header(header:&[u8])->bool{
+    if header.len()<24||!header.starts_with(b"\x89PNG\r\n\x1a\n")
+        ||header[8..12]!=13u32.to_be_bytes()||&header[12..16]!=b"IHDR"{return false;}
+    let width=u32::from_be_bytes(header[16..20].try_into().unwrap());
+    let height=u32::from_be_bytes(header[20..24].try_into().unwrap());
+    width>0&&height>0&&width<=8192&&height<=16384&&u64::from(width)*u64::from(height)<=32_000_000
+}
+fn valid_artwork(path:&Path)->bool{
+    use std::io::Read;
+    let Ok(meta)=fs::metadata(path)else{return false;};
+    if !meta.is_file()||meta.len()<33||meta.len()>64*1024*1024{return false;}
+    let Ok(mut file)=fs::File::open(path)else{return false;};
+    let mut header=[0u8;24];
+    file.read_exact(&mut header).is_ok()&&valid_png_header(&header)
+}
 fn find_artwork(directory: &Path, name: &str) -> Option<PathBuf> {
     let exact = directory.join(name);
-    let path = if exact.is_file() {
+    let path = if valid_artwork(&exact) {
         exact
     } else {
         fs::read_dir(directory)
             .ok()?
             .take(512)
             .flatten()
-            .find(|entry| entry.file_name().eq_ignore_ascii_case(name) && entry.path().is_file())?
+            .find(|entry| entry.file_name().eq_ignore_ascii_case(name) && valid_artwork(&entry.path()))?
             .path()
     };
     std::path::absolute(path).ok()
@@ -280,5 +317,41 @@ fn entry_nofs(
         flat::entry(path, models, flat_timing)
     } else {
         nofs::entry(path)
+    }
+}
+
+#[cfg(test)]
+mod revision_order_tests{
+    use super::*;
+    #[test]
+    fn png_header_checks_dimensions_and_ihdr(){
+        let header=|w:u32,h:u32|{
+            let mut bytes=b"\x89PNG\r\n\x1a\n".to_vec();
+            bytes.extend(13u32.to_be_bytes());
+            bytes.extend(b"IHDR");
+            bytes.extend(w.to_be_bytes());
+            bytes.extend(h.to_be_bytes());
+            bytes
+        };
+        assert!(valid_png_header(&header(512,1024)));
+        assert!(!valid_png_header(&header(0,1024)));
+        assert!(!valid_png_header(&header(8192,8192)));
+        assert!(!valid_png_header(&header(8193,1)));
+        assert!(!valid_png_header(&header(1,16385)));
+        let mut wrong=header(32,32);
+        wrong[12]=b'X';
+        assert!(!valid_png_header(&wrong));
+        assert!(!valid_png_header(&header(32,32)[..23]));
+    }
+    #[test]
+    fn same_numeric_revision_sorts_alpha_beta_release_and_update(){
+        let labels=["106a1","106b1","106b9","106b10","106","106.1"];
+        let keys=labels.map(|s|revision_suffix(Some(s),106));
+        assert!(keys.windows(2).all(|p|p[0]<p[1]));
+        assert_eq!(revision_suffix(None,106),revision_suffix(Some("106"),106));
+        assert_eq!(revision_suffix(Some("106b"),106),(0,0));
+        assert_eq!(revision_suffix(Some("106b01"),106),(0,0));
+        assert_eq!(revision_suffix(Some("107b1"),106),(0,0));
+        assert_eq!(revision_suffix(Some("106😀"),106),(0,0));
     }
 }
