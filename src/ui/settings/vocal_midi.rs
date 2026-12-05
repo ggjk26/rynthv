@@ -16,6 +16,7 @@ pub struct Tool {
     options: Options,
     job: Option<(Receiver<Result<VocalTranscription,String>>, Arc<AtomicBool>)>,
     local_job:bool,
+    progress:vocal_midi::qwen::ProgressSink,
     result: Option<VocalTranscription>,
     pitch_strength: Option<f32>,
     midi_literal_phones: bool,
@@ -140,8 +141,10 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                 let ctx = ui.ctx().clone();
                 tool.result = None;
                 tool.error = None;
+                tool.progress=vocal_midi::qwen::ProgressSink::default();
+                let progress=tool.progress.clone();
                 match std::thread::Builder::new().name("vocal-midi".into()).spawn(move || {
-                    let result = vocal_midi::qwen::transcribe(&qwen,&path,labels.as_deref(),known_text.as_deref(),options,&worker_cancel);
+                    let result=vocal_midi::qwen::with_progress(progress,||vocal_midi::qwen::transcribe(&qwen,&path,labels.as_deref(),known_text.as_deref(),options,&worker_cancel));
                     let result = if worker_cancel.load(Ordering::Relaxed) { Err("Cancelled".into()) } else { result };
                     let _ = tx.send(result);
                     ctx.request_repaint();
@@ -165,6 +168,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             ui.label(if tool.local_job{t("正在局部重新分割…","Resegmenting selected range…","選択範囲を再分割中…")}else{t("正在准备模型、识别歌词及音高…","Preparing models, transcribing lyrics and pitch…","モデル準備・歌詞・音高解析中…")});
             if ui.button(t("取消","Cancel","キャンセル")).clicked() { cancel.store(true,Ordering::Relaxed); }
         });
+        if !tool.local_job{models::show_progress(ui,&tool.progress);}
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
     }
     if let Some(error) = &tool.error { ui.colored_label(Color32::LIGHT_RED,error); }

@@ -39,6 +39,38 @@ def install():
     subprocess.check_call([sys.executable, "-m", "pip", "install", "qwen-asr==0.0.6"])
     probe("auto")
 
+def transient_download_error(error):
+    # Retry only explicitly transient HTTP/network failures. Do not retry
+    # authentication, missing repositories, disk/permission or checksum errors.
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        response = getattr(error, "response", None)
+        status = getattr(response, "status_code", None)
+        if isinstance(status, int):
+            return status in (408, 429, 500, 502, 503, 504)
+        if isinstance(error, (TimeoutError, ConnectionError)):
+            return True
+        if type(error).__name__ in ("ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout",
+                                     "ConnectError", "ReadError", "RemoteProtocolError"):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+def retry_download(fetch, sleep=None):
+    if sleep is None:
+        import time
+        sleep = time.sleep
+    for attempt in range(3):
+        try:
+            return fetch()
+        except Exception as error:
+            if attempt == 2 or not transient_download_error(error):
+                raise
+            delay = 2 ** (attempt + 1)
+            print(f"Temporary network failure; retry {attempt + 2}/3 in {delay}s", flush=True)
+            sleep(delay)
+
 def download(name, destination):
     os.environ["HF_HUB_OFFLINE"] = "0"
     from huggingface_hub import snapshot_download
@@ -46,8 +78,9 @@ def download(name, destination):
         raise ValueError("Unsupported model")
     path = pathlib.Path(destination)
     path.mkdir(parents=True, exist_ok=True)
-    snapshot_download(repo_id="Qwen/" + name, local_dir=str(path),
-                      allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "*.tiktoken", "*.vocab", "*.merges", "README.md", "LICENSE*"])
+    print("Downloading Qwen/" + name, flush=True)
+    retry_download(lambda: snapshot_download(repo_id="Qwen/" + name, local_dir=str(path),
+                      allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "*.tiktoken", "*.vocab", "*.merges", "README.md", "LICENSE*"]))
     print("Downloaded:", path)
 
 def intervals(result):
@@ -244,7 +277,8 @@ def download_demucs(root, name):
     demucs_cache(root, False)
     demucs_version()
     from huggingface_hub import snapshot_download
-    path = snapshot_download(repo_id=DEMUCS_REPOS[name], allow_patterns=["*.safetensors", "*.yaml", "*.json", "README.md"])
+    print("Downloading Demucs:", name, flush=True)
+    path = retry_download(lambda: snapshot_download(repo_id=DEMUCS_REPOS[name], allow_patterns=["*.safetensors", "*.yaml", "*.json", "README.md"]))
     # Check that the actual selected model loads from the cached snapshot.
     from demucs.api import Separator
     Separator(model="hf://" + DEMUCS_REPOS[name], device="cpu")
@@ -288,7 +322,8 @@ def download_rmvpe(path):
     if dest.exists():
         raise RuntimeError("Existing RMVPE file does not match the canonical checksum; choose a fresh path or remove it manually.")
     staging = dest.parent / ".download"
-    source = pathlib.Path(hf_hub_download(repo_id="lj1995/VoiceConversionWebUI", filename="rmvpe.onnx", local_dir=str(staging)))
+    print("Downloading RMVPE ONNX", flush=True)
+    source = pathlib.Path(retry_download(lambda: hf_hub_download(repo_id="lj1995/VoiceConversionWebUI", filename="rmvpe.onnx", local_dir=str(staging))))
     if digest(source) != expected:
         source.unlink(missing_ok=True)
         raise RuntimeError("RMVPE download SHA-256 mismatch")

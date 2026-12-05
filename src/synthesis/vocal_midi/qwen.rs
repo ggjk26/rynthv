@@ -2,6 +2,59 @@
 use serde::{Deserialize, Serialize};
 use std::{ffi::OsString, fs, io::{Read, Seek, SeekFrom}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
 
+/// Latest worker stage and bounded log excerpt. A job owns its own sink;
+/// simultaneous editors never share a global progress stream.
+#[derive(Clone,Debug,Default)]
+pub struct WorkerProgress{
+    pub stage:String,
+    pub detail:String,
+}
+pub type ProgressSink=std::sync::Arc<std::sync::Mutex<WorkerProgress>>;
+thread_local!{
+    static PROGRESS:std::cell::RefCell<Option<ProgressSink>>=const{std::cell::RefCell::new(None)};
+}
+pub fn with_progress<T>(sink:ProgressSink,work:impl FnOnce()->T)->T{
+    struct Restore(Option<ProgressSink>);
+    impl Drop for Restore{
+        fn drop(&mut self){PROGRESS.with(|p|{p.replace(self.0.take());});}
+    }
+    let _restore=Restore(PROGRESS.with(|p|p.replace(Some(sink))));
+    work()
+}
+fn publish(stage:&str,detail:&str){
+    PROGRESS.with(|p|{
+        if let Some(sink)=p.borrow().as_ref(){
+            if let Ok(mut state)=sink.lock(){
+                state.stage=stage.to_owned();
+                state.detail=detail.chars().filter(|c|!c.is_control()).take(240).collect();
+            }
+        }
+    });
+}
+fn log_tail(path:&Path,limit:u64)->Result<String,String>{
+    let mut file=fs::File::open(path).map_err(|e|e.to_string())?;
+    let size=file.metadata().map_err(|e|e.to_string())?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(limit))).map_err(|e|e.to_string())?;
+    let mut bytes=Vec::new();
+    file.take(limit).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+}
+fn worker_stage(args:&[OsString])->String{
+    let action=args.first().map(|s|s.to_string_lossy()).unwrap_or_default();
+    match action.as_ref(){
+        "download"=>format!("Download: {}",args.get(1).map(|s|s.to_string_lossy()).unwrap_or_default()),
+        "download_demucs"=>format!("Download: Demucs / {}",args.get(2).map(|s|s.to_string_lossy()).unwrap_or_default()),
+        "download_rmvpe"=>"Download: RMVPE ONNX".into(),
+        "separate"=>"Demucs: vocal separation".into(),
+        "prepare_vocals"=>"Conditioning vocal audio".into(),
+        "rmvpe"=>"RMVPE: pitch analysis".into(),
+        "finalize_rmvpe"=>"RMVPE: finalizing pitch".into(),
+        "transcribe"=>"Qwen: lyric recognition / alignment".into(),
+        "align_text"=>"Qwen: aligning known lyrics".into(),
+        _=>action.into_owned(),
+    }
+}
+
 pub const MODELS: [&str; 3] = ["Qwen3-ASR-1.7B", "Qwen3-ASR-0.6B", "Qwen3-ForcedAligner-0.6B"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -227,6 +280,76 @@ pub fn model_files_present(path: &Path) -> bool {
     }))
 }
 
+// Structural check on the worker only: never read multi-MB headers
+// each GUI frame. Does not hash tensor payloads or execute model code.
+fn check_safetensors(path:&Path)->Result<(),String>{
+    let mut file=fs::File::open(path).map_err(|e|e.to_string())?;
+    let size=file.metadata().map_err(|e|e.to_string())?.len();
+    let mut raw=[0u8;8];
+    file.read_exact(&mut raw).map_err(|e|e.to_string())?;
+    let len=u64::from_le_bytes(raw);
+    if !(2..=16*1024*1024).contains(&len)||size<8+len{return Err("Invalid or truncated safetensors header".into());}
+    let mut bytes=vec![0u8;len as usize];
+    file.read_exact(&mut bytes).map_err(|e|e.to_string())?;
+    let value:serde_json::Value=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+    let tensors=value.as_object().ok_or("Invalid tensor header")?;
+    let payload=size-8-len;
+    let mut ranges=Vec::new();
+    for (name,tensor) in tensors{
+        if name=="__metadata__"{continue;}
+        let offsets=tensor.get("data_offsets").and_then(|v|v.as_array()).filter(|v|v.len()==2).ok_or("Missing tensor offsets")?;
+        let a=offsets[0].as_u64().ok_or("Invalid tensor start")?;
+        let b=offsets[1].as_u64().ok_or("Invalid tensor end")?;
+        if a>b||b>payload{return Err("Tensor extends outside weight file".into());}
+        ranges.push((a,b));
+    }
+    if ranges.is_empty(){return Err("No tensors in weight file".into());}
+    ranges.sort_unstable();
+    let mut end=0;
+    for (a,b) in ranges{if a!=end{return Err("Overlapping or noncontiguous tensor payload".into());}end=b;}
+    if end!=payload{return Err("Weight payload size does not match tensor offsets".into());}
+    Ok(())
+}
+fn bounded_json(path:&Path)->Result<serde_json::Value,String>{
+    let mut bytes=Vec::new();
+    fs::File::open(path).map_err(|e|e.to_string())?.take(16*1024*1024+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    if bytes.len()>16*1024*1024{return Err("Model JSON exceeds 16 MiB".into());}
+    let value:serde_json::Value=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+    if !value.is_object(){return Err("Model JSON must be an object".into());}
+    Ok(value)
+}
+fn verify_qwen(path:&Path,cancel:&AtomicBool)->Result<(),String>{
+    let check=||{
+        bounded_json(&path.join("config.json"))?;
+        let single=path.join("model.safetensors");
+        if single.is_file(){return check_safetensors(&single);}
+        let index=bounded_json(&path.join("model.safetensors.index.json"))?;
+        let map=index.get("weight_map").and_then(|v|v.as_object()).filter(|v|!v.is_empty()).ok_or("Missing weight map")?;
+        let mut shards=std::collections::BTreeSet::new();
+        for value in map.values(){
+            let name=Path::new(value.as_str().ok_or("Invalid shard name")?);
+            if !matches!(name.components().next(),Some(std::path::Component::Normal(_)))||name.components().count()!=1||name.extension().is_none_or(|e|e!="safetensors"){
+                return Err("Invalid shard path".into());
+            }
+            shards.insert(name);
+        }
+        for name in shards{
+            if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+            check_safetensors(&path.join(name))?;
+        }
+        Ok::<(),String>(())
+    };
+    check().map_err(|e|if cancel.load(Ordering::Relaxed){"Cancelled".into()}else{format!("Model structure check failed at {}: {e}. Select a complete model or download into a fresh directory; existing files were not overwritten.",path.display())})
+}
+fn verify_required(config:&Config,external_labels:bool,known_text:bool,cancel:&AtomicBool)->Result<(),String>{
+    for i in config.required_qwen(external_labels,known_text){
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+        publish(&format!("Verify: {}",MODELS[i]),"");
+        verify_qwen(&config.model(i)?,cancel)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Action { PrepareEnabled, TifaProbe, Probe, Install, Download(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, InstallRmvpe, DownloadRmvpe, RosvotSource, RosvotWeights, RosvotHelper, RosvotProbe }
 
@@ -261,12 +384,22 @@ fn run(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duratio
         .stdin(Stdio::null()).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+    let stage=worker_stage(args);
+    publish(&stage,"");
     let mut child = cmd.spawn().map_err(|e| format!("Cannot start Qwen Python: {e}"))?;
     let start = Instant::now();
+    let mut last_progress=start;
     let status = loop {
         if cancel.load(Ordering::Relaxed) || start.elapsed() > timeout {
             let _ = child.kill(); let _ = child.wait();
             return Err(if cancel.load(Ordering::Relaxed) { "Cancelled".into() } else { "Qwen worker timed out".into() });
+        }
+        if last_progress.elapsed()>=Duration::from_millis(750){
+            last_progress=Instant::now();
+            if let Ok(log)=log_tail(&log,4096){
+                let last=log.lines().rev().map(str::trim).find(|s|!s.is_empty()).unwrap_or("");
+                publish(&stage,last);
+            }
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -274,23 +407,20 @@ fn run(config: &Config, args: &[OsString], cancel: &AtomicBool, timeout: Duratio
             Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e.to_string()); }
         }
     };
-    let mut file = fs::File::open(log).map_err(|e| e.to_string())?;
-    let size = file.metadata().map_err(|e| e.to_string())?.len();
-    file.seek(SeekFrom::Start(size.saturating_sub(16_384))).map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    file.take(16_384).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    let message = String::from_utf8_lossy(&bytes).trim().to_string();
+    let message=log_tail(&log,16_384)?;
     if !status.success() { Err(format!("Qwen worker failed ({status}):\n{message}")) } else { Ok(message) }
 }
 
 pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<String,String> {
     let download = |index: usize| -> Result<String,String> {
         let found=config.model(index)?;
-        if model_files_present(&found){return Ok(format!("Model present: {}",found.display()));}
+        if model_files_present(&found){publish(&format!("Verify: {}",MODELS[index]),"");verify_qwen(&found,cancel)?;return Ok(format!("Model structure verified: {}",found.display()));}
         let path=config.qwen_destination(index)?;
         let name = MODELS.get(index).ok_or("Unknown model")?;
         let message = run(config, &[arg("download"),arg(name),path.as_os_str().to_owned()],cancel,Duration::from_secs(7200))?;
         if !model_files_present(&path) { return Err("Download ended but model weights/config are incomplete".into()); }
+        publish(&format!("Verify: {name}"),"");
+        verify_qwen(&path,cancel)?;
         Ok(message)
     };
     match action {
@@ -332,6 +462,7 @@ pub fn prepare_models(config:&Config,external_labels:bool,known_text:bool,cancel
     }
     check()?;
     if !config.pipeline_ready(external_labels,known_text){return Err("Required models are still incomplete; check the configured paths".into());}
+    verify_required(config,external_labels,known_text,cancel)?;
     if messages.is_empty(){Ok("All required models are present; no downloads needed.".into())}else{Ok(messages.join("\n"))}
 }
 
@@ -348,7 +479,8 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         Some(normalized.as_path())
     }else{external_labels};
     if let Some(path) = external_labels { super::read_labels(path)?; }
-    if config.auto_download{prepare_models(config,external_labels.is_some(),known_text.is_some(),cancel)?;}
+    if config.auto_download{prepare_models(config,external_labels.is_some(),known_text.is_some(),cancel)?;}else{verify_required(config,external_labels.is_some(),known_text.is_some(),cancel)?;}
+    publish("Decode input audio","");
     if !config.separation && !config.rmvpe && !config.rosvot && !config.mixed_vocals && (!config.enabled || external_labels.is_some()) {
         let mut result=super::transcribe(path,external_labels,options,cancel)?;
         result.set_language(&config.language);
@@ -456,6 +588,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
         consonant_evidence=Some(pitch.consonants);
         super::from_f0_with_onsets(path,pitch.hz,duration,labels,options,cancel,Some(&pitch.onsets))?
     } else { super::transcribe(&source,labels,options,cancel)? };
+    publish("Finalize notes and lyrics","");
     file.set_language(&config.language);
     if let Some(evidence)=consonant_evidence{file.attach_consonants(evidence);}
     if let Some(grid)=grid{file.attach_textgrid(grid)?;}
@@ -469,6 +602,33 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn safetensors_check_rejects_truncation_and_bad_offsets(){
+        let scratch=Scratch::new().unwrap();
+        let path=scratch.0.join("model.safetensors");
+        let header=br#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut data=(header.len() as u64).to_le_bytes().to_vec();
+        data.extend_from_slice(header);data.extend_from_slice(&[0;4]);
+        fs::write(&path,&data).unwrap();
+        assert!(check_safetensors(&path).is_ok());
+        data.pop();fs::write(&path,&data).unwrap();
+        assert!(check_safetensors(&path).is_err());
+        fs::write(&path,u64::MAX.to_le_bytes()).unwrap();
+        assert!(check_safetensors(&path).is_err());
+    }
+    #[test]
+    fn worker_progress_is_scoped_and_bounded(){
+        let outer=ProgressSink::default();
+        let inner=ProgressSink::default();
+        with_progress(outer.clone(),||{
+            publish("outer","hello");
+            with_progress(inner.clone(),||publish("inner",&"x".repeat(300)));
+            publish("outer2","done");
+        });
+        publish("ignored","");
+        assert_eq!(outer.lock().unwrap().stage,"outer2");
+        assert_eq!(inner.lock().unwrap().detail.len(),240);
+    }
     #[test]
     fn model_presence_requires_every_shard() {
         let scratch = Scratch::new().unwrap();

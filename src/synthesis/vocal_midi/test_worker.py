@@ -12,6 +12,26 @@ from slicing import plan_slices, merge_labels
 from lyrics_match import assign_reference,stitch_reference
 
 class WorkerTests(unittest.TestCase):
+    def test_download_retry_only_transient(self):
+        from qwen import retry_download, transient_download_error
+        attempts, waits = [], []
+        def fetch():
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise TimeoutError("temporary")
+            return "ok"
+        self.assertEqual(retry_download(fetch, waits.append), "ok")
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(waits, [2, 4])
+        self.assertFalse(transient_download_error(PermissionError("denied")))
+        for status, expected in [(401, False), (404, False), (429, True), (503, True)]:
+            e = RuntimeError("HTTP")
+            e.response = SimpleNamespace(status_code=status)
+            self.assertEqual(transient_download_error(e), expected)
+        with self.assertRaises(PermissionError):
+            retry_download(lambda: (_ for _ in ()).throw(PermissionError("disk")), waits.append)
+        self.assertEqual(waits, [2, 4])
+
     def test_slicing_prefers_joint_quiet_unvoiced_gap(self):
         import numpy as np
         x=np.full(40*16000,.1,dtype=np.float32)

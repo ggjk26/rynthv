@@ -6,6 +6,7 @@ use std::{sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, Try
 pub(super) struct Manager {
     job: Option<(Receiver<Result<String,String>>,Arc<AtomicBool>)>,
     message: Option<Result<String,String>>,
+    progress:qwen::ProgressSink,
 }
 impl Drop for Manager {
     fn drop(&mut self) { if let Some((_, cancel)) = &self.job { cancel.store(true,Ordering::Relaxed); } }
@@ -19,8 +20,10 @@ impl Manager {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker = cancel.clone();
         self.message = None;
+        self.progress=qwen::ProgressSink::default();
+        let progress=self.progress.clone();
         match std::thread::Builder::new().name("qwen-model-manager".into()).spawn(move || {
-            let result = qwen::manage(&config,action,&worker);
+            let result=qwen::with_progress(progress,||qwen::manage(&config,action,&worker));
             let _ = tx.send(result);
             ctx.request_repaint();
         }) {
@@ -208,6 +211,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
             ui.label(t("模型任务执行中…","Model task running…","モデル処理中…"));
             if ui.button(t("取消","Cancel","キャンセル")).clicked() { cancel.store(true,Ordering::Relaxed); }
         });
+        show_progress(ui,&manager.progress);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
     }
     if let Some(result) = &manager.message {
@@ -215,5 +219,13 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
             Ok(message) => { ui.label(message); },
             Err(error) => { ui.colored_label(Color32::LIGHT_RED,error); },
         }
+    }
+}
+
+pub(super) fn show_progress(ui:&mut Ui,sink:&qwen::ProgressSink){
+    let state=sink.lock().ok().map(|s|s.clone());
+    if let Some(state)=state.filter(|s|!s.stage.is_empty()){
+        ui.label(state.stage);
+        if !state.detail.is_empty(){ui.weak(state.detail);}
     }
 }
