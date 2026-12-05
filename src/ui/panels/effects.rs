@@ -1,5 +1,6 @@
 mod canvas;
 mod layout;
+mod reverb;
 mod stage;
 
 use crate::{

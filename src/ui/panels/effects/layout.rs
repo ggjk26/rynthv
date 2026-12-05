@@ -1,7 +1,7 @@
-use super::canvas;
+use super::{canvas, reverb};
 use crate::{
     model::VocalEffects,
-    ui::{numeric, settings::UiLanguage, theme::*},
+    ui::{numeric, settings::UiLanguage},
 };
 use eframe::egui::{collapsing_header::CollapsingState, *};
 
@@ -126,7 +126,7 @@ pub(super) fn show(
         lang.text("混响", "Reverb", "リバーブ"),
         None,
         |ui| {
-            reverb_preset(ui, effects, lang);
+            reverb::show_presets(ui, effects, lang);
             knobs(
                 ui,
                 accent,
@@ -202,29 +202,6 @@ fn section(
         .body_unindented(content)
         .2
         .is_some_and(|body| body.inner)
-}
-
-fn reverb_preset(ui: &mut Ui, effects: &mut VocalEffects, lang: UiLanguage) {
-    let presets = [
-        (lang.text("关闭", "Off", "オフ"), (0.0, 1.2, 0.0)),
-        (lang.text("录音室", "Studio", "スタジオ"), (0.18, 0.65, 0.0)),
-        (lang.text("舞台", "Stage", "ステージ"), (0.28, 1.6, 12.0)),
-        (lang.text("大厅", "Hall", "ホール"), (0.38, 3.6, 25.0)),
-    ];
-    let mut values = (effects.reverb, effects.decay, effects.pre_delay_ms);
-    let name = presets
-        .iter()
-        .find(|(_, preset)| *preset == values)
-        .map_or(lang.text("自定义", "Custom", "カスタム"), |(name, _)| *name);
-    ComboBox::from_id_salt("reverb-preset")
-        .width(ui.available_width())
-        .selected_text(name)
-        .show_ui(ui, |ui| {
-            for (name, preset) in presets {
-                ui.selectable_value(&mut values, preset, name);
-            }
-        });
-    (effects.reverb, effects.decay, effects.pre_delay_ms) = values;
 }
 
 pub(super) struct Knob<'a> {

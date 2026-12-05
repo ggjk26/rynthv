@@ -1,5 +1,5 @@
 mod vocal_mix;
-pub use vocal_mix::{EqBand, Unison, VocalEffects, member_seed};
+pub use vocal_mix::{EqBand, ReverbCharacter, Unison, VocalEffects, member_seed};
 mod automation;
 mod dictionary;
 mod instrumental;
