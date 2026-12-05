@@ -72,9 +72,11 @@ impl<'a> PhoneticProjection<'a>{
         ids.try_reserve_exact(frames).map_err(|_|invalid("language allocation"))?;
         vowels.try_reserve_exact(frames).map_err(|_|invalid("vowel allocation"))?;
         for (phone,row) in phones.iter().zip(descriptors.values.chunks_exact_mut(73)){
-            let id=self.map.languages.iter().position(|language|language==&phone.language)
+            let language=crate::model::Language::parse(&phone.language)
+                .map(|language|language.id()).unwrap_or(phone.language.as_str());
+            let id=self.map.languages.iter().position(|entry|entry==language)
                 .ok_or_else(||invalid("language absent from model map"))?;
-            let encoded=self.map.encode(&phone.language,&phone.token)?;
+            let encoded=self.map.encode(language,&phone.token)?;
             vowels.push(encoded[24]==1.0||encoded[25]==1.0);
             row.copy_from_slice(&encoded);
             ids.push(id as f32);
