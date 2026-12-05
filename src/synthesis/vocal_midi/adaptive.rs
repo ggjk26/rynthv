@@ -77,9 +77,14 @@ fn returning_excursion(frames:&[Option<f32>],j:usize,end:usize,center:f32,candid
     let direction=(candidate-center).signum();
     let mut departed=false;
     let mut back=0;
+    // Reject a stepped return; distinct legato notes can share a vowel.
+    // Only a smooth excursion qualifies for expression preservation.
+    let mut previous=frames[j.saturating_sub(1)];
     for k in j..look{
         if boundary.near(k,1){return false;}
         let Some(p)=frames[k]else{return false;};
+        if previous.is_some_and(|last|(p-last).abs()>0.60){return false;}
+        previous=Some(p);
         if (p-center)*direction>=0.75{departed=true;}
         if departed&&(p-center).abs()<=0.40{back+=1;if back>=3{return true;}}
         else{back=0;}
@@ -201,6 +206,10 @@ mod tests{
         let mut onset=vec![0.0;f.len()];onset[25]=0.9;
         let b=Boundaries::new(f.len(),&[],Some(&onset));
         assert!(!returning_excursion(&f,25,f.len(),60.0,61.0,&b));
+        let mut stepped=f.clone();
+        stepped[42..].fill(Some(60.0));
+        let b=Boundaries::new(stepped.len(),&[],None);
+        assert!(!returning_excursion(&stepped,25,stepped.len(),60.0,61.0,&b));
         f[42..].fill(Some(61.0));
         let b=Boundaries::new(f.len(),&[],None);
         assert!(!returning_excursion(&f,25,f.len(),60.0,61.0,&b));
