@@ -12,6 +12,40 @@ from slicing import plan_slices, merge_labels
 from lyrics_match import assign_reference,stitch_reference
 
 class WorkerTests(unittest.TestCase):
+    def test_weak_octave_candidates_require_bracket_and_no_attack(self):
+        import numpy as np
+        from qwen import prune_weak_octaves
+        hz=np.zeros((16,4),np.float32)
+        rel=np.zeros_like(hz)
+        hz[:,0]=220
+        rel[:,0]=1
+        hz[6:9,0]=440
+        hz[6:9,1]=220
+        rel[6:9,1]=.60
+        onsets=np.zeros(16,np.float32)
+        a,b=hz.copy(),rel.copy()
+        prune_weak_octaves(a,b,onsets)
+        self.assertTrue(np.all(a[6:9,1]==220))
+        onsets[6]=.9
+        prune_weak_octaves(hz,rel,onsets)
+        self.assertTrue(np.all(hz[6:9,1]==0))
+
+    def test_weak_tail_preserves_only_bounded_contiguous_observation(self):
+        import numpy as np
+        from qwen import protect_pitch_tails
+        f=np.full(20,220.,np.float32)
+        c=np.full(20,.05,np.float32)
+        c[:2]=.30
+        rejected=np.ones(20,dtype=bool)
+        rejected[:2]=False
+        onsets=np.zeros(20,np.float32)
+        out=protect_pitch_tails(rejected,f,c,onsets,.03)
+        self.assertFalse(out[13])
+        self.assertTrue(out[14])
+        f[5]=np.nan
+        out=protect_pitch_tails(rejected,f,c,onsets,.03)
+        self.assertTrue(out[5:].all())
+
     def test_download_retry_only_transient(self):
         from qwen import retry_download, transient_download_error
         attempts, waits = [], []
