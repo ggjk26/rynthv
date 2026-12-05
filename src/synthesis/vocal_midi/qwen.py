@@ -60,10 +60,13 @@ def load_model(kind, key, target, factory):
             # accidental cross-model request rather than retaining two copies.
             raise RuntimeError("Resident model identity changed")
         if parked:
-            try:
-                move_modules(model_modules(kind, model), target)
-            except Exception as error:
-                raise ResidentRestoreError("Cannot restore parked model") from error
+            # Demucs apply_model owns per-submodel placement. Moving the
+            # complete HTDemucs-ft bag to CUDA would raise peak VRAM.
+            if kind != "demucs":
+                try:
+                    move_modules(model_modules(kind, model), target)
+                except Exception as error:
+                    raise ResidentRestoreError("Cannot restore parked model") from error
             _MODEL_SLOT = (key, model, False)
         print("Resident model reused:", kind, flush=True)
         return model
