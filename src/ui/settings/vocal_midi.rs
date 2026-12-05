@@ -284,7 +284,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             }
             if ui.button(t("评测音符与歌词","Evaluate notes and lyrics","ノート・歌詞を評価")).clicked(){
                 match crate::midi::load(path).and_then(|r|result.compare_midi(&r)){
-                    Ok(m)=>tool.evaluation=Some(format!("Notes: {}/{} reference; predicted {}\nOnset F1: {:.2}% | Onset+offset F1: {:.2}%\nOnset MAE: {:?} ms | Offset MAE: {:?} ms\nLyric token error: {}",m.matched,m.reference,m.predicted,m.onset_f1*100.0,m.onset_offset_f1*100.0,m.onset_mae_ms,m.offset_mae_ms,m.lyric_token_error_rate.map(|v|format!("{:.2}%",v*100.0)).unwrap_or_else(||"N/A".into()))),
+                    Ok(m)=>tool.evaluation=Some(format!("Notes: {}/{} reference; predicted {}\nOnset F1: {:.2}% | Onset+offset F1: {:.2}%\nPrecision: {:.2}% | Recall: {:.2}%\nMissed: {} | Extra: {}\nOnset MAE: {:?} ms | Offset MAE: {:?} ms\nLyric token error: {}",m.matched,m.reference,m.predicted,m.onset_f1*100.0,m.onset_offset_f1*100.0,m.onset_precision*100.0,m.onset_recall*100.0,m.missed_notes,m.extra_notes,m.onset_mae_ms,m.offset_mae_ms,m.lyric_token_error_rate.map(|v|format!("{:.2}%",v*100.0)).unwrap_or_else(||"N/A".into()))),
                     Err(e)=>{tool.evaluation=None;tool.error=Some(e);}
                 }
             }
@@ -301,7 +301,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             ui.weak(path.display().to_string());
             if ui.button(t("评测连续音高","Evaluate F0","連続音高を評価")).clicked(){
                 match result.compare_f0_csv(path){
-                    Ok(m)=>tool.evaluation=Some(format!("Raw pitch accuracy (50 cents): {:.2}%\nVoicing recall: {:.2}% | False alarm: {:.2}%\nOverall accuracy: {:.2}% | Cents MAE: {:?}",m.raw_pitch_accuracy*100.0,m.voicing_recall*100.0,m.voicing_false_alarm*100.0,m.overall_accuracy*100.0,m.cents_mae)),
+                    Ok(m)=>tool.evaluation=Some(format!("Raw pitch accuracy (50 cents): {:.2}%\nRaw chroma accuracy: {:.2}%\nOctave errors: {} / {} paired voiced frames ({:.2}%)\nVoicing recall: {:.2}% | False alarm: {:.2}%\nOverall accuracy: {:.2}% | Cents MAE: {:?}",m.raw_pitch_accuracy*100.0,m.raw_chroma_accuracy*100.0,m.octave_error_frames,m.paired_voiced,m.octave_error_rate*100.0,m.voicing_recall*100.0,m.voicing_false_alarm*100.0,m.overall_accuracy*100.0,m.cents_mae)),
                     Err(e)=>{tool.evaluation=None;tool.error=Some(e);}
                 }
             }
