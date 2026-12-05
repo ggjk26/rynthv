@@ -129,7 +129,11 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
                 manager.start(config,Action::ReleaseResident,ui.ctx());
             }
         });
-        ui.weak(t("Qwen / Demucs 各保留一个模型；GPU 推理后尝试转存到内存，空闲 120 秒自动释放。不兼容时使用独立进程。","One cached bundle each for Qwen and Demucs; GPU weights are parked in RAM when safe. Released after 120 s idle. Incompatible models use isolated processes.","Qwen・Demucs 各1モデルを保持。GPU 推論後は可能な場合に RAM へ退避。120秒で自動解放。非対応モデルは独立プロセス。"));
+        ui.add_enabled_ui(config.reuse_models,|ui|{
+            config.reuse_idle_seconds=config.reuse_idle_seconds.clamp(30,600);
+            ui.add(Slider::new(&mut config.reuse_idle_seconds,30..=600).suffix(" s").text(t("模型空闲保留时间","Model idle retention","モデルの待機保持時間")));
+        });
+        ui.weak(t("Qwen / Demucs 各保留一个模型；GPU 推理后尝试转存至 RAM。相同输入复用最近一次分离与歌词结果（最多 128 + 4 MiB）。释放模型内存同时清除结果缓存。","Keep one model bundle per backend and park GPU weights in RAM when safe. Identical inputs reuse the latest stem and lyrics (up to 128 + 4 MiB). Release also clears result caches.","各バックエンドのモデルを1つ保持し、可能な場合は RAM に退避。同一入力では直近の分離・歌詞結果を再利用（最大128 + 4 MiB）。解放で結果キャッシュも消去。"));
         ComboBox::from_id_salt("qwen-language").selected_text(&config.language).show_ui(ui,|ui| {
             for id in ["auto","Chinese","Cantonese","English","Japanese","Korean","Spanish","French","German","Russian","Italian","Portuguese"] { ui.selectable_value(&mut config.language,id.into(),id); }
         });
