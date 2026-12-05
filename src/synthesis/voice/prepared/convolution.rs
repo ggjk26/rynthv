@@ -42,6 +42,7 @@ impl PreparedConvolution {
                     rows,
                     columns,
                     values,
+                    ..
                 } => DenseMatrix::from_float(*rows, *columns, Arc::clone(values))
                     .map_err(voice_error)?,
                 TensorStorage::QuantizedMatrix {
