@@ -180,6 +180,77 @@ mod tests{
         assert_eq!(result.vowels,[true,true]);
         assert!(p.encode(&[phone("english","unknown")]).is_err());
         assert!(PhoneticProjection::prepare(&tree,10).is_err());
+
+        // Build a complete, small descriptor feature program. This exercises
+        // the production context and frame paths rather than only the affine.
+        use crate::synthesis::{
+            inference::{convolution::CONVOLUTION_TYPE_ID,ops::{MODULE_LIST_TYPE_ID,conditional::CONDITIONAL_TYPE_ID,gated::GATED_TYPE_ID,rms_normalization::RMS_NORM_TYPE_ID}},
+            stages::f0::{features::{FeatureNetwork,FrameFeatureInputs},frontend::NoteFrontend},
+        };
+        fn push(records:&mut Vec<Record>,record:Record)->usize{
+            let index=records.len();records.push(record);index
+        }
+        let mut config=0.005f64.to_le_bytes().to_vec();
+        config.extend([5u16,5,0].into_iter().flat_map(u16::to_le_bytes));
+        let mut records=vec![
+            Record{bytes:fixture(),children:vec![]},
+            vector(&[0.0;5]),vector(&[1.0;5]),vector(&[-1.0,1.0]),
+            node(RANGE_NORMALIZER_TYPE_ID,vec![1,2,3],vec![]),
+            node(PHONETIC_NOTE_FRONTEND_TYPE_ID,vec![0,4,4],config),
+            matrix(1,73,&weights),node(AFFINE_TYPE_ID,vec![6],vec![]),
+            matrix(1,2,&[10.0,20.0]),node(EMBEDDING_TYPE_ID,vec![8],vec![]),
+        ];
+        let empty=push(&mut records,node([0xd8, 0x9e, 0x1b, 0x8a, 0x6c, 0x01, 0xd9, 0x3d, 0x18, 0xa8, 0xd1, 0xa7, 0x40, 0x1e, 0x1c, 0x0e,],vec![],vec![]));
+        let note_weights=push(&mut records,matrix(2,5,&[1.0,0.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0]));
+        let note=push(&mut records,node(AFFINE_TYPE_ID,vec![note_weights],vec![]));
+        let phone_weights=push(&mut records,matrix(2,4,&[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0]));
+        let phone_node=push(&mut records,node(AFFINE_TYPE_ID,vec![phone_weights],vec![]));
+        let gain=push(&mut records,vector(&[1.0,1.0]));
+        let mut rms_config=1e-5f32.to_le_bytes().to_vec();rms_config.extend([1,1,2,0]);
+        let rms=push(&mut records,node(RMS_NORM_TYPE_ID,vec![gain],rms_config));
+        let zero_weights=push(&mut records,matrix(2,2,&[0.0;4]));
+        let zero=push(&mut records,node(AFFINE_TYPE_ID,vec![zero_weights],vec![]));
+        let mut attention_config=[4u32,2,1,0,0.0f32.to_bits()].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        attention_config.push(0);
+        let attention=push(&mut records,node([0x06,0x29,0xd0,0x1b,0xcd,0xd4,0x69,0x27,0xef,0xd5,0xaa,0x5c,0xa4,0x4f,0xb0,0xe8],vec![zero;4],attention_config));
+        let gate_weights=push(&mut records,matrix(4,2,&[0.0;8]));
+        let gate_affine=push(&mut records,node(AFFINE_TYPE_ID,vec![gate_weights],vec![]));
+        let block=push(&mut records,node([0x29,0x69,0x10,0x9f,0xad,0x72,0x32,0x5a,0xb4,0x5a,0x8f,0xaa,0xbf,0x43,0x8e,0x28],vec![rms,attention,rms,gate_affine,zero],vec![]));
+        let blocks=push(&mut records,node(MODULE_LIST_TYPE_ID,vec![block],vec![]));
+        let stack=push(&mut records,node([0xd5,0xa3,0xdd,0xb9,0xca,0x3d,0x23,0x47,0x05,0x33,0x32,0x80,0xab,0x05,0xcb,0xb4],vec![blocks],vec![]));
+        let conv_config=||[1u32,1,0,1,1].into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut frame_weights=[0.0;22];frame_weights[0]=1.0;
+        let frame_weights=push(&mut records,matrix(2,11,&frame_weights));
+        let conv=push(&mut records,node(CONVOLUTION_TYPE_ID,vec![frame_weights],conv_config()));
+        let gate=push(&mut records,node(GATED_TYPE_ID,vec![conv],[11u32,1,0].into_iter().flat_map(u32::to_le_bytes).collect()));
+        let skip_weights=push(&mut records,matrix(3,1,&[1.0,2.0,3.0]));
+        let skip=push(&mut records,node(CONVOLUTION_TYPE_ID,vec![skip_weights],conv_config()));
+        let residual_weights=push(&mut records,matrix(1,11,&[0.0;11]));
+        let residual=push(&mut records,node(CONVOLUTION_TYPE_ID,vec![residual_weights],conv_config()));
+        let gates=push(&mut records,node(MODULE_LIST_TYPE_ID,vec![gate],vec![]));
+        let skips=push(&mut records,node(MODULE_LIST_TYPE_ID,vec![skip],vec![]));
+        let residuals=push(&mut records,node(MODULE_LIST_TYPE_ID,vec![residual],vec![]));
+        let head=push(&mut records,node(CONDITIONAL_TYPE_ID,vec![gates,skips,residuals],[11u32,3,0].into_iter().flat_map(u32::to_le_bytes).collect()));
+        let feature=push(&mut records,node(PHONETIC_FEATURE_TYPE_ID,vec![7,9,note,empty,phone_node,stack,stack,empty,empty,head],[0u16,0,1,1,2,3,1,2].into_iter().flat_map(u16::to_le_bytes).collect()));
+        push(&mut records,node([0;16],vec![5,feature],vec![]));
+        let tree=PreparedTree::prepare_embedded_records(records.into()).unwrap();
+        assert_eq!(NoteFrontend::prepare(&tree,5).unwrap().normalizer_node,4);
+        let network=FeatureNetwork::prepare(&tree,feature).unwrap();
+        assert!(network.uses_phonetic_descriptors());
+        assert_eq!(network.configuration().frame_channels,3);
+        assert_eq!(network.configuration().phone_channels,2);
+        let notes=[1.0,0.5,0.0,0.0,0.0];
+        let phones=[phone("english","a"),phone("japanese","a")];
+        let encoded=network.encode_timed(&notes,None,&[0,0],&phones).unwrap();
+        encoded.validate(2,2).unwrap();
+        assert!(network.encode_timed(&notes,None,&[0,1],&phones).is_err());
+        let expanded=network.expand_encoding(&FrameFeatureInputs{notes:&notes,style:None,encoding:&encoded,
+            note_durations:&[8],note_positions:&[0,1,2,3,4,5,6,7],phone_durations:&[4,4]},None).unwrap();
+        let full=network.project(&expanded).unwrap();
+        assert!(full.pointwise.is_none());
+        assert_eq!(full.convolutional.len(),24);
+        assert!(full.convolutional.iter().any(|v|v.abs()>0.01));
+        assert_eq!(network.project_range(&expanded,2..5).unwrap().convolutional,full.convolutional[6..15]);
     }
     #[test]
     fn exact_language_wins_and_common_row_falls_back(){

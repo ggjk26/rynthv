@@ -33,7 +33,20 @@ pub fn prepare(
         && crate::synthesis::stages::timbre::LegacyTimbreNetwork::matches(voice.model("timbre")?)?;
     // Acoustic A's U-Net and prior are computed for the complete owner.
     // Never reuse B-specific local note or curve patches for this topology.
-    let base = base.filter(|_| !legacy && input.kernel != crate::synthesis::inference::quantized::Kernel::Precise);
+    // RoPE/attention contextual rows depend on neighbouring record positions.
+    // Until a dirty-radius contract exists for these graphs, do not splice
+    // old contextual rows, pitch curves or PCM into a changed owner.
+    let mut phonetic=false;
+    if voice.family==VoiceFamily::Sv2 && base.is_some(){
+        for role in ["f0","timbre"]{
+            let tree=voice.model(role)?;
+            let root=tree.node(tree.root_index())?;
+            if let Some(&frontend)=root.children.first(){
+                phonetic|=tree.node(frontend)?.type_id==crate::synthesis::stages::f0::features::phonetic_projection::PHONETIC_NOTE_FRONTEND_TYPE_ID;
+            }
+        }
+    }
+    let base = base.filter(|_| !legacy && !phonetic && input.kernel != crate::synthesis::inference::quantized::Kernel::Precise);
     let curves = base
         .map(|base| curve_edit::reuse(base, input, &phrase))
         .transpose()?

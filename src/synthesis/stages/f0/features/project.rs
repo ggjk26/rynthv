@@ -7,18 +7,33 @@ use std::ops::Range;
 use super::{ExpandedFeatures, FeatureNetwork, FrameConditioning};
 
 impl FeatureNetwork<'_> {
+    fn frame_input_channels(&self)->Result<usize>{
+        if self.uses_phonetic_descriptors(){
+            let PreparedModule::Conditional(head)=&self.tree.node(self.children[9])?.module else{
+                return Err(VoiceError::new("Phonetic frame program is not prepared"));
+            };
+            Ok(head.input_channels)
+        }else{
+            let PreparedModule::Affine(projection)=&self.tree.node(self.children[7])?.module else{
+                return Err(VoiceError::new("Feature frame projection is not prepared"));
+            };
+            Ok(projection.input_features)
+        }
+    }
+    fn project_input(&self,values:&[f32])->Result<Vec<f32>>{
+        if self.uses_phonetic_descriptors(){Ok(values.to_vec())}
+        else{self.tree.execute_node(self.children[7],values)}
+    }
+
     /// Acoustic A only consumes the main feature branch. Its optional
     /// auxiliary head may have a different width and must not be executed
     /// or validated as if it were the main acoustic feature matrix.
     pub(crate) fn project_main(&self, expanded: &ExpandedFeatures) -> Result<crate::synthesis::inference::Sequence> {
-        let PreparedModule::Affine(projection) = &self.tree.node(self.children[7])?.module else {
-            return Err(VoiceError::new("Feature frame projection is not prepared"));
-        };
-        if expanded.full_width != projection.input_features
+        if expanded.full_width != self.frame_input_channels()?
             || expanded.frames.checked_mul(expanded.full_width) != Some(expanded.full.len()) {
             return Err(VoiceError::new("Invalid main feature projection input"));
         }
-        let projected = self.tree.execute_node(self.children[7], &expanded.full)?;
+        let projected = self.project_input(&expanded.full)?;
         let output = self.tree.execute_node(self.children[9], &projected)?;
         crate::synthesis::inference::Sequence::new(expanded.frames, self.configuration.frame_channels, output)
     }
@@ -39,10 +54,7 @@ impl FeatureNetwork<'_> {
     ) -> Result<FrameConditioning> {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("features.project");
-        let PreparedModule::Affine(projection) = &self.tree.node(self.children[7])?.module else {
-            return Err(VoiceError::new("Feature frame projection is not prepared"));
-        };
-        if expanded.full_width != projection.input_features
+        if expanded.full_width != self.frame_input_channels()?
             || expanded.frames.checked_mul(expanded.full_width) != Some(expanded.full.len())
             || frames.start > frames.end
             || frames.end > expanded.frames
@@ -70,7 +82,7 @@ impl FeatureNetwork<'_> {
         };
         let values =
             &expanded.full[read.start * expanded.full_width..read.end * expanded.full_width];
-        let projected = self.tree.execute_node(self.children[7], values)?;
+        let projected = self.project_input(values)?;
         let pointwise = if empty_pointwise {
             None
         } else {

@@ -100,7 +100,7 @@ impl F0Stage<'_> {
         let expanded = self.features.expand_encoding(
             &FrameFeatureInputs {
                 notes: &normalized_notes,
-                style: Some(&fixed_style),
+                style: (!fixed_style.is_empty()).then_some(fixed_style.as_slice()),
                 encoding: &prepared.encoding,
                 note_durations: &note_durations,
                 note_positions: &positions,
@@ -119,10 +119,9 @@ impl F0Stage<'_> {
                 "F0 feature network changed the frame count",
             ));
         }
-        let source = projected
-            .pointwise
-            .as_ref()
-            .ok_or_else(|| VoiceError::new("F0 feature network lacks its source head"))?;
+        let source=if self.features.uses_phonetic_descriptors(){&projected.convolutional}else{
+            projected.pointwise.as_ref().ok_or_else(|| VoiceError::new("F0 feature network lacks its source head"))?
+        };
         let mut modulation = request.modulation.to_vec();
         let mut syllables = Vec::with_capacity(notes.len());
         let mut cursor = 0;

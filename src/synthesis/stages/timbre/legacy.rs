@@ -8,7 +8,7 @@ use super::{
 };
 use crate::synthesis::{
     inference::{ModelRuntime, Sequence},
-    stages::f0::{TimedPhone, frontend::{FrontendNote, NoteFrontend, NoteFeatures}, features::{FeatureNetwork, FeatureInputs, FrameFeatureInputs, FeatureRows}},
+    stages::f0::{TimedPhone, frontend::{FrontendNote, NoteFrontend, NoteFeatures}, features::{FeatureNetwork, FrameFeatureInputs, FeatureRows}},
     voice::{PreparedTree, PreparedModule, Result, VoiceError},
 };
 
@@ -131,8 +131,6 @@ impl<'a> LegacyTimbreNetwork<'a> {
 
     pub fn prepare_features(&self, notes: &[FrontendNote], phones: &[TimedPhone]) -> Result<PreparedTimbreFeatures> {
         let (encoded, normalized, identity) = self.note_rows(notes)?;
-        let mut phone_ids = Vec::with_capacity(phones.len());
-        let mut language_ids = Vec::with_capacity(phones.len());
         let mut owners = Vec::with_capacity(phones.len());
         let mut total = 0_usize;
         let mut last = 0;
@@ -142,18 +140,12 @@ impl<'a> LegacyTimbreNetwork<'a> {
             }
             last = phone.note_index;
             total = total.checked_add(phone.frames).ok_or_else(|| VoiceError::new("Acoustic A frame count overflow"))?;
-            let resolved = self.tree.resolve_phone(&phone.language,&phone.token)?;
-            phone_ids.push(resolved.unified_phone_index);
-            language_ids.push(resolved.language_index);
             owners.push(phone.note_index);
         }
         if total != encoded.frame_positions.len() {
             return Err(VoiceError::new("Acoustic A phone and note timelines differ"));
         }
-        self.feature_network.encode(&FeatureInputs {
-            notes: &normalized, style: Some(&identity), phone_to_note: &owners,
-            phone_ids: &phone_ids, language_ids: &language_ids,
-        })
+        self.feature_network.encode_timed(&normalized,Some(&identity),&owners,phones)
     }
 
     /// The first implementation always evaluates a complete owner. Callers

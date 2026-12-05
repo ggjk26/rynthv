@@ -10,8 +10,6 @@ pub(super) struct PitchInput {
     pub note_features: NoteFeatures,
     pub normalized_notes: Vec<f32>,
     pub fixed_style: Vec<f32>,
-    pub phone_ids: Vec<usize>,
-    pub language_ids: Vec<usize>,
     pub phone_to_note: Vec<usize>,
     pub phone_frames: Vec<usize>,
     pub tokens: Vec<String>,
@@ -46,8 +44,6 @@ impl F0Stage<'_> {
         for _ in &notes {
             fixed_style.extend_from_slice(&self.fixed_style);
         }
-        let mut phone_ids = Vec::with_capacity(phones.len());
-        let mut language_ids = Vec::with_capacity(phones.len());
         let mut phone_to_note = Vec::with_capacity(phones.len());
         let mut phone_frames = Vec::with_capacity(phones.len());
         let mut tokens = Vec::with_capacity(phones.len());
@@ -69,11 +65,8 @@ impl F0Stage<'_> {
                     "F0 phone timeline exceeds the note timeline",
                 ));
             }
-            let resolved = self.tree.resolve_phone(&phone.language, &phone.token)?;
-            let is_vowel = matches!(resolved.source_class, Some("vowel" | "diphthong"));
+            let is_vowel = self.features.phone_is_vowel(phone)?;
             vowel_mask.extend(std::iter::repeat_n(is_vowel, phone.frames));
-            phone_ids.push(resolved.unified_phone_index);
-            language_ids.push(resolved.language_index);
             phone_to_note.push(phone.note_index);
             phone_frames.push(phone.frames);
             tokens.push(phone.token.clone());
@@ -90,8 +83,6 @@ impl F0Stage<'_> {
             note_features,
             normalized_notes,
             fixed_style,
-            phone_ids,
-            language_ids,
             phone_to_note,
             phone_frames,
             tokens,

@@ -15,7 +15,8 @@ impl<'a> FeatureNetwork<'a> {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("features.prepare");
         let node = tree.node(index)?;
-        if node.type_id != FEATURE_TYPE_ID {
+        use super::phonetic_projection::{PHONETIC_FEATURE_TYPE_ID,PhoneticProjection};
+        if node.type_id != FEATURE_TYPE_ID && node.type_id != PHONETIC_FEATURE_TYPE_ID {
             return Err(VoiceError::new(
                 "Expected the shared note/phone feature module",
             ));
@@ -39,6 +40,38 @@ impl<'a> FeatureNetwork<'a> {
             .collect();
         if words[2..].contains(&0) {
             return Err(VoiceError::new("Feature dimensions must be nonzero"));
+        }
+        if node.type_id==PHONETIC_FEATURE_TYPE_ID{
+            let projection=PhoneticProjection::prepare(tree,index)?;
+            let configuration=FeatureConfiguration{
+                style_channels:words[0],condition_channels:words[1],
+                phone_embedding_channels:words[2],language_embedding_channels:words[3],
+                note_channels:words[4],phone_channels:words[7],
+                position_channels:words[6],frame_channels:words[5],
+            };
+            let (note_input_channels,note_output)=affine_shape(tree,children[2])?;
+            if note_output!=configuration.note_channels ||
+                affine_shape(tree,children[4])? != (words[2]+words[3]+words[4],words[7]){
+                return Err(VoiceError::new("Phonetic note/phone projection dimensions disagree"));
+            }
+            if words[0]==0{
+                if !is_empty_slot(tree,children[3])?{
+                    return Err(VoiceError::new("Absent phonetic style requires empty slot"));
+                }
+            }else if affine_shape(tree,children[3])? != (words[0],words[4]) || words[4]!=words[7]{
+                return Err(VoiceError::new("Phonetic style projection dimensions disagree"));
+            }
+            if !is_empty_slot(tree,children[7])? || !is_empty_slot(tree,children[8])?{
+                return Err(VoiceError::new("Unexpected phonetic frame projection ownership"));
+            }
+            let expanded=note_input_channels+words[4]+words[7]+2*words[6]+words[0]+words[1];
+            match &tree.node(children[9])?.module{
+                PreparedModule::Conditional(head) if head.input_channels==expanded &&
+                    head.output_channels==words[5] && head.condition_channels==0=>{},
+                _=>return Err(VoiceError::new("Phonetic expanded frame program dimensions disagree")),
+            }
+            return Ok(Self{tree,children,configuration,note_input_channels,
+                phone_embedding:None,language_embedding:None,phonetic_projection:Some(projection)});
         }
         let configuration = FeatureConfiguration {
             style_channels: words[0],
@@ -91,8 +124,9 @@ impl<'a> FeatureNetwork<'a> {
             children,
             configuration,
             note_input_channels,
-            phone_embedding,
-            language_embedding,
+            phone_embedding:Some(phone_embedding),
+            language_embedding:Some(language_embedding),
+            phonetic_projection:None,
         })
     }
 }
