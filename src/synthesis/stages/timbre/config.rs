@@ -131,3 +131,46 @@ impl TimbreLayout {
         })
     }
 }
+
+#[cfg(test)]
+mod architecture_tests{
+    use super::*;
+    use crate::synthesis::voice::embedded::Record;
+    fn fixture(sixteen:bool,valid_reserved:bool,valid_dims:bool)->PreparedTree{
+        let mut records=Vec::new();
+        let n=if sixteen{16}else{19};
+        for i in 0..n{
+            let mut bytes=vec![0;16];
+            if i==4||i==5{
+                bytes=vec![0x19,0xd7,0x8b,0x4c,0x9d,0x82,0x95,0xbe,0x5d,0x83,0x3b,0x1e,0x99,0x97,0x82,0x44];
+                bytes.extend(1u32.to_le_bytes());bytes.extend(1.0f32.to_le_bytes());
+            }else if sixteen&&i==6&&valid_reserved{
+                bytes=crate::synthesis::stages::f0::features::EMPTY_SLOT_TYPE_ID.to_vec();
+            }
+            records.push(Record{bytes,children:vec![]});
+        }
+        let mut bytes=if sixteen{TIMBRE16_ROOT_TYPE_ID.to_vec()}else{TIMBRE_ROOT_TYPE_ID.to_vec()};
+        let dimensions=if sixteen{vec![8u16,16,32]}else{vec![8u16,16,32,4]};
+        for d in dimensions{bytes.extend(d.to_le_bytes());}
+        if !valid_dims{bytes.push(0);}
+        records.push(Record{bytes,children:(0..n).collect()});
+        PreparedTree::prepare_embedded_records(records.into()).unwrap()
+    }
+    #[test]
+    fn roots_select_distinct_layouts_and_stride(){
+        let old=fixture(false,true,true);
+        let new=fixture(true,true,true);
+        let a=TimbreLayout::prepare(&old).unwrap();
+        let b=TimbreLayout::prepare(&new).unwrap();
+        assert!(matches!(a.architecture,TimbreArchitecture::Nineteen{encoder:9,decoder:11,..}));
+        assert!(matches!(b.architecture,TimbreArchitecture::Sixteen));
+        assert_eq!((a.stride,a.feature_network,a.refinement,a.sampler),(4,6,13,18));
+        assert_eq!((b.stride,b.feature_network,b.refinement,b.sampler),(1,7,10,15));
+    }
+    #[test]
+    fn malformed_header_and_reserved_module_are_rejected(){
+        assert!(TimbreLayout::prepare(&fixture(true,false,true)).is_err());
+        assert!(TimbreLayout::prepare(&fixture(true,true,false)).is_err());
+        assert!(TimbreLayout::prepare(&fixture(false,true,false)).is_err());
+    }
+}
