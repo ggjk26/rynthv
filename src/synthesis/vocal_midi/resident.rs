@@ -90,18 +90,25 @@ fn key(config:&Config,args:&[OsString])->Option<Key>{
     Some(Key{backend,action:action.into(),python,python_path,device:args.get(device_idx)?.to_str()?.into(),roots,models})
 }
 
+struct ProbeMemo{
+    python:FileStamp,
+    args:Vec<OsString>,
+    message:String,
+    checked:Instant,
+}
 #[derive(Default)]
 struct Pool{
     qwen:Option<Worker>,
     demucs:Option<Worker>,
+    probe:Option<ProbeMemo>,
 }
 impl Pool{
     fn slot(&mut self,backend:Backend)->&mut Option<Worker>{
         match backend{Backend::Qwen=>&mut self.qwen,Backend::Demucs=>&mut self.demucs}
     }
-    fn clear(&mut self){self.qwen.take();self.demucs.take();}
+    fn clear(&mut self){self.qwen.take();self.demucs.take();self.probe.take();}
 }
-static POOL:Mutex<Pool>=Mutex::new(Pool{qwen:None,demucs:None});
+static POOL:Mutex<Pool>=Mutex::new(Pool{qwen:None,demucs:None,probe:None});
 
 struct Worker{
     key:Key,
@@ -246,6 +253,22 @@ pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Dur
     if !config.reuse_models || matches!(std::env::var("RYNTHV_VOCAL_MODEL_REUSE").as_deref(),Ok("0")){
         pool.clear();
         return run_once(config,args,cancel,timeout);
+    }
+    if action=="probe_runtime"{
+        // Automatic discovery otherwise imports PyTorch/CUDA in a fresh
+        // process on every conversion, even when the models are still warm.
+        // User-requested Probe/ProbeExtra remain real checks.
+        if let Some(python)=config.python_path().ok().and_then(|p|stamp(&p)){
+            if let Some(memo)=pool.probe.as_ref(){
+                if memo.python==python&&memo.args.as_slice()==args&&memo.checked.elapsed()<Duration::from_secs(60){
+                    publish("Python environment","Reusing recent successful runtime check");
+                    return Ok(memo.message.clone());
+                }
+            }
+            let message=run_once(config,args,cancel,timeout)?;
+            pool.probe=Some(ProbeMemo{python,args:args.to_vec(),message:message.clone(),checked:Instant::now()});
+            return Ok(message);
+        }
     }
     let Some(key)=key(config,args)else{
         // Unknown model layout: use a cold process instead of an unsafe key.
