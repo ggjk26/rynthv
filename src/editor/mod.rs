@@ -49,12 +49,29 @@ pub struct Editor {
 }
 impl Editor {
     pub fn new(project: Project) -> Self {
-        let track = project
+        let mut vocals = project
             .tracks
             .iter()
-            .find(|t| !t.is_instrumental())
-            .unwrap_or(&project.tracks[0]);
-        let reference = track.visible_references().next().map(|r| r.id);
+            .filter(|track| !track.is_instrumental());
+        let fallback = vocals.clone().next().unwrap_or(&project.tracks[0]);
+        let (track, reference) = vocals
+            .find_map(|track| {
+                track
+                    .visible_references()
+                    .filter_map(|reference| {
+                        let group = project.group(&reference.group_id)?;
+                        let start = group
+                            .notes
+                            .iter()
+                            .filter_map(|note| reference.note_range(note))
+                            .map(|(start, _)| start)
+                            .min()?;
+                        Some((start, reference.id))
+                    })
+                    .min_by_key(|&(start, _)| start)
+                    .map(|(_, reference)| (track, Some(reference)))
+            })
+            .unwrap_or_else(|| (fallback, fallback.visible_references().next().map(|r| r.id)));
         Self {
             track: track.id,
             reference,

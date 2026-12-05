@@ -109,7 +109,7 @@ impl CubicSegment {
             0.0
         };
         let linear_slope =
-            f64::from((right_value - left_value) / width) * (1.0 - f64::from(weight));
+            f64::from(right_value - left_value) * (1.0 - f64::from(weight));
         let left_slope =
             (right_value - previous_value as f32) / (right_time - previous_time) as f32;
         let right_slope = (next_value as f32 - left_value) / (next_time - left_time) as f32;

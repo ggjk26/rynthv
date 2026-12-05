@@ -22,7 +22,9 @@ pub struct TimbreRequest<'a> {
     /// The duration model's paired boundary/transition predictions.
     pub phone_impulses: Option<&'a [Option<PhoneImpulse>]>,
     pub frame_controls: Option<&'a [FrameControl]>,
-    /// Full-rate, full-owner vocal-mode weights in the model's style order.
+    /// Full-rate weights in model style order. For native SV2, primary is
+    /// timbre (first sampler), secondary is pronunciation (refinement).
+    /// DDS callers retain their own family-specific ordering.
     pub primary_style_weights: Option<&'a Sequence>,
     pub secondary_style_weights: Option<&'a Sequence>,
     pub requested_frame: usize,
@@ -167,6 +169,14 @@ impl<'tree> TimbreNetwork<'tree> {
                 impulse: request.phone_impulses.and_then(|values| values[index]),
             })
             .collect();
+        // The model header, not the default Mo Xu configuration, owns the
+        // temporal stride and both stochastic input widths.
+        let config = RecordsConfig {
+            stride: self.layout.stride,
+            ppg_width: self.layout.ppg_noise_channels,
+            timbre_width: self.layout.timbre_noise_channels,
+            ..*config
+        };
         let records = config.prepare(RecordsInput {
             phones: &acoustic_phones,
             notes: request.note_modulation,

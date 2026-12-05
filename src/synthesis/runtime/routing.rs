@@ -85,13 +85,17 @@ impl Runtime {
             }
             let worker = (|| {
                 let entry = self.library.entry(&key).ok_or("声库不在当前目录中")?;
-                let dictionaries = self
-                    .dictionaries()
-                    .filter(|p| p.is_dir())
-                    .ok_or("请设置有效的 clf-data 词典目录")?;
+                let dictionaries = self.dictionaries().map(|path| {
+                    if path.is_dir() {
+                        Ok(path.to_owned())
+                    } else {
+                        Err(format!("配置的词典目录无效：{}", path.display()))
+                    }
+                }).transpose()?;
                 worker::Worker::spawn(
                     entry.directory.clone(),
-                    dictionaries.to_owned(),
+                    dictionaries,
+                    self.library.settings.voice_resources(),
                     self.repaint.clone(),
                 )
             })();
@@ -108,6 +112,11 @@ impl Runtime {
     }
 
     pub fn sync_project(&mut self, project: &Project, revision: u64) {
+        if self.pending_quality_export.as_ref().is_some_and(|queued| queued.revision != revision) {
+            self.pending_quality_export = None;
+            self.export_result = Some(Err("工程在高音质导出准备期间发生更改，请重新导出。".into()));
+            self.update_render_mode();
+        }
         self.instrumentals.reconcile(project, &self.repaint);
         if self.last_revision == Some(revision)
             && self.last_audio_generation == self.instrumentals.generation
@@ -125,7 +134,8 @@ impl Runtime {
             .collect();
         self.metronome.update(project);
         self.planner
-            .update(project, revision, |owner| identities.get(&owner).cloned());
+            .update_with_kernel(project, revision, crate::synthesis::cpu::kernel(self.ensembles.quality_active),
+                |owner| identities.get(&owner).cloned());
         self.sync_visuals();
         self.sync_phonemes();
         let solo = crate::synthesis::mixing_options::validate_project_mixer(
@@ -164,37 +174,50 @@ impl Runtime {
                         worker.send(worker::Command::Reset);
                     }
                     voice.live = None;
-                    voice.audio = None;
+                    voice.source_reported = false;
                     voice.owners.clear();
+                    voice.waiting = false;
+                    voice.stats = Default::default();
+                    voice.failures.clear();
+                    voice.progress = None;
                     voice.plan = RenderPlan::default();
                     voice.revision = self.request_serial;
                 }
+                self.piano = None;
+                self.source_end_seconds.set(0.0);
                 self.playback.clear();
                 self.aggregate_voices();
                 return;
             }
         }
-        self.dispatch_voices();
+        self.prepare_effects(project);
+        self.dispatch_voices(project);
         self.aggregate_voices();
         self.prepare_recordings(project);
+        self.prepare_piano(project);
         self.refresh_playback();
     }
 
-    fn dispatch_voices(&mut self) {
+    fn dispatch_voices(&mut self, project: &Project) {
+        let mut ensembles = self.expand_ensembles(project);
         let plan = self.planner.plan();
         for (key, voice) in &mut self.voices {
-            let requests: BTreeMap<_, _> = plan
+            let mut requests: BTreeMap<_, _> = plan
                 .requests
                 .iter()
                 .filter(|(id, _)| self.routes.get(id) == Some(key))
                 .map(|(&id, r)| (id, r.clone()))
                 .collect();
-            let output_controls = plan
+            let mut output_controls: BTreeMap<_, _> = plan
                 .output_controls
                 .iter()
                 .filter(|(id, _)| requests.contains_key(id))
                 .map(|(&id, c)| (id, c.clone()))
                 .collect();
+            for (request, controls) in ensembles.remove(key).into_iter().flatten() {
+                output_controls.insert(request.owner, controls);
+                requests.insert(request.owner, request);
+            }
             let unchanged = voice.solo == self.solo_tracks
                 && voice.plan.output_controls == output_controls
                 && voice.plan.requests.len() == requests.len()
@@ -230,7 +253,7 @@ impl Runtime {
             voice.revision = self.request_serial;
             voice.solo = self.solo_tracks.clone();
             voice.live = None;
-            voice.audio = None;
+            voice.source_reported = false;
             voice.owners.clear();
             voice.failures.clear();
             voice.stats = Default::default();

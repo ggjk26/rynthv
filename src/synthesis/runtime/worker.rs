@@ -11,10 +11,10 @@ use super::{
     events::{Events, WakeOnExit},
 };
 use crate::synthesis::{
-    audio::{LiveAudio, RenderedAudio},
     plan::{OwnerId, RenderPlan},
     render_cache::{CacheStats, PublishedOwner},
     rendered::{PhonemeSnapshot, VisualPatch, VisualSnapshot},
+    voice::VoiceResources,
 };
 use runner::run;
 use std::{
@@ -64,11 +64,10 @@ pub(super) enum Event {
     },
     Source {
         revision: u64,
-        source: Option<Arc<LiveAudio>>,
+        source: Option<super::mixer::TrackSources>,
     },
     Publication {
         revision: u64,
-        audio: Option<Arc<RenderedAudio>>,
         owners: Vec<PublishedOwner>,
         visuals: BTreeMap<OwnerId, VisualSnapshot>,
     },
@@ -97,7 +96,8 @@ pub(super) struct Worker {
 impl Worker {
     pub fn spawn(
         path: PathBuf,
-        dictionaries: PathBuf,
+        dictionaries: Option<PathBuf>,
+        resources: VoiceResources,
         repaint: eframe::egui::Context,
     ) -> Result<Self, String> {
         let (tx, commands) = mpsc::channel();
@@ -113,6 +113,7 @@ impl Worker {
                 run(
                     path,
                     dictionaries,
+                    resources,
                     commands,
                     Events::new(events, repaint),
                     running,

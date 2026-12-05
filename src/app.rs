@@ -1,5 +1,7 @@
 mod instrumental;
+mod daw;
 mod midi;
+mod phoneme_freeze;
 mod voice;
 pub use midi::{MidiImport, MidiImportMode, MidiImportPhase};
 
@@ -7,10 +9,11 @@ use crate::{
     editor::Editor,
     model::*,
     storage, synthesis,
-    ui::{self, state::ViewState},
+    ui::{self, settings::UiLanguage, state::ViewState},
 };
 use eframe::egui::*;
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -24,14 +27,18 @@ pub enum FileAction {
 }
 pub struct App {
     pub editor: Editor,
+    pub daw: Option<daw::DawEditor>,
     pub synthesis: synthesis::runtime::Runtime,
     pub view: ViewState,
     pub preferences: ui::settings::Preferences,
+    pub graphics: ui::settings::GraphicsInfo,
     pub path: Option<PathBuf>,
     pub error: Option<String>,
     pub settings: bool,
     pub voice_manager: bool,
     pub about: bool,
+    pub cpu_tool: ui::cpu_tool::Tool,
+    pub decoration: Option<ui::pitch_decoration::Draft>,
     pub piano_tool: ui::piano::Tool,
     pub piano_anchor: ui::piano::AnchorSelection,
     pub parameter_lane: ui::lanes::ParameterSelection,
@@ -43,15 +50,22 @@ pub struct App {
     pub piano_collapsed: bool,
     pub piano_audition: ui::piano::KeyboardAudition,
     pub view_pan: ui::view_pan::ViewPan,
+    pub selected_tracks: BTreeSet<EntityId>,
+    pub selected_groups: BTreeSet<EntityId>,
+    /// UI gesture flag: while dragging the playing ruler the editor retains
+    /// its playing state, but the audio device is stopped until release.
+    pub scrubbing_playhead: bool,
     pub gesture: Option<ui::piano::Gesture>,
     pub group_gesture: Option<ui::group_edit::GroupGesture>,
     pub audio_drag: Option<ui::instrumental::AudioDrag>,
     pub audio_import: Option<instrumental::AudioImport>,
     pub midi_import: Option<MidiImport>,
+    pub vocal_midi: ui::settings::VocalMidiTool,
     pub rename: Option<ui::rename::Rename>,
     pub time_edit: Option<ui::time_edit::TimeEdit>,
     pub bpm_edit: Option<ui::tempo_input::BpmEdit>,
     pub lyric: Option<ui::piano::LyricEdit>,
+    pub phoneme_text: Option<ui::piano::PhonemeTextEdit>,
     pub fill_lyrics: Option<ui::fill_lyrics::FillLyrics>,
     pub pending: Option<FileAction>,
     pub allow_close: bool,
@@ -62,7 +76,13 @@ pub struct App {
     last_persist: Instant,
 }
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        path: Option<PathBuf>,
+        backend: ui::settings::GraphicsBackend,
+        preferences: ui::settings::Preferences,
+        preferences_error: Option<String>,
+    ) -> Self {
         ui::theme::install(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let mut error = ui::theme::fonts(&cc.egui_ctx).err();
@@ -89,32 +109,37 @@ impl App {
                 Err(e) => error = Some(format!("无法读取工作区：{e}")),
             }
         }
-        let preferences = match settings_path
-            .as_ref()
-            .map(|path| ui::settings::Preferences::load(&path.with_file_name("preferences.json")))
-            .transpose()
-        {
-            Ok(preferences) => preferences.unwrap_or_default(),
-            Err(message) => {
-                error = Some(message);
-                ui::settings::Preferences::default()
-            }
-        };
+        error = preferences_error.or(error);
         preferences.apply(&cc.egui_ctx);
+        synthesis::tuning::configure(&preferences.tuning);
+        // Start device discovery while the editor loads, rather than blocking
+        // the first large acoustic projection on Python/Torch startup.
+        if synthesis::tuning::active().backend != synthesis::tuning::Backend::Cpu {
+            synthesis::inference::affine::device::probe();
+        }
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
         let last_preferences =
             serde_json::to_string_pretty(&preferences).expect("valid interface preferences");
+        let graphics = ui::settings::GraphicsInfo::from_context(
+            cc,
+            backend,
+            preferences.graphics_backend,
+        );
         let mut app = Self {
-            editor: Editor::new(Project::default()),
+            editor: Editor::new(Self::blank_project(preferences.language)),
+            daw: None,
             synthesis: synthesis::runtime::Runtime::new(cc.egui_ctx.clone()),
             view,
             preferences,
+            graphics,
             path: None,
             error,
             settings: false,
             voice_manager: false,
             about: false,
+            cpu_tool: ui::cpu_tool::Tool::default(),
+            decoration: None,
             piano_tool: ui::piano::Tool::NoteSelect,
             piano_anchor: ui::piano::AnchorSelection::default(),
             parameter_lane: ui::lanes::ParameterSelection::default(),
@@ -126,15 +151,20 @@ impl App {
             piano_collapsed: false,
             piano_audition: ui::piano::KeyboardAudition::default(),
             view_pan: ui::view_pan::ViewPan::default(),
+            selected_tracks: BTreeSet::new(),
+            selected_groups: BTreeSet::new(),
+            scrubbing_playhead: false,
             gesture: None,
             group_gesture: None,
             audio_drag: None,
             audio_import: None,
             midi_import: None,
+            vocal_midi: Default::default(),
             rename: None,
             time_edit: None,
             bpm_edit: None,
             lyric: None,
+            phoneme_text: None,
             fill_lyrics: None,
             pending: None,
             allow_close: false,
@@ -159,6 +189,8 @@ impl App {
                 self.synthesis.reset_project();
                 self.path = Some(path);
                 self.gesture = None;
+                self.selected_tracks.clear();
+        self.selected_groups.clear();
                 self.piano_anchor = ui::piano::AnchorSelection::default();
                 self.parameter_lane = ui::lanes::ParameterSelection::default();
                 self.phoneme_editing = ui::phonemes::PhonemeEditing::default();
@@ -170,43 +202,64 @@ impl App {
                 self.time_edit = None;
                 self.bpm_edit = None;
                 self.lyric = None;
+                self.phoneme_text = None;
                 self.fill_lyrics = None;
                 let reference = self.editor.active_ref();
                 let first = reference.and_then(|r| {
                     self.editor.notes().iter().find_map(|n| {
                         r.note_range(n)
-                            .map(|(start, _)| (start, n.pitch + r.pitch_offset))
+                            .map(|(start, _)| (start, n.pitch.saturating_add(r.pitch_offset)))
                     })
                 });
-                self.view.piano.start = beats(first.map_or_else(
+                let start = beats(first.map_or_else(
                     || reference.map_or(0, |r| r.blick_absolute_begin),
                     |(start, _)| start,
                 ))
                 .floor()
                 .max(0.0);
-                if let Some((_, pitch)) = first {
-                    self.view.top_pitch = (pitch + 9).clamp(12, 127) as f32;
+                self.view.arrangement.start = start;
+                self.view.piano.start = start;
+                if reference
+                    .and_then(GroupRef::system_pitch_curve)
+                    .is_some_and(|curve| !curve.points.is_empty())
+                {
+                    let pitch = AutomationTarget::Parameter(Parameter::Pitch);
+                    if let Some(lane) = self.view.lanes.iter_mut().find(|lane| lane.foreground == pitch) {
+                        lane.visible = true;
+                    } else if self.view.lanes.len() < 16 {
+                        self.view.lanes.push(ui::state::Lane::new());
+                    }
                 }
+                if let Some((_, pitch)) = first {
+                    self.view.top_pitch = pitch.saturating_add(9).clamp(12, 127) as f32;
+                }
+                if let Some(daw)=self.daw.as_mut() { daw.blocked=false; self.path=None; self.publish_daw(true); }
             }
             Err(e) => self.error = Some(e),
         }
     }
-    pub fn save_project(&mut self, save_as: bool) -> bool {
+    fn finish_project_edits(&mut self) {
         ui::phonemes::phoneme_deactivate(self);
         ui::piano::cancel_audition(self);
         ui::tempo_input::finish(self);
         self.commit_lyric();
+        self.commit_phoneme_text();
         self.editor.finish();
-        let path = if save_as || self.path.is_none() {
-            let name = self
-                .path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("未命名.svp");
+    }
+
+    pub fn save_project(&mut self, save_as: bool) -> bool {
+        self.finish_project_edits();
+        if self.daw.is_some() && !save_as {
+            if !self.publish_daw(true) { return false; }
+            self.editor.mark_saved();
+            self.status=self.preferences.language.text("已保存到宿主状态","Saved to host state","ホスト状態に保存しました").into();
+            return true;
+        }
+        let lang = self.preferences.language;
+        let path = if save_as || self.path.as_deref().is_none_or(|path| !storage::is_native_path(path)) {
             rfd::FileDialog::new()
-                .add_filter("Synthesizer V 工程", &["svp"])
-                .set_file_name(name)
+                .add_filter(lang.text("RynthV 工程", "RynthV project", "RynthV プロジェクト"), &["rvp"])
+                .set_file_name(self.project_file_name("rvp"))
                 .save_file()
         } else {
             self.path.clone()
@@ -214,14 +267,14 @@ impl App {
         let Some(mut path) = path else {
             return false;
         };
-        if path.extension().is_none() {
-            path.set_extension("svp");
+        if !storage::is_native_path(&path) {
+            path.set_extension("rvp");
         }
         match storage::save(&path, &self.editor.project) {
             Ok(()) => {
                 self.editor.mark_saved();
                 self.path = Some(path);
-                self.status = "工程已保存".into();
+                self.status = self.preferences.language.text("工程已保存", "Project saved", "プロジェクトを保存しました").into();
                 true
             }
             Err(e) => {
@@ -230,12 +283,49 @@ impl App {
             }
         }
     }
+    fn project_file_name(&self, extension: &str) -> String {
+        let stem = self.path.as_ref().and_then(|path| path.file_stem())
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(self.preferences.language.untitled());
+        format!("{stem}.{extension}")
+    }
+
+    fn blank_project(lang: UiLanguage) -> Project {
+        let mut project = Project::default();
+        project.tracks[0].name = lang.track_name(1);
+        project.render_config.insert("filename".into(), lang.untitled().into());
+        project
+    }
+
+    pub fn add_track(&mut self) {
+        let name = self.preferences.language.track_name(self.editor.project.tracks.len() + 1);
+        self.editor.add_track(name);
+    }
+
+    pub fn export_svp(&mut self) {
+        self.finish_project_edits();
+        let lang = self.preferences.language;
+        let Some(mut path) = rfd::FileDialog::new()
+            .add_filter(lang.text("Synthesizer V 工程", "Synthesizer V project", "Synthesizer V プロジェクト"), &["svp"])
+            .set_file_name(self.project_file_name("svp"))
+            .save_file()
+        else { return };
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svp")) {
+            path.set_extension("svp");
+        }
+        match storage::export_svp(&path, &self.editor.project) {
+            Ok(()) => self.status = lang.text("已导出 SVP", "SVP exported", "SVP を書き出しました").into(),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
     pub fn request_file(&mut self, action: FileAction, ctx: &Context) {
         ui::phonemes::phoneme_deactivate(self);
         ui::piano::cancel_audition(self);
         ui::tempo_input::finish(self);
         self.time_edit = None;
         self.commit_lyric();
+        self.commit_phoneme_text();
         self.fill_lyrics = None;
         self.editor.finish();
         if self.editor.dirty() {
@@ -248,6 +338,8 @@ impl App {
         ui::phonemes::phoneme_deactivate(self);
         self.midi_import = None;
         self.gesture = None;
+        self.selected_tracks.clear();
+        self.selected_groups.clear();
         self.piano_anchor = ui::piano::AnchorSelection::default();
         self.parameter_lane = ui::lanes::ParameterSelection::default();
         self.phoneme_editing = ui::phonemes::PhonemeEditing::default();
@@ -259,17 +351,20 @@ impl App {
         self.rename = None;
         self.time_edit = None;
         self.lyric = None;
+        self.phoneme_text = None;
         self.fill_lyrics = None;
         self.bpm_edit = None;
         match action {
             FileAction::New => {
-                self.editor = Editor::new(Project::default());
+                self.editor = Editor::new(Self::blank_project(self.preferences.language));
                 self.synthesis.reset_project();
                 self.path = None;
+                if let Some(daw)=self.daw.as_mut() {daw.blocked=false;}
+                self.publish_daw(true);
             }
             FileAction::Open => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Synthesizer V 工程", &["svp"])
+                    .add_filter(self.preferences.language.text("工程文件", "Project files", "プロジェクトファイル"), &["rvp", "svp"])
                     .pick_file()
                 {
                     self.open_path(path);
@@ -294,12 +389,20 @@ impl App {
                 id: note.id,
                 text: note.lyrics.clone(),
                 focus: true,
+                composing: false,
             });
         }
     }
     pub fn commit_lyric(&mut self) {
         if let Some(lyric) = self.lyric.take() {
             self.editor.set_lyric(lyric.id, lyric.text);
+        }
+    }
+    pub fn commit_phoneme_text(&mut self) {
+        if let Some(edit) = self.phoneme_text.take()
+            && self.editor.reference == Some(edit.reference)
+        {
+            self.editor.set_single_note_phonemes(edit.id, edit.text);
         }
     }
     fn persist_layout(&mut self) {
@@ -332,20 +435,21 @@ impl App {
         }
     }
     fn dialogs(&mut self, ctx: &Context) {
+        let lang = self.preferences.language;
         if let Some(action) = self.pending {
             Modal::new(Id::new("unsaved")).show(ctx, |ui| {
-                ui.heading("保存工程更改？");
-                ui.label("当前工程包含尚未保存的编辑。");
+                ui.heading(lang.text("保存工程更改？", "Save project changes?", "プロジェクトの変更を保存しますか？"));
+                ui.label(lang.text("当前工程包含尚未保存的编辑。", "The current project has unsaved changes.", "現在のプロジェクトには未保存の変更があります。"));
                 ui.horizontal(|ui| {
-                    if ui.button("保存").clicked() && self.save_project(false) {
+                    if ui.button(lang.text("保存", "Save", "保存")).clicked() && self.save_project(false) {
                         self.pending = None;
                         self.perform_file(action, ctx);
                     }
-                    if ui.button("不保存").clicked() {
+                    if ui.button(lang.text("不保存", "Don't save", "保存しない")).clicked() {
                         self.pending = None;
                         self.perform_file(action, ctx);
                     }
-                    if ui.button("取消").clicked() {
+                    if ui.button(lang.text("取消", "Cancel", "キャンセル")).clicked() {
                         self.pending = None;
                     }
                 });
@@ -354,33 +458,29 @@ impl App {
         if let Some(error) = self.error.clone() {
             Modal::new(Id::new("error")).show(ctx, |ui| {
                 ui.set_max_width(480.0);
-                ui.heading("操作未完成");
-                ui.label(error);
-                if ui.button("确定").clicked() {
+                ui.heading(lang.text("操作未完成", "Operation incomplete", "操作を完了できませんでした"));
+                ui.label(lang.diagnostic(&error));
+                if ui.button(lang.text("确定", "OK", "確認")).clicked() {
                     self.error = None;
                 }
             });
         }
         if self.about {
-            Modal::new(Id::new("about")).show(ctx, |ui| {
-                ui.heading(format!("RynthV {}", env!("CARGO_PKG_VERSION")));
-                ui.label("Rust + egui 歌声合成引擎");
-                ui.label("多音轨编辑、歌词与音高调整、MIDI 导入和 WAV 导出。");
-                ui.label("支持 Windows 和 Linux。");
-                if ui.button("关闭").clicked() {
-                    self.about = false;
-                }
-            });
+            ui::about::show(self, ctx);
         }
         if self.settings {
             ui::settings::show(self, ctx);
-        }
+        }else{self.vocal_midi.stop_review_audio();}
         ui::voice_library::dialogs(self, ctx);
     }
 }
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let lang = self.preferences.language;
         let ctx = ui.ctx().clone();
+        ctx.data_mut(|data| data.insert_temp(
+            Id::new("toolbar-hover-status"), String::new()
+        ));
         ui::piano::begin_keyboard_frame(self, &ctx);
         self.synthesis.poll();
         self.poll_audio_import();
@@ -390,11 +490,20 @@ impl eframe::App for App {
             self.request_file(FileAction::Close, &ctx);
         }
         let audio_seconds = self.synthesis.playback_clock(self.editor.transport.playing);
-        let looped = self.editor.transport.update(
-            &self.editor.project.time,
-            self.editor.project.end().max(32 * QUARTER),
-            audio_seconds,
-        );
+        let was_scrubbing = self.scrubbing_playhead;
+        let looped = if was_scrubbing {
+            // The device has been silenced for an interactive seek. Do not
+            // overwrite the user's cursor with a stale playback clock.
+            false
+        } else {
+            self.editor.transport.update(
+                &self.editor.project.time,
+                self.editor.project.end().max(32 * QUARTER)
+                    .max(self.editor.project.time.position_at(self.synthesis.playback_end_seconds())),
+                audio_seconds,
+            )
+        };
+        self.scrubbing_playhead = false;
         let transport_position = self.editor.transport.position;
         if self.editor.transport.playing {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -405,6 +514,7 @@ impl eframe::App for App {
             && !self.voice_manager
             && self.synthesis.context_import.dialog.is_none()
             && !self.about
+            && self.decoration.is_none()
             && self.rename.is_none()
             && self.time_edit.is_none()
             && self.bpm_edit.is_none()
@@ -420,7 +530,7 @@ impl eframe::App for App {
                 .as_ref()
                 .and_then(|p| p.file_stem())
                 .and_then(|p| p.to_str())
-                .unwrap_or("未命名"),
+                .unwrap_or(lang.untitled()),
             if self.editor.dirty() { " *" } else { "" }
         );
         ctx.send_viewport_cmd(ViewportCommand::Title(title));
@@ -453,27 +563,38 @@ impl eframe::App for App {
         if self.preferences.show_status_bar {
             let mut status_ui = ui::child(ui, status.shrink2(vec2(8.0, 1.0)), "status");
             status_ui.horizontal(|ui| {
-                let hint = if self.status.is_empty() && self.piano_tool == ui::piano::Tool::PitchAnchor {
-                    "双击创建控制点 · 拖动框选 / 移动 · 四边手柄缩放 · Delete 删除 · Esc 取消 · Ctrl+Z 撤销"
+                let hovered = ctx.data(|data| data.get_temp::<String>(Id::new("toolbar-hover-status")))
+                    .unwrap_or_default();
+                let hint = if !hovered.is_empty() {
+                    hovered.as_str()
+                } else if self.status.is_empty() && self.piano_tool == ui::piano::Tool::PitchAnchor {
+                    lang.text("双击创建控制点 · 拖动框选 / 移动 · 四边手柄缩放 · Delete 删除 · Esc 取消 · Ctrl+Z 撤销", "Double-click to add control points · Drag to select / move · Resize by handles · Delete · Esc · Ctrl+Z", "ダブルクリックで制御点を追加 · ドラッグで選択／移動 · ハンドルで拡縮 · Delete · Esc · Ctrl+Z")
                 } else if self.status.is_empty() && self.piano_tool == ui::piano::Tool::PitchDraw {
-                    "左键拖动绘制音高 · 右键拖动擦除 · Esc 取消本次绘制 · Ctrl+Z 撤销 · 中键拖动视野"
+                    lang.text("左键拖动绘制音高 · 右键拖动擦除 · Esc 取消本次绘制 · Ctrl+Z 撤销 · 中键拖动视野", "Drag left button to draw pitch · Right button to erase · Esc cancel · Ctrl+Z undo · Middle button to pan", "左ドラッグでピッチ描画 · 右ドラッグで消去 · Esc キャンセル · Ctrl+Z 元に戻す · 中ドラッグで移動")
                 } else if self.status.is_empty() {
-                    "双击创建音符 · 拖动框选 · 中键拖动视野 · Shift+滚轮水平移动 · Ctrl+滚轮缩放"
+                    lang.text("双击创建音符 · 拖动框选 · 中键拖动视野 · Shift+滚轮水平移动 · Ctrl+滚轮缩放", "Double-click to add notes · Drag to select · Middle-drag to pan · Shift+wheel horizontally · Ctrl+wheel zoom", "ダブルクリックでノート追加 · ドラッグで範囲選択 · 中ドラッグで移動 · Shift+ホイールで横移動 · Ctrl+ホイールでズーム")
                 } else {
-                    &self.status
+                    lang.editor_message(&self.status)
                 };
                 ui.label(RichText::new(hint).size(11.0).color(ui::theme::MUTED));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(self.synthesis.status())
+                        RichText::new(lang.runtime_status(self.synthesis.status()))
                             .size(11.0)
                             .color(ui::theme::MUTED),
                     );
+                    ui.label(
+                        RichText::new(format!("{} ·", self.graphics.active_backend))
+                            .size(11.0)
+                            .color(ui::theme::GREEN.gamma_multiply(0.75)),
+                    ).on_hover_text(&self.graphics.gpu_name);
                 });
             });
         }
         self.dialogs(&ctx);
         ui::rename::show(self, &ctx);
+        ui::pitch_decoration::show(self, &ctx);
+        ui::cpu_tool::show(self, &ctx);
         if self.pending.is_none() && self.error.is_none() {
             ui::time_edit::show(self, &ctx);
             ui::fill_lyrics::show(self, &ctx);
@@ -486,8 +607,11 @@ impl eframe::App for App {
         ui::lanes::end_parameter_frame(self, &ctx);
         ui::phonemes::end_phoneme_frame(self, &ctx);
         ui::panels::end_performance_frame(self, &ctx);
+        ui::panels::end_effect_frame(self, &ctx);
         ui::voice_library::end_parameter_frame(self, &ctx);
+        self.synthesis.set_render_preference(self.preferences.quality_rendering, self.preferences.export_high_quality);
         if !self.editor.is_editing() {
+            self.freeze_rendered_phonemes();
             self.synthesis
                 .sync_project(&self.editor.project, self.editor.revision);
         }
@@ -500,19 +624,22 @@ impl eframe::App for App {
                 .loop_seconds(&self.editor.project.time),
         );
         self.synthesis.sync_transport(
-            self.editor.transport.playing,
+            self.editor.transport.playing && !self.scrubbing_playhead,
             self.editor
                 .project
                 .time
                 .seconds_at(self.editor.transport.position)
                 .max(0.0),
-            looped || self.editor.transport.position != transport_position,
+            looped || self.editor.transport.position != transport_position
+                || was_scrubbing || self.scrubbing_playhead,
         );
+        self.poll_daw(&ctx);
         if self.last_persist.elapsed() > Duration::from_secs(3) {
             self.persist_layout();
         }
     }
     fn on_exit(&mut self) {
+        if self.daw.is_some() { self.finish_project_edits(); self.publish_daw(true); }
         ui::piano::cancel_audition(self);
         self.persist_layout();
     }

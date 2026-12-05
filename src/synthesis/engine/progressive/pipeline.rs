@@ -47,9 +47,13 @@ pub(super) struct Pipeline {
 }
 
 impl Pipeline {
-    pub fn new(tree: Arc<PreparedTree>) -> Result<Self> {
+    pub fn new(
+        tree: Arc<PreparedTree>,
+        family: crate::synthesis::voice::VoiceFamily,
+    ) -> Result<Self> {
         let cancellation = Cancellation::child(execution::current());
         let worker_cancellation = cancellation.clone();
+        let kernel = execution::kernel();
         let (input, inputs) = mpsc::sync_channel(MAX_OUTSTANDING);
         // Outstanding accounting bounds this queue too. An unblocked sender
         // lets Drop close both ends and join even when no result is requested.
@@ -59,17 +63,20 @@ impl Pipeline {
         let worker = thread::Builder::new()
             .name("rynthv-vocoder".into())
             .spawn(move || {
-                execution::scope(worker_cancellation, || {
-                    let result = run(
-                        &tree,
-                        &inputs,
-                        &outputs,
-                        #[cfg(feature = "synth-profile")]
-                        profile,
-                    );
-                    if let Err(error) = result {
-                        let _ = outputs.send(Err(error));
-                    }
+                execution::with_kernel(kernel, || {
+                    execution::scope(worker_cancellation, || {
+                        let result = run(
+                            &tree,
+                            family,
+                            &inputs,
+                            &outputs,
+                            #[cfg(feature = "synth-profile")]
+                            profile,
+                        );
+                        if let Err(error) = result {
+                            let _ = outputs.send(Err(error));
+                        }
+                    })
                 });
             })?;
         Ok(Self {
@@ -178,7 +185,16 @@ impl Pipeline {
         if let Some(worker) = self.worker.take() {
             // Normal errors are sent through output. Drop cannot propagate a
             // panic, while an unexpected worker exit is reported by poll/wait.
-            let _ = worker.join();
+            if rayon::current_thread_index().is_some() {
+                // The vocoder may be waiting on an operator pool. Reclaim it off Rayon.
+                let _ = std::thread::Builder::new()
+                    .name("vocoder-reaper".into())
+                    .spawn(move || {
+                        let _ = worker.join();
+                    });
+            } else {
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -195,13 +211,16 @@ fn worker_stopped() -> VoiceError {
 
 fn run(
     tree: &PreparedTree,
+    family: crate::synthesis::voice::VoiceFamily,
     inputs: &Receiver<Input>,
     outputs: &mpsc::Sender<Result<Output>>,
     #[cfg(feature = "synth-profile")] profile: crate::synthesis::profiling::ParallelWork,
 ) -> Result<()> {
     execution::checkpoint()?;
     let started = Instant::now();
-    let mut vocoder = VocoderStage::prepare(tree)?.into_stream()?;
+    let mut vocoder = VocoderStage::prepare(tree)?
+        .calibrated(family)
+        .into_stream()?;
     let mut setup_ms = started.elapsed().as_secs_f64() * 1000.0;
     loop {
         execution::checkpoint()?;

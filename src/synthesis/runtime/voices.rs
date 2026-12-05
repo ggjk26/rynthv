@@ -1,6 +1,5 @@
 use super::{Runtime, VoiceState, worker};
 use crate::synthesis::{
-    audio::{LiveAudio, RenderedAudio},
     plan::RenderPlan,
     render_cache::{CacheStats, PublishedOwner},
     settings::VoiceSelection,
@@ -25,8 +24,8 @@ pub(super) struct VoiceSlot {
     pub waiting: bool,
     pub stats: CacheStats,
     pub failures: Vec<(crate::synthesis::plan::OwnerId, String)>,
-    pub live: Option<Arc<LiveAudio>>,
-    pub audio: Option<Arc<RenderedAudio>>,
+    pub live: Option<super::mixer::TrackSources>,
+    pub source_reported: bool,
     pub owners: Vec<PublishedOwner>,
 }
 impl VoiceSlot {
@@ -50,7 +49,7 @@ impl VoiceSlot {
             stats: CacheStats::default(),
             failures: Vec::new(),
             live: None,
-            audio: None,
+            source_reported: false,
             owners: Vec::new(),
         }
     }
@@ -59,6 +58,7 @@ impl Runtime {
     pub(super) fn poll_voices(&mut self) {
         let keys: Vec<_> = self.voices.keys().cloned().collect();
         let mut changed = false;
+        let mut playback_changed = false;
         for key in keys {
             loop {
                 let event = self
@@ -68,13 +68,19 @@ impl Runtime {
                     .map(|w| w.rx.try_recv());
                 match event {
                     Some(Ok(event)) => {
-                        self.receive_voice(&key, event);
+                        playback_changed |= self.receive_voice(&key, event);
                         changed = true;
                     }
                     Some(Err(TryRecvError::Disconnected)) => {
                         let v = self.voices.get_mut(&key).unwrap();
                         v.worker = None;
+                        // Nothing can complete pending PCM after the producer
+                        // exits. Keep completed sources available for playback.
+                        if !v.ready || v.waiting || v.stats.running > 0 || v.stats.queued > 0 {
+                            v.live = None;
+                        }
                         v.waiting = false;
+                        playback_changed = true;
                         if matches!(v.state, VoiceState::Loading) {
                             v.state = VoiceState::Failed("声库加载线程意外终止。".into());
                         } else if v.error.is_none() && !matches!(v.state, VoiceState::Failed(_)) {
@@ -93,10 +99,13 @@ impl Runtime {
         if changed {
             self.aggregate_voices();
         }
+        if playback_changed {
+            self.refresh_playback();
+        }
     }
-    fn receive_voice(&mut self, key: &VoiceSelection, event: worker::Event) {
+    fn receive_voice(&mut self, key: &VoiceSelection, event: worker::Event) -> bool {
         let Some(v) = self.voices.get_mut(key) else {
-            return;
+            return false;
         };
         match event {
             worker::Event::Voice { state, elapsed } => {
@@ -126,11 +135,9 @@ impl Runtime {
             }
             worker::Event::Publication {
                 revision,
-                audio,
                 owners,
                 visuals,
             } if revision == v.revision => {
-                v.audio = audio;
                 v.owners = owners;
                 self.complete_visuals(visuals);
             }
@@ -142,15 +149,15 @@ impl Runtime {
                 snapshots,
             } if revision == v.revision => self.complete_phonemes(snapshots),
             worker::Event::Source { revision, source } if revision == v.revision => {
-                let unchanged = v
-                    .live
-                    .as_ref()
-                    .zip(source.as_ref())
-                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+                let changed = match (&v.live, &source) {
+                    (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+                    (None, None) => false,
+                    _ => true,
+                };
+                let first_report = !v.source_reported;
+                v.source_reported = true;
                 v.live = source;
-                if !unchanged {
-                    self.refresh_playback();
-                }
+                return changed || first_report;
             }
             worker::Event::Status {
                 revision,
@@ -166,6 +173,7 @@ impl Runtime {
             }
             _ => {}
         }
+        false
     }
     pub(super) fn aggregate_voices(&mut self) {
         self.stats = CacheStats::default();

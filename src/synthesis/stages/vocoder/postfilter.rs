@@ -97,6 +97,13 @@ impl Postfilter {
         })
     }
 
+    /// Use the boundary convention of the legacy 13-child NHV program.
+    pub(super) fn with_native_boundaries(mut self) -> Self {
+        self.analysis = self.analysis.with_native_boundary();
+        self.synthesis = self.synthesis.with_native_boundary();
+        self
+    }
+
     /// Reset this state together with the `ModelRuntime` used to execute it.
     pub fn reset(&mut self) {
         self.analysis.reset();

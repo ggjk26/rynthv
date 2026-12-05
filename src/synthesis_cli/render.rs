@@ -13,6 +13,7 @@ pub fn run(
     inventory: &VoiceInventory,
     voice: &PreparedVoice,
 ) -> Result<Value, String> {
+    voice.ensure_renderable().map_err(|error| error.to_string())?;
     if fs::metadata(&args.input)
         .map_err(|error| error.to_string())?
         .len()
@@ -50,8 +51,18 @@ pub fn run(
         rynthv::synthesis::profiling::start();
     }
     let started = Instant::now();
-    let output = engine::synthesize(voice, identity, &phrase, |stage| {
+    let output = engine::synthesize_with_acoustic_observer(voice, identity, &phrase, |stage| {
         eprintln!("合成：{}", stage.label());
+        Ok(())
+    }, |acoustic| {
+        if let Some(path) = &args.dump_acoustic {
+            let bytes = serde_json::to_vec(&acoustic.values)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() > 16 * 1024 * 1024 {
+                return Err("Acoustic dump exceeds 16 MiB; use a shorter score".into());
+            }
+            rynthv::storage::atomic_write(path, &bytes)?;
+        }
         Ok(())
     })
     .map_err(|error| error.to_string());
@@ -63,6 +74,21 @@ pub fn run(
         rynthv::storage::atomic_write(path, &bytes)?;
     }
     let output = output?;
+    if let Some(path) = &args.dump_duration {
+        let duration = &output.state.duration;
+        let report = json!({
+            "schema": 1,
+            "start_seconds": output.state.prepared.phrase.start_seconds,
+            "frame_seconds": rynthv::synthesis::score::FRAME_SECONDS,
+            "predicted": duration.default_durations,
+            "applied": duration.durations,
+            "phones": output.state.prepared.phones.iter().map(|phone| json!({
+                "record_index": phone.note_index, "language": phone.language, "token": phone.token,
+            })).collect::<Vec<_>>(),
+        });
+        let bytes = serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?;
+        rynthv::storage::atomic_write(path, &bytes)?;
+    }
     let started = Instant::now();
     save_wav(&args.wav, &output.audio).map_err(|error| error.to_string())?;
     let wav_write_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -79,7 +105,28 @@ pub fn run(
         .sum::<f64>()
         / output.audio.samples().len() as f64)
         .sqrt();
+    // Diagnose the native components on the same visible timeline without
+    // the editor mixer, peak normalization or destructive postprocessing.
+    let components = &output.state.components;
+    let primary = components.component_samples(&output.audio, false)
+        .map_err(|error| error.to_string())?;
+    let secondary = components.component_samples(&output.audio, true)
+        .map_err(|error| error.to_string())?;
+    let power = |samples: &[f32]| samples.iter()
+        .map(|&v| f64::from(v).powi(2)).sum::<f64>();
+    let primary_power = power(primary);
+    let secondary_power = power(secondary);
+    let count = primary.len().max(1) as f64;
+    let total_power = primary_power + secondary_power;
     Ok(json!({
+        "native_components": {
+            "primary_rms": (primary_power / count).sqrt(),
+            "secondary_rms": (secondary_power / count).sqrt(),
+            "secondary_power_fraction": if total_power > 0.0 { secondary_power / total_power } else { 0.0 },
+            "primary_peak": primary.iter().fold(0.0_f32, |p, v| p.max(v.abs())),
+            "secondary_peak": secondary.iter().fold(0.0_f32, |p, v| p.max(v.abs())),
+            "note": "Native components are not stereo channels; fraction is computed before summation."
+        },
         "wav": args.wav,
         "sample_rate": output.audio.sample_rate(),
         "channels": output.audio.layout().channels(),

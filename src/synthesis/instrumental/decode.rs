@@ -11,6 +11,14 @@ use symphonia::core::{
 };
 
 pub(super) fn load(path: &Path) -> Result<AudioAsset, String> {
+    let audio=load_pcm(path,None)?;
+    let waveforms=(0..audio.layout().channels()).map(|c|Waveform::new_channel(&audio,c)).collect();
+    Ok(AudioAsset{audio,waveforms})
+}
+
+pub(super) fn load_pcm(path:&Path,cancel:Option<&std::sync::atomic::AtomicBool>)->Result<Arc<RenderedAudio>,String>{
+    let check=||if cancel.is_some_and(|c|c.load(std::sync::atomic::Ordering::Relaxed)){Err("Cancelled".to_owned())}else{Ok(())};
+    check()?;
     let file = File::open(path).map_err(|e| format!("无法打开音频文件：{e}"))?;
     let stream = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -35,6 +43,7 @@ pub(super) fn load(path: &Path) -> Result<AudioAsset, String> {
     let mut spec = None;
     let mut samples = Vec::<f32>::new();
     while let Some(packet) = format.next_packet().map_err(|e| e.to_string())? {
+        check()?;
         if packet.track_id != id {
             continue;
         }
@@ -63,6 +72,7 @@ pub(super) fn load(path: &Path) -> Result<AudioAsset, String> {
         samples.resize(end, 0.0);
         audio.copy_to_slice_interleaved(&mut samples[start..]);
     }
+    check()?;
     let spec = spec.ok_or("音频文件为空")?;
     let layout = if spec.channels().count() == 1 {
         ChannelLayout::Mono
@@ -78,8 +88,6 @@ pub(super) fn load(path: &Path) -> Result<AudioAsset, String> {
         drop(source);
         converted
     });
-    let waveforms = (0..layout.channels())
-        .map(|c| Waveform::new_channel(&audio, c))
-        .collect();
-    Ok(AudioAsset { audio, waveforms })
+    check()?;
+    Ok(audio)
 }

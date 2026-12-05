@@ -9,6 +9,13 @@ pub enum VoiceFamily {
 }
 
 impl VoiceFamily {
+    pub fn vocal_mode_components(self) -> [bool; 3] {
+        match self {
+            Self::Sv1 | Self::Sv2Compatible => [false, true, false],
+            Self::Sv2 => [true; 3],
+        }
+    }
+
     pub fn model_version(self) -> u8 {
         match self {
             Self::Sv1 | Self::Sv2Compatible => 1,

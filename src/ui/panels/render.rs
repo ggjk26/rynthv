@@ -1,36 +1,36 @@
+mod export;
+
 use super::controls::*;
 use crate::{
     app::App,
-    model::Extra,
-    synthesis::runtime::ExportRequest,
+    model::{Extra, Track},
     ui::{theme::*, track_color::TrackColors},
 };
 use eframe::egui::*;
 
 pub(super) fn show(app: &mut App, ui: &mut Ui) {
+    let lang = app.preferences.language;
     let mut config = app.editor.project.render_config.clone();
     let mut tracks: Vec<_> = app
         .editor
         .project
         .tracks
         .iter()
-        .map(|t| {
-            (
-                t.id,
-                t.name.clone(),
-                t.extra
-                    .get("renderEnabled")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                TrackColors::new(t).accent,
-            )
-        })
+        .map(track_enabled)
         .collect();
-    let original_tracks = tracks.clone();
-    let mut export_clicked = false;
+    let exporting = app.synthesis.is_exporting();
+    let editing = app.editor.is_editing();
     padded(ui, |ui| {
-        ui.weak("目标文件夹");
-        let mut directory = string(&config, "destination");
+        if editing || exporting {
+            ui.disable();
+        }
+        ui.horizontal(|ui| {
+            let (icon, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+            crate::ui::icons::Icon::Project.paint(ui, icon, MUTED);
+            ui.weak(lang.text("目标文件夹", "Destination folder", "保存先フォルダー"));
+        });
+        let directory_before = string(&config, "destination");
+        let mut directory = directory_before.clone();
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 34.0).max(20.0);
             ui.add_sized(
@@ -40,8 +40,12 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                     .margin(vec2(7.0, 5.0))
                     .background_color(BORDER),
             );
-            if folder_button(ui).clicked() {
-                let mut picker = rfd::FileDialog::new().set_title("选择导出文件夹");
+            if folder_button(ui, lang).clicked() {
+                let mut picker = rfd::FileDialog::new().set_title(lang.text(
+                    "选择导出文件夹",
+                    "Select export folder",
+                    "書き出し先を選択",
+                ));
                 if !directory.is_empty() {
                     picker = picker.set_directory(&directory);
                 }
@@ -50,163 +54,227 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
-        config.insert("destination".into(), directory.into());
-        ui.weak("文件名称");
-        let mut name = string(&config, "filename");
-        field(ui, &mut name);
-        config.insert("filename".into(), name.into());
-        ui.add_space(12.0);
-        let ready = !app.editor.is_editing() && app.synthesis.export_ready(app.editor.revision);
-        export_clicked = ui
-            .add_enabled(
-                ready,
-                Button::new("导出为文件").min_size(vec2(ui.available_width(), 28.0)),
-            )
-            .on_disabled_hover_text("等待伴奏加载和当前歌声合成完成后导出")
-            .clicked();
-        if app.synthesis.is_exporting() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("正在导出…");
-            });
+        if directory != directory_before {
+            config.insert("destination".into(), directory.into());
         }
-        if let Some(result) = &app.synthesis.export_result {
-            match result {
-                Ok(paths) => {
-                    ui.label(format!("已导出 {} 个文件", paths.len()))
-                        .on_hover_text(
-                            paths
-                                .iter()
-                                .map(|p| p.display().to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        );
-                }
-                Err(message) => error(ui, message),
-            }
+        ui.weak(lang.text("文件名称", "File name", "ファイル名"));
+        let mut name = string(&config, "filename");
+        if field(ui, &mut name).changed() {
+            config.insert("filename".into(), name.into());
         }
     });
-    section(ui, "音轨", |ui| {
-        let mut mix = config
+    section(ui, lang.text("音轨", "Tracks", "トラック"), |ui| {
+        if editing || exporting {
+            ui.disable();
+        }
+        let before = config
             .get("exportMixDown")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true);
+        let mut mix = before;
         Frame::new()
             .fill(BACKGROUND)
             .inner_margin(4)
             .show(ui, |ui| {
-                ui.set_min_height(190.0);
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 3.0;
-                track_row(ui, &mut mix, "混音导出", TEXT);
-                for (_, name, enabled, color) in &mut tracks {
-                    track_row(ui, enabled, name, *color);
+                track_row(
+                    ui,
+                    &mut mix,
+                    lang.text("混音导出", "Mixdown", "ミックスダウン"),
+                    TEXT,
+                );
+                for (track, enabled) in app.editor.project.tracks.iter().zip(&mut tracks) {
+                    track_row(ui, enabled, &track.name, TrackColors::new(track).accent);
                 }
             });
-        config.insert("exportMixDown".into(), mix.into());
         pair(ui, |ui, width| {
             if ui
-                .add_sized(vec2(width, 28.0), Button::new("全选"))
+                .add_sized(
+                    vec2(width, 28.0),
+                    Button::new(lang.text("全选", "Select all", "すべて選択")),
+                )
                 .clicked()
             {
-                config.insert("exportMixDown".into(), true.into());
-                for (_, _, enabled, _) in &mut tracks {
-                    *enabled = true;
-                }
+                mix = true;
+                tracks.fill(true);
             }
             if ui
-                .add_sized(vec2(width, 28.0), Button::new("取消全选"))
+                .add_sized(
+                    vec2(width, 28.0),
+                    Button::new(lang.text("取消全选", "Deselect all", "すべて解除")),
+                )
                 .clicked()
             {
-                config.insert("exportMixDown".into(), false.into());
-                for (_, _, enabled, _) in &mut tracks {
-                    *enabled = false;
-                }
+                mix = false;
+                tracks.fill(false);
             }
         });
+        if mix != before {
+            config.insert("exportMixDown".into(), mix.into());
+        }
     });
-    section(ui, "格式", |ui| {
+    section(ui, lang.text("格式", "Format", "形式"), |ui| {
+        if editing || exporting {
+            ui.disable();
+        }
         numeric(
             ui,
             &mut config,
             "numChannels",
-            "声道",
-            &[(1, "单声道"), (2, "立体声")],
+            lang.text("声道", "Channels", "チャンネル"),
+            &[
+                (1, lang.text("单声道", "Mono", "モノラル")),
+                (2, lang.text("立体声", "Stereo", "ステレオ")),
+                (6, lang.text("5.1 环绕", "5.1 Surround", "5.1 サラウンド")),
+                (8, lang.text("7.1 环绕", "7.1 Surround", "7.1 サラウンド")),
+            ],
+            lang,
         );
-        ui.weak("气声输出");
-        let mut aspiration = string(&config, "aspirationFormat");
+        let channels = config
+            .get("numChannels")
+            .and_then(serde_json::Value::as_u64);
+        if matches!(channels, Some(6 | 8)) {
+            let mut virtualized = config
+                .get("pseudoSurround")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if ui
+                .checkbox(
+                    &mut virtualized,
+                    lang.text(
+                        "伪环绕（双声道）",
+                        "Virtual surround (stereo)",
+                        "バーチャルサラウンド（ステレオ）",
+                    ),
+                )
+                .changed()
+            {
+                config.insert("pseudoSurround".into(), virtualized.into());
+            }
+            ui.small(if virtualized {
+                lang.text(
+                    "输出双声道 WAV，在耳机上模拟环绕声场。",
+                    "Writes a stereo WAV with simulated surround for headphones.",
+                    "ヘッドホン向けの疑似サラウンドをステレオ WAV に書き出します。",
+                )
+            } else {
+                lang.text(
+                    "从立体声混音生成多声道 WAV。",
+                    "Creates a multichannel WAV from the stereo mix.",
+                    "ステレオミックスからマルチチャンネル WAV を作成します。",
+                )
+            });
+        }
+        let mut dry = config.get("bypassEffects").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        if ui.checkbox(&mut dry, lang.text("跳过人声效果", "Bypass vocal effects", "歌声エフェクトをバイパス")).changed() {
+            config.insert("bypassEffects".into(), dry.into());
+        }
+        ui.weak(lang.text("气声输出", "Aspiration output", "息成分の書き出し"));
+        ui.small(lang.text(
+            "基于 vocoder 的 primary / secondary 原始分量导出；分离模式的主音与气声分别保留一致的采样时间、音量和声像。",
+            "Exports native vocoder primary/secondary components with matching sample timing, gain and pan.",
+            "ボコーダーの primary / secondary 成分を同じサンプル時刻、音量、パンで書き出します。",
+        ));
+        let before = match config
+            .get("aspirationFormat")
+            .map(serde_json::Value::as_str)
+        {
+            None | Some(Some("")) => "noAspiration",
+            Some(Some(value)) => value,
+            Some(None) => "",
+        };
+        let mut aspiration = before.to_owned();
         combo(
             ui,
             "aspiration-format",
             &mut aspiration,
-            &[("noAspiration".to_owned(), "无")],
+            &[
+                (
+                    "noAspiration".to_owned(),
+                    lang.text("无（完整混合）", "None (full mix)", "なし（完全ミックス）"),
+                ),
+                (
+                    "separateAspiration".to_owned(),
+                    lang.text("分离", "Separate", "分離"),
+                ),
+                (
+                    "onlyMain".to_owned(),
+                    lang.text("仅主音", "Primary only", "主成分のみ"),
+                ),
+                (
+                    "onlyAspiration".to_owned(),
+                    lang.text("仅气声", "Aspiration only", "息成分のみ"),
+                ),
+            ],
+            lang,
         );
-        config.insert("aspirationFormat".into(), aspiration.into());
+        if aspiration != before {
+            config.insert("aspirationFormat".into(), aspiration.into());
+        }
         numeric(
             ui,
             &mut config,
             "bitDepth",
-            "位深度",
-            &[(16, "16 位"), (24, "24 位"), (32, "32 位浮点")],
+            lang.text("位深度", "Bit depth", "ビット深度"),
+            &[
+                (16, lang.text("16 位", "16-bit", "16ビット")),
+                (24, lang.text("24 位", "24-bit", "24ビット")),
+                (
+                    32,
+                    lang.text("32 位浮点", "32-bit float", "32ビット浮動小数点"),
+                ),
+            ],
+            lang,
         );
         numeric(
             ui,
             &mut config,
             "sampleRate",
-            "采样率",
+            lang.text("采样率", "Sample rate", "サンプルレート"),
             &[
                 (44100, "44100 Hz"),
                 (48000, "48000 Hz"),
                 (96000, "96000 Hz"),
             ],
+            lang,
         );
     });
-    if config != app.editor.project.render_config || tracks != original_tracks {
-        app.editor.begin("渲染设置");
+    let tracks_changed = app
+        .editor
+        .project
+        .tracks
+        .iter()
+        .map(track_enabled)
+        .ne(tracks.iter().copied());
+    if config != app.editor.project.render_config || tracks_changed {
+        app.editor
+            .begin(lang.text("渲染设置", "Render settings", "レンダリング設定"));
         app.editor.project.render_config = config;
-        for (id, _, enabled, _) in tracks {
-            if let Some(track) = app.editor.project.tracks.iter_mut().find(|t| t.id == id) {
-                track.extra.insert("renderEnabled".into(), enabled.into());
+        for (track, enabled) in app.editor.project.tracks.iter_mut().zip(&tracks) {
+            if track_enabled(track) != *enabled {
+                track
+                    .extra
+                    .insert("renderEnabled".into(), (*enabled).into());
             }
         }
         app.editor.finish();
+        app.synthesis.export_result = None;
     }
-    if export_clicked {
-        start_export(app);
-    }
-    section(ui, "合成状态", |ui| {
-        super::super::synthesis::render_status(app, ui)
-    });
+    export::show(app, ui, tracks.iter().any(|&enabled| enabled));
+    section(
+        ui,
+        lang.text("合成状态", "Synthesis status", "合成ステータス"),
+        |ui| super::super::synthesis::render_status(app, ui),
+    );
 }
 
-fn start_export(app: &mut App) {
-    let request = match ExportRequest::from_project(&app.editor.project) {
-        Ok(request) => request,
-        Err(message) => {
-            app.synthesis.export_result = Some(Err(message));
-            return;
-        }
-    };
-    let existing: Vec<_> = request
-        .outputs
-        .iter()
-        .filter(|(path, _)| path.exists())
-        .map(|(path, _)| path.display().to_string())
-        .collect();
-    if !existing.is_empty()
-        && rfd::MessageDialog::new()
-            .set_title("覆盖音频文件")
-            .set_description(format!(
-                "以下文件已存在，是否覆盖？\n{}",
-                existing.join("\n")
-            ))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show()
-            != rfd::MessageDialogResult::Yes
-    {
-        return;
-    }
-    app.synthesis.export_project(request, app.editor.revision);
+fn track_enabled(track: &Track) -> bool {
+    track
+        .extra
+        .get("renderEnabled")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 fn string(config: &Extra, key: &str) -> String {
@@ -216,14 +284,23 @@ fn string(config: &Extra, key: &str) -> String {
         .unwrap_or("")
         .to_owned()
 }
-fn numeric(ui: &mut Ui, config: &mut Extra, key: &str, label: &str, values: &[(u64, &str)]) {
+fn numeric(
+    ui: &mut Ui,
+    config: &mut Extra,
+    key: &str,
+    label: &str,
+    values: &[(u64, &str)],
+    lang: crate::ui::settings::UiLanguage,
+) {
     ui.weak(label);
-    let mut value = config
+    let before = config
         .get(key)
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(values[0].0);
-    combo(ui, key, &mut value, values);
-    config.insert(key.into(), value.into());
+        .map_or(values[0].0, |value| value.as_u64().unwrap_or(0));
+    let mut value = before;
+    combo(ui, key, &mut value, values, lang);
+    if value != before {
+        config.insert(key.into(), value.into());
+    }
 }
 fn track_row(ui: &mut Ui, checked: &mut bool, name: &str, color: Color32) {
     let row = Frame::new()
@@ -245,7 +322,7 @@ fn track_row(ui: &mut Ui, checked: &mut bool, name: &str, color: Color32) {
         color,
     );
 }
-fn folder_button(ui: &mut Ui) -> Response {
+fn folder_button(ui: &mut Ui, lang: crate::ui::settings::UiLanguage) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     ui.painter().rect(
         rect,
@@ -273,5 +350,9 @@ fn folder_button(ui: &mut Ui) -> Response {
         points.into_iter().map(|(x, y)| c + vec2(x, y)).collect(),
         Stroke::new(1.1, MUTED),
     ));
-    response.on_hover_text("选择目标文件夹")
+    response.on_hover_text(lang.text(
+        "选择目标文件夹",
+        "Choose destination folder",
+        "書き出し先フォルダーを選択",
+    ))
 }

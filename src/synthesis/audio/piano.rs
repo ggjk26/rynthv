@@ -1,4 +1,5 @@
 mod preset;
+pub(crate) mod score;
 mod voice;
 
 use preset::NotePreset;

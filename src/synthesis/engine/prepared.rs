@@ -11,14 +11,14 @@ use crate::synthesis::{
     voice::{Result, VoiceError},
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PreparedAcoustics {
     pub phrase: PreparedPhrase,
     pub phones: Vec<TimedPhone>,
     pub features: PreparedModelFeatures,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum PreparedModelFeatures {
     Sv1Local,
     Sv2 {

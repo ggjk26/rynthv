@@ -33,7 +33,13 @@ pub fn splice_head(
             "PCM head block cannot hold its alignment context",
         ));
     }
-    for candidate in -radius..radius {
+    // An identical overlap already minimizes both distance and displacement.
+    let search = if old_previous[0][seam_start..] == fresh[0][seam_start..block_samples] {
+        0
+    } else {
+        radius
+    };
+    for candidate in -search..=search {
         let offset = (seam_start as i64 + i64::from(candidate)) as usize;
         let distance = absolute_difference(
             &old_previous[0][seam_start..],
@@ -56,13 +62,11 @@ pub fn splice_head(
         samples.extend_from_slice(&old_previous[channel][..first_new]);
         samples
             .extend_from_slice(&fresh[channel][source_start..source_start + valid_len - first_new]);
-        let step = 1.0_f32 / mixed as f32;
-        let mut old_gain = 1.0_f32;
-        let mut new_gain = 0.0_f32;
         for index in first_new..block_samples {
-            samples[index] = old_previous[channel][index] * old_gain + samples[index] * new_gain;
-            old_gain -= step;
-            new_gain += step;
+            let t = (index - first_new) as f32 / mixed as f32;
+            let gain = t * t * (3.0 - 2.0 * t);
+            let old = old_previous[channel][index];
+            samples[index] = old + gain * (samples[index] - old);
         }
         samples
     });

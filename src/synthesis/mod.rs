@@ -1,5 +1,7 @@
 //! Native voice preparation, neural synthesis, render scheduling and audio output.
 pub mod audio;
+pub mod cpu;
+pub mod tuning;
 pub mod engine;
 pub mod execution;
 pub mod inference;
@@ -15,3 +17,5 @@ pub mod score;
 pub mod settings;
 pub mod stages;
 pub mod voice;
+
+pub mod vocal_midi;

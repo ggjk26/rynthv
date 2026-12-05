@@ -83,6 +83,10 @@ impl Controls {
                 || Self::frame(self.position.load(Ordering::Acquire)) < self.device_frames)
     }
 
+    pub fn seek_serial(position: u64) -> u64 {
+        position >> POSITION_BITS
+    }
+
     pub fn frame(position: u64) -> u64 {
         position & POSITION_MASK
     }

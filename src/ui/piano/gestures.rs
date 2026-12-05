@@ -1,32 +1,21 @@
-use super::{Gesture, NoteDrag, canvas::note_rect};
+use super::{Gesture, NoteDrag};
 use crate::{app::App, model::*, ui::timeline::*};
 use eframe::egui::*;
 use std::collections::BTreeSet;
 pub(super) fn pitch_at(app: &App, rect: Rect, y: f32) -> i32 {
     (app.view.top_pitch - (y - rect.top()) / app.view.row_height).ceil() as i32
 }
-pub(super) fn start_gesture(
-    app: &mut App,
-    ui: &Ui,
-    rect: Rect,
-    groups: &[super::scene::SceneGroup],
-) {
+pub(super) fn start_gesture(app: &mut App, ui: &Ui, rect: Rect) {
     let Some(origin) = ui.input(|i| i.pointer.press_origin()) else {
         return;
     };
     let modifiers = ui.input(|i| i.modifiers);
     app.commit_lyric();
-    if let Some((reference, note)) = super::scene::hit_note(app, groups, rect, origin) {
-        app.editor.select_reference(app.editor.track, reference.id);
-        let r = note_rect(
-            &note,
-            reference.blick_offset,
-            reference.pitch_offset,
-            rect,
-            app,
-        );
-        if !app.editor.selected.contains(&note.id) {
-            app.editor.selected = BTreeSet::from([note.id]);
+    if let Some(hit) = super::scene::hit_note(app, rect, origin) {
+        app.editor.select_reference(app.editor.track, hit.reference);
+        let r = hit.rect;
+        if !app.editor.selected.contains(&hit.note) {
+            app.editor.selected = BTreeSet::from([hit.note]);
         }
         let kind = if origin.x > r.right() - 6.0 {
             NoteDrag::Right
@@ -35,7 +24,7 @@ pub(super) fn start_gesture(
         } else {
             NoteDrag::Move
         };
-        app.editor.begin("拖动音符");
+        app.editor.begin(app.preferences.language.text("拖动音符", "Move notes", "ノートを移動"));
         let mut selected: Vec<_> = app
             .editor
             .notes()
@@ -54,17 +43,32 @@ pub(super) fn start_gesture(
                 .notes
                 .extend(selected.clone());
         }
+        // Only a single resized note can exchange duration with a directly
+        // touching neighbour; multi-selection retains its existing behavior.
+        let adjacent = if selected.len() == 1 {
+            let source = &selected[0];
+            app.editor.notes().iter().find(|candidate| {
+                candidate.id != source.id && match kind {
+                    NoteDrag::Left => candidate.onset.checked_add(candidate.duration) == Some(source.onset),
+                    NoteDrag::Right => source.onset.checked_add(source.duration) == Some(candidate.onset),
+                    NoteDrag::Move => false,
+                }
+            }).cloned()
+        } else {
+            None
+        };
         app.gesture = Some(Gesture::Notes {
             origin,
             notes: selected,
+            adjacent,
             kind,
             anchor: match kind {
-                NoteDrag::Right => note.onset + note.duration,
-                _ => note.onset,
+                NoteDrag::Right => hit.end,
+                _ => hit.onset,
             },
         });
     } else if app.piano_tool == super::Tool::NoteDraw || modifiers.ctrl {
-        app.editor.begin("创建音符");
+        app.editor.begin(app.preferences.language.text("创建音符", "Create note", "ノートを作成"));
         let beat = beat_at(rect, &app.view.piano, origin.x);
         let at = ticks(if app.view.snap && !(modifiers.ctrl && modifiers.alt) {
             app.view.snap_beat(beat)
@@ -111,6 +115,7 @@ pub(super) fn update_gesture(app: &mut App, ui: &Ui, rect: Rect) {
         Gesture::Notes {
             origin,
             notes,
+            adjacent,
             kind,
             anchor,
         } => {
@@ -118,9 +123,8 @@ pub(super) fn update_gesture(app: &mut App, ui: &Ui, rect: Rect) {
             let mut delta = if snapping {
                 ticks(
                     app.view
-                        .snap_beat(beats(anchor + reference.blick_offset + raw)),
-                ) - reference.blick_offset
-                    - anchor
+                        .snap_beat(beats(anchor.saturating_add(reference.blick_offset).saturating_add(raw))),
+                ).saturating_sub(reference.blick_offset).saturating_sub(*anchor)
             } else {
                 raw
             };
@@ -136,18 +140,42 @@ pub(super) fn update_gesture(app: &mut App, ui: &Ui, rect: Rect) {
             let max_pitch = notes.iter().map(|n| n.pitch).max().unwrap_or(127);
             pitch = pitch.clamp(-min_pitch, 127 - max_pitch);
             let min_onset = notes.iter().map(|n| n.onset).min().unwrap_or(0);
-            // Limit the shared resize delta by the shortest selected note. Notes
-            // already shorter than this grid may grow, but cannot shrink further.
+            let max_end = notes.iter().map(|n| n.onset.saturating_add(n.duration)).max().unwrap_or(0);
+            let first = reference.blick_absolute_begin.saturating_sub(reference.blick_offset);
+            let last = reference.visible_end().saturating_sub(reference.blick_offset);
+            let left_growth = first.saturating_sub(min_onset).min(0);
+            let right_growth = last.saturating_sub(max_end).max(0);
             let shortest = notes.iter().map(|n| n.duration).min().unwrap_or(minimum);
             let max_shrink = (shortest - minimum).max(0);
             delta = match kind {
-                NoteDrag::Move => delta.max(-min_onset - reference.blick_offset),
-                NoteDrag::Left => {
-                    delta.clamp((-min_onset - reference.blick_offset).min(0), max_shrink)
-                }
-                NoteDrag::Right => delta.max(-max_shrink),
+                NoteDrag::Move => delta.clamp(left_growth, right_growth),
+                NoteDrag::Left => delta.clamp(left_growth, max_shrink),
+                NoteDrag::Right => delta.clamp(-max_shrink, right_growth),
             };
+            if let Some(neighbor) = adjacent {
+                // The boundary moves, but the combined time span is invariant.
+                // Both notes must remain at least one editing grid unit long.
+                delta = match kind {
+                    NoteDrag::Right => delta.min((neighbor.duration - minimum).max(0)),
+                    NoteDrag::Left => delta.max(-(neighbor.duration - minimum).max(0)),
+                    NoteDrag::Move => delta,
+                };
+            }
             for n in &mut app.editor.group_mut().unwrap().notes {
+                if let Some(neighbor) = adjacent
+                    && n.id == neighbor.id
+                {
+                    match kind {
+                        NoteDrag::Right => {
+                            n.onset = neighbor.onset + delta;
+                            n.duration = neighbor.duration - delta;
+                        }
+                        NoteDrag::Left => {
+                            n.duration = neighbor.duration + delta;
+                        }
+                        NoteDrag::Move => {}
+                    }
+                }
                 if let Some(old) = notes.iter().find(|old| old.id == n.id) {
                     match kind {
                         NoteDrag::Move => {

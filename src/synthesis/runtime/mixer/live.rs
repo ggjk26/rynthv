@@ -22,14 +22,108 @@ struct Owner {
     coverage: Range<usize>,
     controls: Controls,
     ready: ReadySpans,
+    completed: Option<Arc<RenderedAudio>>,
 }
 
-pub(crate) struct LiveMixer {
+struct LiveTrack {
     source: Option<Arc<LiveAudio>>,
     owners: BTreeMap<OwnerId, Owner>,
 }
 
+pub(crate) type TrackSources = Arc<BTreeMap<u64, Arc<LiveAudio>>>;
+
+pub(crate) struct LiveMixer {
+    tracks: BTreeMap<u64, LiveTrack>,
+    owners: BTreeMap<OwnerId, u64>,
+    sources: TrackSources,
+}
+
 impl LiveMixer {
+    pub(crate) fn new(plan: &RenderPlan, solo: &BTreeSet<u64>) -> Result<Self, String> {
+        let mut subsets = BTreeMap::<u64, RenderPlan>::new();
+        let mut owners = BTreeMap::new();
+        for (&id, request) in &plan.requests {
+            let output = plan
+                .output_controls
+                .get(&id)
+                .ok_or_else(|| format!("音符组 {} 缺少混音控制", id.0))?;
+            let subset = subsets.entry(output.track_id).or_default();
+            subset.requests.insert(id, request.clone());
+            subset.output_controls.insert(id, output.clone());
+            owners.insert(id, output.track_id);
+        }
+        let tracks: BTreeMap<_, _> = subsets
+            .into_iter()
+            .map(|(id, plan)| LiveTrack::new(&plan, solo).map(|live| (id, live)))
+            .collect::<Result<_, _>>()?;
+        let sources = Arc::new(
+            tracks
+                .iter()
+                .filter_map(|(&id, track)| track.source().map(|source| (id, source)))
+                .collect(),
+        );
+        Ok(Self {
+            tracks,
+            owners,
+            sources,
+        })
+    }
+
+    pub(crate) fn source(&self) -> Option<TrackSources> {
+        (!self.sources.is_empty()).then(|| self.sources.clone())
+    }
+
+    fn track(&self, id: OwnerId) -> Option<&LiveTrack> {
+        self.tracks.get(self.owners.get(&id)?)
+    }
+    fn track_mut(&mut self, id: OwnerId) -> Option<&mut LiveTrack> {
+        self.tracks.get_mut(self.owners.get(&id)?)
+    }
+
+    pub(crate) fn publish_for(
+        &mut self,
+        ids: &[OwnerId],
+        audio: Arc<RenderedAudio>,
+    ) -> Result<(), String> {
+        let mut groups = BTreeMap::<u64, Vec<OwnerId>>::new();
+        for &id in ids {
+            if let Some(&track) = self.owners.get(&id) {
+                groups.entry(track).or_default().push(id);
+            }
+        }
+        for (track, owners) in groups {
+            self.tracks
+                .get_mut(&track)
+                .expect("track owns group")
+                .publish_for(&owners, audio.clone())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn complete(
+        &mut self,
+        id: OwnerId,
+        audio: Arc<RenderedAudio>,
+    ) -> Result<(), String> {
+        self.track_mut(id)
+            .map_or(Ok(()), |track| track.complete(id, audio))
+    }
+    pub(crate) fn prepared(&mut self, id: OwnerId, model: Range<i64>) -> Result<(), String> {
+        self.track_mut(id)
+            .map_or(Ok(()), |track| track.prepared(id, model))
+    }
+    pub(crate) fn fail(&mut self, id: OwnerId) -> Result<(), String> {
+        self.track_mut(id).map_or(Ok(()), |track| track.fail(id))
+    }
+    pub(crate) fn needs(&self, id: OwnerId, seconds: f64) -> bool {
+        self.track(id).is_some_and(|track| track.needs(id, seconds))
+    }
+    pub(crate) fn next_needed(&self, id: OwnerId, seconds: f64) -> Option<f64> {
+        self.track(id)?.next_needed(id, seconds)
+    }
+}
+
+impl LiveTrack {
     pub(crate) fn new(plan: &RenderPlan, solo_tracks: &BTreeSet<u64>) -> Result<Self, String> {
         let mut owners = BTreeMap::new();
         let mut total_frames = 0;
@@ -40,7 +134,6 @@ impl LiveMixer {
             }
             let coverage = native_bound(coverage.sample_start.0, coverage.sample_rate)?
                 ..native_bound(coverage.sample_end.0, coverage.sample_rate)?;
-            total_frames = total_frames.max(coverage.end);
             let output = plan
                 .output_controls
                 .get(id)
@@ -60,12 +153,14 @@ impl LiveMixer {
             {
                 continue;
             }
+            total_frames = total_frames.max(coverage.end);
             owners.insert(
                 *id,
                 Owner {
                     coverage,
                     controls,
                     ready: ReadySpans::default(),
+                    completed: None,
                 },
             );
         }
@@ -121,11 +216,30 @@ impl LiveMixer {
         let Some(owner) = self.owners.get_mut(&id) else {
             return Ok(());
         };
+        if owner
+            .completed
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, &audio))
+        {
+            return Ok(());
+        }
         let range = owner.coverage.clone();
         let mut ready = ReadySpans::default();
         ready.insert_silence(range.clone());
-        ready.insert_audio(audio, &range)?;
+        ready.insert_audio(Arc::clone(&audio), &range)?;
         owner.ready = ready;
+        owner.completed = Some(audio);
+        self.publish_blocks(range)
+    }
+
+    fn fail(&mut self, id: OwnerId) -> Result<(), String> {
+        let Some(owner) = self.owners.get_mut(&id) else {
+            return Ok(());
+        };
+        let range = owner.coverage.clone();
+        owner.ready = ReadySpans::default();
+        owner.completed = None;
+        owner.ready.insert_silence(range.clone());
         self.publish_blocks(range)
     }
 

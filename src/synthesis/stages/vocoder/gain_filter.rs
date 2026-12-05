@@ -5,6 +5,7 @@
 
 use std::{f32::consts::TAU, sync::Arc};
 
+use super::excitation::nyquist_gain;
 use crate::synthesis::{
     execution::checkpoint,
     inference::Sequence,
@@ -13,6 +14,7 @@ use crate::synthesis::{
 
 pub struct GainFilter {
     factors: Arc<[f32]>,
+    reference: bool,
     hop: usize,
     effective_sample_rate: f32,
     window: Vec<f32>,
@@ -66,6 +68,7 @@ impl GainFilter {
             .collect();
         Ok(Self {
             factors: Arc::clone(factors),
+            reference: crate::synthesis::execution::reference_dsp(),
             hop,
             effective_sample_rate,
             window,
@@ -95,7 +98,7 @@ impl GainFilter {
     pub fn render(
         &mut self,
         frequency_hz: &[f32],
-        phase_cycles: &[f32],
+        phase_cycles: &[f64],
         parameters: &Sequence,
         flush: bool,
     ) -> Result<Sequence> {
@@ -117,16 +120,17 @@ impl GainFilter {
         }
         if frequency_hz
             .iter()
-            .chain(phase_cycles)
             .chain(&parameters.values)
             .any(|value| !value.is_finite())
+            || phase_cycles.iter().any(|phase| !phase.is_finite())
         {
             return Err(VoiceError::new(
                 "Harmonic controls contain non-finite values",
             ));
         }
+        let flush_tail = flush && (!self.first || parameters.frames > 0);
         let frames = parameters.frames - usize::from(self.first && parameters.frames > 0)
-            + usize::from(flush);
+            + usize::from(flush_tail);
         let mut output = Sequence::zeros(frames, self.hop)?;
         let mut emitted = 0;
         for frame in 0..parameters.frames {
@@ -136,20 +140,36 @@ impl GainFilter {
             self.work.fill(0.0);
             let controls = parameters.frame(frame)?;
             for (band, &factor) in self.factors.iter().enumerate() {
-                let amplitude = controls[band].exp();
-                let phase =
-                    phase_cycles[frame] * factor * TAU + controls[self.factors.len() + band];
+                if self.reference {
+                    // TrainSV2's reference modulation intentionally converts
+                    // cumulative cycles to float32 before multiplying ratios.
+                    let amplitude = controls[band].exp();
+                    let phase = controls[self.factors.len() + band];
+                    let step = factor * (1.0 / self.effective_sample_rate);
+                    let base = phase_cycles[frame] as f32 * factor;
+                    for (sample, target) in self.work.iter_mut().enumerate() {
+                        let local = (sample as f32 - self.hop as f32) * frequency_hz[frame];
+                        let angle = (local * step + base) * TAU + phase;
+                        *target += angle.cos() * amplitude;
+                    }
+                    continue;
+                }
+                let cycles_per_sample = f64::from(frequency_hz[frame]) * f64::from(factor)
+                    / f64::from(self.effective_sample_rate);
+                let gain = nyquist_gain((2.0 * cycles_per_sample.abs()) as f32);
+                let amplitude = controls[band].exp() * gain;
+                let phase = phase_cycles[frame] * f64::from(factor) * std::f64::consts::TAU
+                    + f64::from(controls[self.factors.len() + band]);
                 if !amplitude.is_finite() || !phase.is_finite() {
                     return Err(VoiceError::new("Harmonic amplitude or phase overflow"));
                 }
-                for (sample, target) in self.work.iter_mut().enumerate() {
-                    let angle =
-                        ((sample as i32 - self.hop as i32) as f32 * frequency_hz[frame] * factor
-                            / self.effective_sample_rate)
-                            * TAU
-                            + phase;
-                    *target += angle.cos() * amplitude;
-                }
+                add_harmonic(
+                    &mut self.work,
+                    self.hop,
+                    cycles_per_sample,
+                    phase,
+                    amplitude,
+                );
             }
             for ((target, &value), &weight) in
                 self.overlap.iter_mut().zip(&self.work).zip(&self.window)
@@ -168,11 +188,98 @@ impl GainFilter {
             }
             self.first = false;
         }
-        if flush {
+        if flush_tail {
             output.values[emitted * self.hop..(emitted + 1) * self.hop]
                 .copy_from_slice(&self.overlap[self.hop..]);
-            self.finished = true;
         }
+        self.finished = flush;
         Ok(output)
+    }
+}
+
+fn add_harmonic(
+    output: &mut [f32],
+    hop: usize,
+    cycles_per_sample: f64,
+    phase: f64,
+    amplitude: f32,
+) {
+    if amplitude == 0.0 {
+        return;
+    }
+    let step = cycles_per_sample * std::f64::consts::TAU;
+    let (step_sin, step_cos) = step.sin_cos();
+    let (mut sin, mut cos) = (phase - hop as f64 * step).sin_cos();
+    for output in output {
+        *output += (cos as f32) * amplitude;
+        (sin, cos) = (
+            sin * step_cos + cos * step_sin,
+            cos * step_cos - sin * step_sin,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> GainFilter {
+        let hop = 240;
+        GainFilter {
+            factors: Arc::from([1.0_f32, 2.0, 3.5]),
+            reference: false,
+            hop,
+            effective_sample_rate: 48_000.0,
+            window: (0..hop * 2).map(|i| (1.0 - (i as f32 / (hop * 2) as f32 * TAU).cos()) * 0.5).collect(),
+            overlap: vec![0.0; hop * 2],
+            work: vec![0.0; hop * 2],
+            first: true,
+            finished: false,
+        }
+    }
+
+    #[test]
+    fn modulation_empty_flush_and_chunked_glide_keep_frame_count() {
+        let mut filter = fixture();
+        let empty = Sequence::zeros(0, 6).unwrap();
+        assert_eq!(filter.render(&[], &[], &empty, true).unwrap().frames, 0);
+        filter.reset();
+        let hz: Vec<_> = (0..21).map(|i| 180.0 + 3.0 * i as f32).collect();
+        let phase: Vec<_> = (0..21).map(|i| i as f64 * 1.2).collect();
+        let params = Sequence::from_values(6, [-2.0, -3.0, -4.0, 0.1, 0.2, 0.3].repeat(hz.len())).unwrap();
+        let whole = filter.render(&hz, &phase, &params, true).unwrap();
+        assert_eq!(whole.frames, hz.len());
+        filter.reset();
+        let mut actual = Vec::new();
+        for start in (0..hz.len()).step_by(5) {
+            let end = (start + 5).min(hz.len());
+            let part = params.slice_frames(start..end).unwrap();
+            actual.extend(filter.render(&hz[start..end], &phase[start..end], &part, false).unwrap().values);
+        }
+        actual.extend(filter.render(&[], &[], &empty, true).unwrap().values);
+        assert_eq!(actual, whole.values);
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+
+    #[test]
+    fn reference_modulation_matches_direct_float32_phase_after_long_context() {
+        let hop = 240;
+        let mut filter = GainFilter {
+            factors: Arc::from([1.25_f32]), reference: true, hop,
+            effective_sample_rate: 48_000.0,
+            window: (0..2*hop).map(|i| (1.0 - (i as f32/(2*hop) as f32*TAU).cos())*0.5).collect(),
+            overlap: vec![0.0; 2*hop], work: vec![0.0; 2*hop], first: true, finished: false,
+        };
+        let params = Sequence::from_values(2, vec![0.0, 0.3]).unwrap();
+        let cycles = 12000.123456789_f64;
+        let result = filter.render(&[220.0], &[cycles], &params, true).unwrap();
+        for (i, &value) in result.values.iter().enumerate() {
+            let angle = ((i as f32 * 220.0) * (1.25 * (1.0 / 48_000.0)) + cycles as f32 * 1.25) * TAU + 0.3;
+            assert_eq!(value, angle.cos() * filter.window[i+hop]);
+        }
     }
 }

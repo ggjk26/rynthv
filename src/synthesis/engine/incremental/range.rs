@@ -5,8 +5,8 @@ mod records;
 use crate::{
     model::QUARTER,
     synthesis::{
-        plan::{GlobalBlick, OwnerInput},
-        score::PreparedPhrase,
+        plan::OwnerInput,
+        score::{FRAME_SECONDS, PreparedPhrase},
         voice::Result,
     },
 };
@@ -31,6 +31,19 @@ impl IncrementalEdit {
         previous: &PreparedPhrase,
         phrase: &PreparedPhrase,
     ) -> Result<Option<Self>> {
+        // Legacy timing and manual pitch depend on neighboring notes.
+        if [previous, phrase].iter().any(|phrase|
+            phrase.performance_controls.as_ref().is_some_and(|controls| controls.has_legacy_controls()))
+        {
+            return Ok(None);
+        }
+        // Style controls depend on the adjacent pitches and phrase breaks.
+        // Rebuild the styled owner when its score or pronunciation changes.
+        if [previous, phrase].iter().any(|phrase| {
+            phrase.voice_controls.as_ref().is_some_and(|voice| voice.has_singing_style())
+        }) {
+            return Ok(None);
+        }
         // Row reuse keeps each record's phone allocation on the score clock.
         // Manual boundaries can cross records, so prepare the complete owner.
         if previous
@@ -42,10 +55,15 @@ impl IncrementalEdit {
         {
             return Ok(None);
         }
-        let Some(changed) = input::changed_notes(old, new) else {
+        let Some(mut changed) = input::changed_notes(old, new) else {
             return Ok(None);
         };
         let notes = &new.notes;
+        // Every following continuation may depend on the edited syllable,
+        // even when a long melisma exceeds the ordinary context window.
+        while changed.end < notes.len() && crate::model::is_sustain_lyric(&notes[changed.end].lyrics) {
+            changed.end += 1;
+        }
         let start = notes[changed.start].onset.0;
         let end = notes[changed.end - 1]
             .onset
@@ -72,7 +90,7 @@ impl IncrementalEdit {
         while input_first > 0 {
             input_first -= 1;
             let note = &notes[input_first];
-            if !matches!(note.lyrics.as_str(), "-" | "+")
+            if !crate::model::is_sustain_lyric(&note.lyrics) && note.lyrics.trim() != "+"
                 && note.onset.0.saturating_add(note.duration)
                     < core_begin.saturating_sub(2 * QUARTER)
             {
@@ -83,7 +101,7 @@ impl IncrementalEdit {
         while input_last + 1 < notes.len() {
             input_last += 1;
             let note = &notes[input_last];
-            if !matches!(note.lyrics.as_str(), "-" | "+")
+            if !crate::model::is_sustain_lyric(&note.lyrics) && note.lyrics.trim() != "+"
                 && note.onset.0 > core_end.saturating_add(2 * QUARTER)
             {
                 break;
@@ -103,12 +121,11 @@ impl IncrementalEdit {
         {
             return Ok(None);
         }
-        let seconds = |blick: i64| {
-            new.tempo
-                .seconds_at(GlobalBlick(blick.saturating_add(new.content_offset.0)))
-        };
-        let first_block = (seconds(core_begin).max(0.0) * 2.0).floor() as usize;
-        let stop_block = (seconds(core_end).max(0.0) * 2.0).ceil() as usize;
+        // Edge records can contain an audible pickup or release outside
+        // the first and last note. Invalidate the PCM that is actually written.
+        let seconds = |frame: usize| phrase.start_seconds + frame as f64 * FRAME_SECONDS;
+        let first_block = (seconds(write_frames.start).max(0.0) * 2.0).floor() as usize;
+        let stop_block = (seconds(write_frames.end).max(0.0) * 2.0).ceil() as usize;
         if work_records.is_empty() || write_frames.is_empty() || first_block >= stop_block {
             return Ok(None);
         }

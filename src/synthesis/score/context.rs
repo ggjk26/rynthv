@@ -91,6 +91,7 @@ fn silence(edge: &ScoreNote, duration_seconds: f64) -> ScoreNote {
         duration_seconds,
         pitch: edge.pitch,
         phones: vec![ScorePhone {
+                                duration_seconds: None,
             language: edge
                 .phones
                 .first()

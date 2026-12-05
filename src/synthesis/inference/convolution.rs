@@ -214,3 +214,35 @@ impl Convolution {
         Ok(output)
     }
 }
+
+#[cfg(test)]
+mod compact_batch_tests {
+    use super::*;
+    #[test]
+    fn compact_batch_is_bitwise_equal_to_single_frame_streaming() {
+        // Odd channel counts, dilation, stride, bias, missing right padding,
+        // a partial output block and an incomplete four-frame batch.
+        for (stride, padding, dilation) in [(1,2,2),(2,2,1),(1,0,1)] {
+            let (inputs, outputs) = (17,13);
+            let taps = (0..3).map(|tap| {
+                let weights: Vec<u8> = (0..inputs*outputs)
+                    .map(|i| ((i*37+tap*19)%251) as u8).collect();
+                let scales: Vec<f32> = (0..outputs).map(|i| (i+1) as f32*0.01).collect();
+                DenseMatrix::from_quantized(outputs,inputs,8,7,&scales,&weights).unwrap()
+            }).collect();
+            let op = Convolution::new(ConvolutionConfig {kernel:3,stride,padding,dilation},
+                taps,Some((0..outputs).map(|i| i as f32*0.002).collect())).unwrap();
+            let data: Vec<f32> = (0..27*inputs).map(|i| (i as f32*0.11).sin()).collect();
+            let full = op.execute(&data).unwrap();
+            let mut stream = op.stream().unwrap();
+            let mut split = Vec::new();
+            for row in data.chunks_exact(inputs) {
+                split.extend(stream.process(row,false).unwrap());
+            }
+            split.extend(stream.process(&[],true).unwrap());
+            assert_eq!(full.len(),split.len());
+            assert!(full.iter().zip(&split).all(|(a,b)| a.to_bits()==b.to_bits()),
+                "stride={stride}, padding={padding}, dilation={dilation}");
+        }
+    }
+}

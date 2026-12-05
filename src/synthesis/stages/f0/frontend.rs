@@ -101,13 +101,7 @@ impl NoteFrontend {
             if !pitch.is_finite() {
                 return Err(VoiceError::new("Note conditioning pitch is not finite"));
             }
-            row[0] = if note.phones.len() == 1
-                && (note.kind == 1 || matches!(note.phones[0].as_str(), "br" | "sil" | "pau"))
-            {
-                1.0
-            } else {
-                0.0
-            };
+            row[0] = if is_rest(note.kind, &note.phones) { 1.0 } else { 0.0 };
             row[1] = if note.kind == 2 { 1.0 } else { 0.0 };
             row[2] = pitch;
             row[3] = (duration + 0.001).min(5.0).ln() as f32;
@@ -129,5 +123,21 @@ impl NoteFrontend {
             output.frame_counts.push(count);
         }
         Ok(output)
+    }
+}
+
+fn is_rest(kind: u32, phones: &[String]) -> bool {
+    kind == 1 || (phones.len() == 1 && matches!(phones[0].as_str(),"br"|"sil"|"pau"))
+}
+#[cfg(test)]
+mod rest_tests {
+    use super::*;
+    #[test]
+    fn rest_kind_is_independent_of_phone_partition() {
+        assert!(is_rest(1,&[]));
+        assert!(is_rest(1,&["sil".into(),"pau".into()]));
+        assert!(is_rest(0,&["br".into()]));
+        assert!(!is_rest(0,&["k".into(),"a".into()]));
+        assert!(!is_rest(2,&["a".into()]));
     }
 }

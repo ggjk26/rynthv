@@ -110,8 +110,9 @@ fn editor(app: &mut App, ui: &mut Ui) {
             Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), 5.0)),
         )
     };
-    super::arrangement::show(app, &mut child(ui, arrangement, "arrangement"));
+    let arrangement_playhead = super::arrangement::show(app, &mut child(ui, arrangement, "arrangement"));
     piano_stack(app, &mut child(ui, piano, "piano-stack"));
+    if let Some(paint) = arrangement_playhead { paint(app.editor.transport.position); }
     if !app.view.arrangement_collapsed && !app.piano_collapsed {
         let response = ui
             .interact(divider, Id::new("main-divider"), Sense::drag())

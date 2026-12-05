@@ -4,17 +4,23 @@
 //! Decoded model resources are not serialized.
 
 mod archive;
+pub mod weight_cache;
+mod bundled;
 mod catalog;
 mod config;
+mod dnni_location;
 mod duration_frontend;
 pub(crate) mod embedded;
 mod family;
+pub mod flat;
 mod format;
 mod inventory;
 mod nofs;
 mod phones;
 mod preparation;
 mod prepared;
+mod sidecar;
+mod shared_duration;
 pub mod session_identity;
 mod stream;
 mod tensor;
@@ -23,7 +29,9 @@ mod tree;
 pub use catalog::{VoiceAvailability, VoiceCatalog, VoiceCatalogEntry};
 pub use duration_frontend::{DURATION_ROOT_TYPE_ID, DurationConfiguration};
 pub use family::VoiceFamily;
-pub use inventory::VoiceInventory;
+pub(crate) use flat::render::FlatRenderProfile;
+pub use inventory::{VoiceInventory, VoiceResources};
+pub(crate) use phones::verify_flat_mapping;
 pub use phones::{PHONE_SET_TYPE_ID, PhoneLookup, PhoneSet, ResolvedPhone, resolve_explicit};
 pub use preparation::{PreparationSummary, PreparedVoice};
 pub use prepared::{PreparedModule, PreparedNode, PreparedTree, PreparedTreeSummary};
@@ -94,3 +102,33 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 mod binding;
+
+#[cfg(test)]
+pub(crate) fn test_sustain_phone_tree() -> Result<PreparedTree> {
+    // Synthetic vocabulary only: no voice weights or copied voice resources.
+    fn string(out: &mut Vec<u8>, value: &str) {
+        out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+    fn strings(out: &mut Vec<u8>, values: &[&str]) {
+        out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+        for value in values {
+            string(out, value);
+        }
+    }
+    fn table(name: &str) -> embedded::Record {
+        let symbols = ["sil", "pau", "br", "k", "a", "e", "m"];
+        let mut bytes = PHONE_SET_TYPE_ID.to_vec();
+        string(&mut bytes, name);
+        strings(&mut bytes, &symbols);
+        strings(&mut bytes, &["silence", "silence", "breath", "stop", "vowel", "vowel", "nasal"]);
+        strings(&mut bytes, &symbols);
+        strings(&mut bytes, &["silence", "breath", "stop", "vowel", "nasal"]);
+        embedded::Record { bytes, children: Vec::new() }
+    }
+    PreparedTree::prepare_embedded_records(vec![
+        table("japanese-romaji"),
+        table("multiphone"),
+        embedded::Record { bytes: vec![0;16], children: vec![0,1] },
+    ].into())
+}

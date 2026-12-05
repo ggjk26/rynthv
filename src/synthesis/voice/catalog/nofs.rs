@@ -1,16 +1,13 @@
 use std::path::Path;
 
-use super::{VoiceAvailability, VoiceCatalogEntry};
+use super::{VoiceAvailability, VoiceCatalogEntry, find_artwork, find_background};
 use crate::synthesis::voice::{Result, VoiceFamily, nofs};
 
 pub(super) fn entry(path: &Path) -> Result<VoiceCatalogEntry> {
-    let icon_path = path
-        .parent()
-        .map(|directory| directory.join("profile.png"))
-        .filter(|path| path.is_file());
     let mut entry = VoiceCatalogEntry {
         database_id: nofs::database_id(path)?,
         revision: 0,
+        version_label: None,
         model_version: Some(1),
         family: Some(VoiceFamily::Sv1),
         directory: path.to_owned(),
@@ -24,7 +21,10 @@ pub(super) fn entry(path: &Path) -> Result<VoiceCatalogEntry> {
         genres: Vec::new(),
         pitch_range: None,
         languages: Vec::new(),
-        icon_path,
+        styles: Vec::new(),
+        model_dependencies: Vec::new(),
+        icon_path: path.parent().and_then(|directory| find_artwork(directory, "profile.png")),
+        background_path: path.parent().and_then(find_background),
         availability: VoiceAvailability::Loadable,
     };
     let description =
@@ -32,6 +32,7 @@ pub(super) fn entry(path: &Path) -> Result<VoiceCatalogEntry> {
     match description {
         Ok(description) => {
             let configuration = description.configuration;
+            entry.version_label = Some(configuration.version.clone());
             entry.revision = configuration
                 .version
                 .parse()
@@ -39,6 +40,7 @@ pub(super) fn entry(path: &Path) -> Result<VoiceCatalogEntry> {
             entry.display_name = configuration.name;
             entry.vendor = configuration.vendor;
             entry.languages = vec![configuration.default_language];
+            entry.styles = configuration.styles;
         }
         Err(error) => entry.availability = VoiceAvailability::Unsupported(error.to_string()),
     }

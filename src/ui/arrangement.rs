@@ -4,12 +4,13 @@ use super::{
     label,
     state::DragPayload,
     theme::*,
-    timeline::*,
+    timeline::{ARRANGEMENT_GRID, draw_ruler, follow_playhead, grid, loop_region, scroll},
 };
 use crate::{app::App, model::*};
 use eframe::egui::*;
 
-pub fn show(app: &mut App, ui: &mut Ui) {
+pub fn show(app: &mut App, ui: &mut Ui) -> Option<impl FnOnce(i64) + use<>> {
+    let lang = app.preferences.language;
     let rect = ui.max_rect();
     if ui.rect_contains_pointer(rect) && ui.input(|input| input.pointer.any_pressed()) {
         super::lanes::parameter_deactivate(app);
@@ -52,7 +53,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     } else {
                         Icon::ChevronDown
                     },
-                    "展开 / 折叠编排",
+                    lang.text("展开 / 折叠编排", "Expand / collapse arrangement", "アレンジを展開／折りたたむ"),
                 )
                 .size(vec2(12.0, 24.0))
                 .icon_size(12.0),
@@ -61,17 +62,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         {
             app.view.arrangement_collapsed = !app.view.arrangement_collapsed;
         }
-        super::section_title(ui, "编排", DragPayload::Arrangement);
+        super::section_title(ui, lang.text("编排", "Arrangement", "アレンジ"), DragPayload::Arrangement);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let create = ui.add(
-                IconButton::new(Icon::Plus, "创建音轨")
+                IconButton::new(Icon::Plus, lang.text("创建音轨", "Create track", "トラックを作成"))
                     .size(vec2(23.0, 24.0))
                     .icon_size(17.0),
             );
             Popup::menu(&create).show(|ui| super::instrumental::create_menu(app, ui));
             if ui
                 .add(
-                    IconButton::new(Icon::TempoTracks, "显示 / 隐藏曲速和拍号轨")
+                    IconButton::new(Icon::TempoTracks, lang.text("显示 / 隐藏曲速和拍号轨", "Show / hide tempo and meter tracks", "テンポ・拍子トラックの表示切替"))
                         .size(vec2(24.0, 24.0))
                         .icon_size(17.0)
                         .selected(app.show_time_tracks)
@@ -84,7 +85,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         });
     });
     if app.view.arrangement_collapsed {
-        return;
+        return None;
     }
     let ruler = Rect::from_min_max(
         pos2(rect.left() + gutter, rect.top()),
@@ -128,18 +129,26 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         d.insert_temp(scroll_id, value);
         value
     });
+    let follow_id = Id::new("arrangement-followed-playhead-position");
+    let previous = ui.ctx().data_mut(|d| d.get_temp::<i64>(follow_id));
+    let paused_seek = !app.editor.transport.playing
+        && previous.is_some_and(|old| old != app.editor.transport.position);
+    let follow = app.editor.transport.playing || paused_seek;
     follow_playhead(
         ui,
         Rect::from_min_max(ruler.min, body.max),
         &mut app.view.arrangement,
         app.editor.transport.position,
-        app.editor.transport.playing
+        follow
             && app.gesture.is_none()
             && app.group_gesture.is_none()
             && app.audio_drag.is_none()
             && !app.view_pan.is_active(),
     );
-    loop_region::show(
+    if !ui.input(|i| i.pointer.any_down()) && !app.view_pan.is_active() {
+        ui.ctx().data_mut(|d| d.insert_temp(follow_id, app.editor.transport.position));
+    }
+    app.scrubbing_playhead |= loop_region::show(
         ui,
         Id::new("arrangement-ruler"),
         ruler,
@@ -153,6 +162,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 && app.group_gesture.is_none()
                 && app.audio_drag.is_none(),
         },
+        app.preferences.language,
     );
     draw_ruler(
         ui,
@@ -176,7 +186,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ARRANGEMENT_GRID,
     );
     if app.show_time_tracks {
-        for (index, text) in ["拍号", "曲速"].into_iter().enumerate() {
+        for (index, text) in [lang.text("拍号", "Time signature", "拍子"), lang.text("曲速", "Tempo", "テンポ")].into_iter().enumerate() {
             let y = header.bottom() + index as f32 * 28.0;
             ui.painter().rect_filled(
                 Rect::from_min_size(pos2(rect.left(), y), vec2(gutter, 28.0)),
@@ -215,11 +225,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         &mut app.view.arrangement,
         beats(app.editor.project.end()) + 32.0,
     );
-    playhead(
-        ui,
-        Rect::from_min_max(ruler.min, body.max),
-        ruler.bottom(),
-        &app.view.arrangement,
-        app.editor.transport.position,
-    );
+    let rect = Rect::from_min_max(ruler.min, body.max);
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let view = app.view.arrangement.clone();
+    Some(move |position| super::timeline::draw_playhead(&painter, rect, ruler.bottom(), &view, position))
 }

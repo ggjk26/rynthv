@@ -1,5 +1,8 @@
 mod controls;
 mod dictionary;
+mod effects;
+pub(crate) use effects::end_frame as end_effect_frame;
+pub(crate) use effects::show_unison;
 mod note;
 mod render;
 pub(crate) use note::end_performance_frame;
@@ -13,6 +16,7 @@ use crate::app::App;
 use eframe::egui::*;
 
 pub fn show(app: &mut App, ui: &mut Ui, column: Column) {
+    let lang = app.preferences.language;
     let rect = ui.max_rect();
     if ui.rect_contains_pointer(rect) && ui.input(|input| input.pointer.any_pressed()) {
         super::lanes::parameter_deactivate(app);
@@ -33,7 +37,7 @@ pub fn show(app: &mut App, ui: &mut Ui, column: Column) {
             Rect::from_center_size(icon.center(), Vec2::splat(20.0)),
             MUTED,
         );
-        super::section_title(ui, column.label(), DragPayload::Column(column));
+        super::section_title(ui, column.localized_label(lang), DragPayload::Column(column));
     });
     ui.painter()
         .hline(header.x_range(), header.bottom(), Stroke::new(1.0, EDGE));
@@ -50,20 +54,21 @@ pub fn show(app: &mut App, ui: &mut Ui, column: Column) {
             ui.spacing_mut().interact_size.y = 28.0;
             ui.visuals_mut().widgets.inactive.corner_radius = CornerRadius::same(4);
             if app.editor.current_track().is_instrumental()
-                && matches!(column, Column::Note | Column::Voice | Column::Dictionary)
+                && matches!(column, Column::Note | Column::Voice | Column::Dictionary | Column::Effects)
             {
                 controls::padded(ui, |ui| {
-                    ui.weak("当前选择的是伴奏轨，请选择歌声音轨以编辑此项。");
+                    ui.weak(lang.text("当前选择的是伴奏轨，请选择歌声音轨以编辑此项。", "An instrumental track is selected. Select a vocal track to edit these properties.", "伴奏トラックが選択されています。歌声トラックを選択してください。"));
                 });
                 return;
             }
             match column {
                 Column::Note => note::show(app, ui),
                 Column::Voice => super::voice_library::show(app, ui),
+                Column::Effects => effects::show(app, ui),
                 Column::Render => render::show(app, ui),
                 Column::Dictionary => dictionary::show(app, ui, rect.height() - header.height()),
                 Column::Script => controls::padded(ui, |ui| {
-                    ui.weak("脚本运行环境尚未接入");
+                    ui.weak(lang.text("脚本运行环境尚未接入", "Scripting runtime is not available yet", "スクリプト実行環境は未対応です"));
                 }),
                 Column::Editor => {}
             }

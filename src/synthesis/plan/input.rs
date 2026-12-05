@@ -1,6 +1,7 @@
 use super::units::*;
 use crate::model::{
-    Automation, Extra, Group, GroupRef, Note, Project, QUARTER, Track, pitch::PitchControl,
+    Automation, Extra, Group, GroupRef, Note, Project, QUARTER, SingingStyleSettings, Track,
+    pitch::PitchControl,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -13,6 +14,7 @@ pub struct NoteInput {
     pub pitch: i32,
     pub lyrics: String,
     pub phonemes: String,
+    pub automatic_phonemes: bool,
     pub musical_type: String,
     /// Includes note-level `muted`; it is not equivalent to track mixer mute.
     pub attributes: Extra,
@@ -21,6 +23,17 @@ pub struct NoteInput {
 
 impl From<&Note> for NoteInput {
     fn from(note: &Note) -> Self {
+        let mut attributes = note_extensions(&note.attributes);
+        if let Some(value) = note
+            .extra
+            .get("systemAttributes")
+            .and_then(|value| value.get("evenSyllableDuration"))
+            .and_then(Value::as_bool)
+        {
+            attributes
+                .entry("evenSyllableDuration".into())
+                .or_insert(value.into());
+        }
         Self {
             id: note.id,
             onset: LocalBlick(note.onset),
@@ -28,9 +41,16 @@ impl From<&Note> for NoteInput {
             pitch: note.pitch,
             lyrics: note.lyrics.clone(),
             phonemes: note.phonemes.clone(),
+            automatic_phonemes: note.automatic_phonemes,
             musical_type: note.musical_type.clone(),
-            attributes: synthesis_extensions(&note.attributes),
-            extensions: synthesis_extensions(&note.extra),
+            attributes,
+            extensions: {
+                let mut extra = note_extensions(&note.extra);
+                // Historical projects sometimes store this at the wrong scope.
+                // The actual manual vibrato control belongs in attributes.
+                extra.remove("dF0Vbr");
+                extra
+            },
         }
     }
 }
@@ -136,6 +156,9 @@ impl TempoMapping {
 /// unchecked collisions. Unknown synthesis fields are retained, not defaulted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OwnerInput {
+    pub singing_style: SingingStyleSettings,
+    pub ensemble: Option<EnsembleVoice>,
+    pub(crate) kernel: crate::synthesis::inference::quantized::Kernel,
     pub group_id: String,
     pub content_offset: GlobalBlick,
     pub visible_begin: GlobalBlick,
@@ -156,6 +179,12 @@ pub struct OwnerInput {
     pub project_options: Extra,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EnsembleVoice {
+    pub pitch: f64,
+    pub gender: f64,
+}
+
 impl OwnerInput {
     /// Reject stale visual snapshots before deriving editable controls from them.
     pub fn matches_project(
@@ -165,14 +194,9 @@ impl OwnerInput {
         reference: &GroupRef,
         group: &Group,
     ) -> bool {
-        *self
-            == Self::new(
-                project,
-                track,
-                reference,
-                group,
-                self.voice.model_content_identity.as_deref(),
-            )
+        let mut current = Self::new(project, track, reference, group, self.voice.model_content_identity.as_deref());
+        current.kernel = self.kernel;
+        *self == current
     }
 
     pub(super) fn new(
@@ -191,6 +215,7 @@ impl OwnerInput {
             "bitDepth",
             "sampleRate",
             "numChannels",
+            "pseudoSurround",
             "aspirationFormat",
             "bypassPan",
             "bypassGain",
@@ -202,6 +227,9 @@ impl OwnerInput {
         // The editor's export enable switch is not a neural model input.
         track_options.remove("renderEnabled");
         Self {
+            singing_style: track.singing_style,
+            ensemble: None,
+            kernel: Default::default(),
             group_id: group.uuid.clone(),
             content_offset: GlobalBlick(reference.blick_offset),
             visible_begin: GlobalBlick(reference.blick_absolute_begin),
@@ -209,17 +237,17 @@ impl OwnerInput {
                 .then_some(GlobalBlick(reference.blick_absolute_end)),
             pitch_offset: reference.pitch_offset,
             notes: group.notes.iter().map(NoteInput::from).collect(),
-            automation: group.parameters.clone(),
-            vocal_modes: group.vocal_modes.clone(),
+            automation: synthesis_automation(&group.parameters),
+            vocal_modes: synthesis_automation(&group.vocal_modes),
             track_automation: if reference.id == track.main_ref.id {
                 BTreeMap::new()
             } else {
-                track.main_group.parameters.clone()
+                synthesis_automation(&track.main_group.parameters)
             },
             track_vocal_modes: if reference.id == track.main_ref.id {
                 BTreeMap::new()
             } else {
-                track.main_group.vocal_modes.clone()
+                synthesis_automation(&track.main_group.vocal_modes)
             },
             track_automation_offset: GlobalBlick(track.main_ref.blick_offset),
             pitch_controls: group.pitch_controls.clone(),
@@ -265,7 +293,10 @@ impl OwnerInput {
             return None;
         }
         let start_sample = self.tempo.seconds_at(self.visible_begin) * self.sample_rate as f64;
-        let end_sample = self.tempo.seconds_at(end) * self.sample_rate as f64;
+        // Open-ended owners keep the beginning of their model's natural
+        // release. Explicit clip ends still trim preview and export alike.
+        let release_seconds = if self.visible_end.is_none() { 0.12 } else { 0.0 };
+        let end_sample = (self.tempo.seconds_at(end) + release_seconds) * self.sample_rate as f64;
         if !start_sample.is_finite()
             || !end_sample.is_finite()
             || start_sample < i64::MIN as f64
@@ -291,6 +322,27 @@ fn synthesis_extensions(extra: &Extra) -> Extra {
         .collect()
 }
 
+// These legacy vibrato fields have no native stage implementation. Keep
+// their original values in Project and exclude them only from model inputs,
+// including projects reopened from RVP. Do not filter dF0VbrMod.
+fn legacy_vibrato(key: &str) -> bool {
+    matches!(key, "dF0Vbr" | "dF0VbrEnv")
+}
+
+fn note_extensions(extra: &Extra) -> Extra {
+    let mut options = synthesis_extensions(extra);
+    // dF0Vbr is now consumed as a note-level manual vibrato depth.
+    options.retain(|key, _| key != "dF0VbrEnv");
+    options
+}
+
+fn synthesis_automation(curves: &BTreeMap<String, Automation>) -> BTreeMap<String, Automation> {
+    curves.iter()
+        .filter(|(key, _)| !legacy_vibrato(key))
+        .map(|(key, curve)| (key.clone(), curve.clone()))
+        .collect()
+}
+
 fn group_extensions(extra: &Extra) -> Extra {
     let mut options = synthesis_extensions(extra);
     // Scale highlighting changes the editor grid, not the rendered pitch.
@@ -302,6 +354,13 @@ fn reference_extensions(extra: &Extra) -> Extra {
     let mut options = synthesis_extensions(extra);
     options.remove("timestampLMR");
     options.remove("timestampLRSR");
+    // Studio may serialize audio metadata even on ordinary vocal references.
+    // It is not a neural input. Keep it in Project/GroupRef for round-trip,
+    // and leave actual instrumental references to the audio pipeline.
+    // Do not hide explicit true or malformed instrumental flags.
+    if matches!(extra.get("isInstrumental"), None | Some(Value::Bool(false))) {
+        options.remove("audio");
+    }
     options
 }
 

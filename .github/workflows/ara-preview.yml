@@ -1,0 +1,48 @@
+name: ARA2 preview
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'plugins/vst3/**'
+      - '.github/workflows/ara-preview.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ara-preview-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: windows-2025
+    name: Experimental ARA2 x64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned official SDKs
+        shell: pwsh
+        run: |
+          git init vst3sdk
+          git -C vst3sdk remote add origin https://github.com/steinbergmedia/vst3sdk.git
+          git -C vst3sdk fetch --depth 1 origin 3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96
+          if ($LASTEXITCODE -ne 0) { throw "VST SDK fetch failed" }
+          git -C vst3sdk checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "VST SDK checkout failed" }
+          git -C vst3sdk submodule update --init --depth 1 --recursive -- base cmake pluginterfaces public.sdk
+          if ($LASTEXITCODE -ne 0) { throw "VST SDK submodule fetch failed" }
+          git init ara-sdk
+          git -C ara-sdk remote add origin https://github.com/Celemony/ARA_SDK.git
+          git -C ara-sdk fetch --depth 1 origin a2b1aac1d1d5c4eed387db85a9c0cdb7d460254c
+          if ($LASTEXITCODE -ne 0) { throw "ARA SDK fetch failed" }
+          git -C ara-sdk checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "ARA SDK checkout failed" }
+          git -C ara-sdk submodule update --init --depth 1 --recursive -- ARA_API ARA_Library
+          if ($LASTEXITCODE -ne 0) { throw "ARA SDK submodule fetch failed" }
+      - name: Build and validate experimental ARA companion
+        shell: pwsh
+        run: |
+          cmake -S plugins/vst3 -B ara-build -A x64 "-DVST3_SDK=$((Resolve-Path vst3sdk).Path)" "-DARA_SDK=$((Resolve-Path ara-sdk).Path)" -DRYNTHV_ENABLE_ARA=ON
+          if ($LASTEXITCODE -ne 0) { throw "ARA configuration failed" }
+          cmake --build ara-build --config Release --target RynthV-ARA rynthv-timeline-tests rynthv-render-session-tests --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw "ARA build or VST validator failed" }
+          ctest --test-dir ara-build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "Region tests failed" }
+      # No ARA artifact is shipped in the MSIX setup until real ARA host
+      # document/role/serialization round-trip tests have been completed.

@@ -2,6 +2,7 @@ use super::{Network, PreparedRender, network::Stream, pcm::Segment, pipeline};
 use crate::synthesis::{
     audio::RenderedAudio,
     engine::{PcmComponents, RenderStage},
+    rendered::patch::PREVIEW_BLOCK_SAMPLES,
     score::{FRAME_SECONDS, SAMPLE_RATE},
     stages::timbre::TimbreOutput,
     voice::{PreparedVoice, Result, VoiceError},
@@ -41,15 +42,22 @@ impl PreparedRender {
         voice: &'tree PreparedVoice,
         seconds: f64,
     ) -> Result<Option<Cursor<'network, 'tree>>> {
-        let Some(plan) = self.pcm.start_plan(seconds) else {
+        let precise = crate::synthesis::execution::kernel()
+            == crate::synthesis::inference::quantized::Kernel::Precise
+            || matches!(network, Network::Sv2Legacy(_));
+        // A fresh precise cursor starts at the real phrase origin, not at
+        // an arbitrary playhead block with zeroed GRU and oscillator state.
+        let demand = if precise { self.acoustic.prepared.phrase.start_seconds } else { seconds };
+        let Some(plan) = self.pcm.start_plan(demand) else {
             return Ok(None);
         };
         let started = Instant::now();
         let prepared = &self.acoustic.prepared;
         let phrase = &prepared.phrase;
-        let requested_frame = ((plan.requested_seconds - phrase.start_seconds) / FRAME_SECONDS)
-            .floor()
-            .max(0.0) as usize;
+        let requested_frame = if precise { 0 } else {
+            ((plan.requested_seconds - phrase.start_seconds) / FRAME_SECONDS)
+                .floor().max(0.0) as usize
+        };
         if self.timbre_frames.get().is_none() {
             let frames = network.prepare_frames(&self.acoustic, voice)?;
             let _ = self.timbre_frames.set(frames);
@@ -63,7 +71,7 @@ impl PreparedRender {
         )?;
         let pcm_origin = phrase.start_seconds + timbre.first_frame() as f64 * FRAME_SECONDS;
         let setup_timbre_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let vocoder = pipeline::Pipeline::new(voice.shared_model("vocoder")?)?;
+        let vocoder = pipeline::Pipeline::new(voice.shared_model("vocoder")?, voice.family)?;
         Ok(Some(Cursor {
             timbre,
             vocoder,
@@ -91,6 +99,12 @@ impl PreparedRender {
         if max_frames == 0 {
             return Err(VoiceError::new("Progressive frame budget must be positive"));
         }
+        // Start the vocoder while timbre produces the rest of the first block.
+        let max_frames = if cursor.produced_samples < PREVIEW_BLOCK_SAMPLES {
+            max_frames.min(64)
+        } else {
+            max_frames
+        };
         self.acoustic.timings.timbre_ms += std::mem::take(&mut cursor.setup_timbre_ms);
         checkpoint(RenderStage::Vocoder)?;
         if let Some(output) = cursor.vocoder.poll()? {

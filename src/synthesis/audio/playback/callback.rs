@@ -19,6 +19,7 @@ pub(super) fn build<T: SizedSample + FromSample<f32>>(
     let step = f64::from(LIVE_SAMPLE_RATE) / f64::from(config.sample_rate);
     let mut piano = PianoSynth::new(config.sample_rate, piano);
     let mut loop_range = None;
+    let mut restart_loop = false;
     device.build_output_stream(
         config,
         move |output: &mut [T], _| {
@@ -48,14 +49,17 @@ pub(super) fn build<T: SizedSample + FromSample<f32>>(
                     .looping
                     .update_frames(config.sample_rate, &mut loop_range);
                 if let Some(range) = loop_range {
-                    cursor = range.wrap(cursor);
+                    let wrapped = range.wrap(cursor);
+                    restart_loop |= wrapped != cursor;
+                    cursor = wrapped;
                 }
             }
             let gain = controls.map_or(1.0, |controls| {
                 f32::from_bits(controls.gain.load(Ordering::Relaxed))
             });
             let mut buffering = false;
-            let mut sampler = session.map(|session| MixSampler::new(&session.audio));
+            let mut sampler = session
+                .map(|session| MixSampler::new(&session.audio, Controls::seek_serial(start)));
             let mut project_active = session.is_some();
             for frame in output.chunks_exact_mut(channels) {
                 let mut stereo = [0.0; 2];
@@ -67,17 +71,24 @@ pub(super) fn build<T: SizedSample + FromSample<f32>>(
                         || controls.position.load(Ordering::Acquire) != start
                     {
                         project_active = false;
-                    } else if let Some(sample) = sampler.sample(cursor as f64 * step) {
-                        stereo = sample;
-                        cursor += 1;
-                        if let Some(range) = loop_range {
-                            cursor = range.wrap(cursor);
-                        }
                     } else {
-                        // A PCM hole freezes only project playback. Audition
-                        // continues independently while its next block loads.
-                        buffering = true;
-                        project_active = false;
+                        if restart_loop {
+                            restart_loop = !sampler.restart_loop();
+                        }
+                        if let Some(sample) = sampler.sample(cursor as f64 * step) {
+                            stereo = sample;
+                            cursor += 1;
+                            restart_loop = false;
+                            if let Some(range) = loop_range {
+                                let wrapped = range.wrap(cursor);
+                                restart_loop = wrapped != cursor;
+                                cursor = wrapped;
+                            }
+                        } else {
+                            // A PCM hole freezes only project playback.
+                            buffering = true;
+                            project_active = false;
+                        }
                     }
                 }
                 let audition = piano.sample();

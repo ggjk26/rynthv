@@ -1,7 +1,16 @@
 //! Four independent frames by eight independent output channels. The reduction
 //! dimension always traverses taps, then inputs; no horizontal sum or FMA.
 
+mod compact;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
 mod parallel;
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+mod scalar;
+#[cfg(target_arch = "x86_64")]
 mod sse2;
 
 use super::{
@@ -9,6 +18,14 @@ use super::{
     packing::{OUTPUT_BLOCK, PackedWeights},
 };
 use crate::synthesis::execution::{self, Cancellation};
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+use neon::{Output, accumulate_four, accumulate_one};
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+use scalar::{Output, accumulate_four, accumulate_one};
+#[cfg(target_arch = "x86_64")]
 use sse2::{Output, accumulate_four, accumulate_one};
 
 impl PackedWeights {
@@ -20,6 +37,30 @@ impl PackedWeights {
         bias: Option<&[f32]>,
     ) -> Result<(), ConvolutionError> {
         let cancellation = execution::current();
+        if execution::kernel() == crate::synthesis::inference::quantized::Kernel::NativeFixed {
+            if let Some(taps) = self.native_taps() {
+                // Each tap has its own fixed-point scale and saturation.
+                // Accumulate dequantized tap results in serialized order.
+                // Do not enter the packed float path for these diagnostics.
+                let inputs = self.input_channels();
+                let outputs = self.output_channels();
+                for (frame, row) in output.chunks_exact_mut(outputs).enumerate() {
+                    check_cancelled(cancellation.as_ref())?;
+                    row.fill(0.0);
+                    for (tap, matrix) in taps.iter().enumerate() {
+                        if let Some(input) = source_row(pending, frame, tap, inputs, config) {
+                            matrix.execute_accumulate(input, row)?;
+                        }
+                    }
+                    if let Some(bias) = bias {
+                        for (value, &offset) in row.iter_mut().zip(bias) {
+                            *value += offset;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
         let macs_per_frame = self
             .input_channels()
             .saturating_mul(self.output_channels())
@@ -46,7 +87,10 @@ impl PackedWeights {
         let inputs = self.input_channels();
         let outputs = self.output_channels();
         let frames = output.len() / outputs;
-        for (block, weights) in self.blocks().enumerate() {
+        let Some(blocks) = self.blocks() else {
+            return self.execute_compact(config, pending, first_frame, output, bias, cancellation);
+        };
+        for (block, weights) in blocks.enumerate() {
             check_cancelled(cancellation)?;
             let channel = block * OUTPUT_BLOCK;
             let width = (outputs - channel).min(OUTPUT_BLOCK);
@@ -101,15 +145,92 @@ impl PackedWeights {
         check_cancelled(cancellation)
     }
 
+    fn execute_compact(
+        &self,
+        config: ConvolutionConfig,
+        pending: &[f32],
+        first: usize,
+        output: &mut [f32],
+        bias: Option<&[f32]>,
+        cancellation: Option<&Cancellation>,
+    ) -> Result<(), ConvolutionError> {
+        let inputs = self.input_channels();
+        let outputs = self.output_channels();
+        // Four frames share each decoded weight vector. Preserve per-frame
+        // tap/input order, including the distinction between missing padding
+        // and actual zero-valued input rows.
+        let frames = output.len() / outputs;
+        let mut frame = 0;
+        while frames - frame >= 4 {
+            if frame.is_multiple_of(32) { check_cancelled(cancellation)?; }
+            for channel in (0..outputs).step_by(OUTPUT_BLOCK) {
+                let width = (outputs - channel).min(OUTPUT_BLOCK);
+                let block = channel / OUTPUT_BLOCK;
+                let mut sums = [[0.0; OUTPUT_BLOCK];4];
+                for tap in 0..config.kernel {
+                    let rows: [_;4] = std::array::from_fn(|i|
+                        source_row(pending, first + frame + i, tap, inputs, config));
+                    let (weights, scales) = self.compact_tap(block,tap);
+                    if let [Some(a),Some(b),Some(c),Some(d)] = rows {
+                        compact::accumulate_four(weights, scales, [a,b,c,d], &mut sums);
+                    } else {
+                        for (sum,row) in sums.iter_mut().zip(rows) {
+                            if let Some(row) = row {
+                                compact::accumulate(weights,scales,row,sum);
+                            }
+                        }
+                    }
+                }
+                for (i,sum) in sums.iter().enumerate() {
+                    let start = (frame+i)*outputs+channel;
+                    for (lane,target) in output[start..start+width].iter_mut().enumerate() {
+                        *target = sum[lane] + bias.map_or(0.0, |b| b[channel+lane]);
+                    }
+                }
+            }
+            frame += 4;
+        }
+        let first = first + frame;
+        for (frame, output) in output[frame*outputs..].chunks_exact_mut(outputs).enumerate() {
+            if frame.is_multiple_of(32) {
+                check_cancelled(cancellation)?;
+            }
+            for (block, target) in output.chunks_mut(OUTPUT_BLOCK).enumerate() {
+                let mut sum = [0.0; OUTPUT_BLOCK];
+                for tap in 0..config.kernel {
+                    if let Some(row) = source_row(pending, first + frame, tap, inputs, config) {
+                        let (weights, scales) = self.compact_tap(block, tap);
+                        compact::accumulate(weights, scales, row, &mut sum);
+                    }
+                }
+                let start = block * OUTPUT_BLOCK;
+                for (lane, sample) in target.iter_mut().enumerate() {
+                    *sample = sum[lane] + bias.map_or(0.0, |bias| bias[start + lane]);
+                }
+            }
+        }
+        check_cancelled(cancellation)
+    }
+
     /// Transpose overlap-add calls this in chronological frame/tap order, with
     /// each destination already containing its bias and earlier contributions.
     pub(super) fn accumulate(&self, tap: usize, source: &[f32], target: &mut [f32]) {
         let tap_start = tap * self.input_channels() * OUTPUT_BLOCK;
         let tap_end = tap_start + self.input_channels() * OUTPUT_BLOCK;
-        for (weights, target) in self.blocks().zip(target.chunks_mut(OUTPUT_BLOCK)) {
-            let mut sum = Output::load(target);
-            accumulate_one(&weights[tap_start..tap_end], source, &mut sum);
-            sum.store(target);
+        if let Some(blocks) = self.blocks() {
+            for (weights, target) in blocks.zip(target.chunks_mut(OUTPUT_BLOCK)) {
+                let mut sum = Output::load(target);
+                accumulate_one(&weights[tap_start..tap_end], source, &mut sum);
+                sum.store(target);
+            }
+        } else {
+            for (block, target) in target.chunks_mut(OUTPUT_BLOCK).enumerate() {
+                let mut sum = [0.0; OUTPUT_BLOCK];
+                sum[..target.len()].copy_from_slice(target);
+                let (weights, scales) = self.compact_tap(block, tap);
+                compact::accumulate(weights, scales, source, &mut sum);
+                target.copy_from_slice(&sum[..target.len()]);
+            }
         }
     }
 }

@@ -3,7 +3,7 @@
 
 mod container;
 
-pub(super) use container::NofsArchive;
+pub(super) use container::{MAGIC, NofsArchive};
 
 use std::{
     collections::BTreeMap,

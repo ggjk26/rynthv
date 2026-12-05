@@ -33,11 +33,12 @@ pub fn grid(ui: &Ui, rect: Rect, view: &Viewport, time: &TimeAxis, step: f64) {
             ),
         );
     }
-    for (beat, _, _, _) in time.bars(visible_end(rect, view) + 1.0) {
+    for (beat, index, _, _) in time.bars(visible_end(rect, view) + 1.0) {
         painter.vline(
             x_at(rect, view, beat),
             rect.y_range(),
-            Stroke::new(1.0, BAR_LINE),
+            Stroke::new(if index % 4 == 0 { 1.65 } else { 1.0 },
+                if index % 4 == 0 { TEXT.gamma_multiply(0.65) } else { BAR_LINE }),
         );
     }
 }
@@ -55,7 +56,9 @@ pub fn draw_ruler(ui: &Ui, rect: Rect, view: &Viewport, time: &TimeAxis, step: f
     }
     for (beat, index, _, _) in time.bars(visible_end(rect, view) + 1.0) {
         let x = x_at(rect, view, beat);
-        painter.vline(x, baseline - 32.0..=baseline, Stroke::new(1.0, BAR_LINE));
+        painter.vline(x, baseline - 32.0..=baseline,
+            Stroke::new(if index % 4 == 0 { 1.7 } else { 1.0 },
+                if index % 4 == 0 { TEXT.gamma_multiply(0.75) } else { BAR_LINE }));
         let text =
             painter.layout_no_wrap((index + 1).to_string(), FontId::proportional(12.0), TEXT);
         let pos = pos2(x + 7.0, baseline - 25.0 - text.size().y / 2.0);
@@ -74,14 +77,13 @@ pub fn playhead_line(ui: &Ui, rect: Rect, view: &Viewport, position: i64) {
 }
 
 pub fn playhead(ui: &Ui, rect: Rect, baseline: f32, view: &Viewport, position: i64) {
-    playhead_line(
-        ui,
-        Rect::from_min_max(pos2(rect.left(), baseline), rect.max),
-        view,
-        position,
-    );
-    let x = x_at(rect, view, beats(position));
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    draw_playhead(&painter, rect, baseline, view, position);
+}
+
+pub(crate) fn draw_playhead(painter: &Painter, rect: Rect, baseline: f32, view: &Viewport, position: i64) {
+    let x = x_at(rect, view, beats(position));
+    painter.vline(x, baseline..=rect.bottom(), Stroke::new(1.0, TEXT));
     let top = baseline - 14.0;
     painter.rect_filled(
         Rect::from_min_size(pos2(x - 4.0, top), vec2(8.0, 9.0)),

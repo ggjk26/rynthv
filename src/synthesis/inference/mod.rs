@@ -5,9 +5,10 @@ pub mod affine;
 pub mod convolution;
 pub mod extent;
 pub mod matrix;
+pub(crate) mod quantized;
 pub mod noise;
 pub mod ops;
-mod parallel;
+pub(crate) mod parallel;
 pub mod pooling;
 pub mod recurrent;
 pub mod runtime;
@@ -86,6 +87,14 @@ impl UnaryOperator {
                 input: input.len(),
                 output: output.len(),
             });
+        }
+        if crate::synthesis::execution::kernel() == quantized::Kernel::NativeFixed
+            && matches!(self, Self::Sigmoid | Self::Silu | Self::Tanh) {
+            for (&value, target) in input.iter().zip(output.iter_mut()) {
+                let result = activation::native_activation(value, self != Self::Tanh);
+                *target = if self == Self::Silu { value * result } else { result };
+            }
+            return Ok(());
         }
         match self {
             Self::Identity => output.copy_from_slice(input),

@@ -1,13 +1,15 @@
 use super::state::{WorkState, equivalent_owners};
 use crate::synthesis::plan::OwnerId;
+use std::collections::BTreeSet;
 
 impl WorkState<'_, '_> {
     /// A playhead block must be ready in every overlapping audible owner.
     /// Once that block and a short lookahead are covered, use spare time to
     /// finish missing intervals and eventually produce the export snapshot.
-    pub fn next_work(&self) -> Option<(OwnerId, f64)> {
+    pub fn next_work(&self, excluded: &BTreeSet<OwnerId>) -> Option<(OwnerId, f64)> {
         let mut owners = self.cache.queued_owners();
         owners.extend(self.sessions.keys().copied());
+        owners.retain(|owner| !excluded.contains(owner));
         let lookahead = if self.playing { 4 } else { 1 };
         for offset in 0..lookahead {
             let seconds = self.demand_seconds + f64::from(offset) * 0.5;

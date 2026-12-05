@@ -24,6 +24,18 @@ enum Contract {
     Native { enhancement: f32 },
 }
 
+fn dds_note_kind(kind: u32) -> Result<u32> {
+    match kind {
+        // A continuation already carries its sustained phone. DDS conditions
+        // it as singing while retaining the separate pitch and duration.
+        0 | 2 => Ok(0),
+        1 => Ok(1),
+        _ => Err(VoiceError::new(format!(
+            "Unsupported DDS F0 note kind: {kind}"
+        ))),
+    }
+}
+
 pub struct Sv1F0Stage<'a> {
     tree: &'a PreparedTree,
     frontend: Frontend<'a>,
@@ -36,10 +48,18 @@ pub struct Sv1F0Stage<'a> {
 
 impl<'a> Sv1F0Stage<'a> {
     pub fn prepare(tree: &'a PreparedTree) -> Result<Self> {
-        Self::prepare_contract(tree, Contract::Compatible)
+        Self::prepare_contract(tree, Contract::Compatible, None)
     }
 
     pub fn prepare_native(tree: &'a PreparedTree, enhancement: f32) -> Result<Self> {
+        Self::prepare_native_style(tree, enhancement, None)
+    }
+
+    pub(crate) fn prepare_native_style(
+        tree: &'a PreparedTree,
+        enhancement: f32,
+        base_style: Option<&[f32]>,
+    ) -> Result<Self> {
         if !enhancement.is_finite() {
             return Err(VoiceError::new("Native DDS F0 enhancement must be finite"));
         }
@@ -48,10 +68,15 @@ impl<'a> Sv1F0Stage<'a> {
             Contract::Native {
                 enhancement: enhancement.clamp(0.0, 1.0),
             },
+            base_style,
         )
     }
 
-    fn prepare_contract(tree: &'a PreparedTree, contract: Contract) -> Result<Self> {
+    fn prepare_contract(
+        tree: &'a PreparedTree,
+        contract: Contract,
+        base_style: Option<&[f32]>,
+    ) -> Result<Self> {
         let wrapper = tree.node(tree.root_index())?;
         let payload = tree.payload(tree.root_index())?;
         if wrapper.type_id != F0_WRAPPER_TYPE_ID
@@ -80,11 +105,19 @@ impl<'a> Sv1F0Stage<'a> {
             ));
         }
         let frontend = Frontend::prepare(tree, root.children[0])?;
-        let mut style = tree
+        let stored_style = tree
             .tensor(root.children[1])?
             .vector()
-            .ok_or_else(|| VoiceError::new("Compatible F0 style is not a float vector"))?
-            .to_vec();
+            .ok_or_else(|| VoiceError::new("Compatible F0 style is not a float vector"))?;
+        let base_style = base_style.unwrap_or(stored_style);
+        if base_style.len() != stored_style.len()
+            || base_style.iter().any(|value| !value.is_finite())
+        {
+            return Err(VoiceError::new(
+                "DDS F0 base style does not match the model vector",
+            ));
+        }
+        let mut style = base_style.to_vec();
         // Enable the default scalar style flag. Add its learned contribution
         // to the stored style independently of position C.
         let mut runtime = ModelRuntime::new(tree);
@@ -117,6 +150,15 @@ impl<'a> Sv1F0Stage<'a> {
                 },
             },
         })
+    }
+
+    pub(crate) fn verify_phone_mapping(
+        &self,
+        language: &str,
+        token: &str,
+        mapped: &str,
+    ) -> Result<()> {
+        self.frontend.verify_phone_mapping(language, token, mapped)
     }
 
     pub fn note_frames(&self, notes: &[FrontendNote]) -> Result<Vec<usize>> {

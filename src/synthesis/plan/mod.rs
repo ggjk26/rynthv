@@ -110,6 +110,14 @@ impl Planner {
         revision: u64,
         voice_identity: impl Fn(OwnerId) -> Option<String>,
     ) -> &RenderPlan {
+        self.update_with_kernel(project, revision, Default::default(), voice_identity)
+    }
+
+    pub(crate) fn update_with_kernel(
+        &mut self, project: &Project, revision: u64,
+        kernel: super::inference::quantized::Kernel,
+        voice_identity: impl Fn(OwnerId) -> Option<String>,
+    ) -> &RenderPlan {
         self.revision = ProjectRevision(revision);
         self.plan.changes.clear();
         self.plan.obsolete_clear.clear();
@@ -124,7 +132,8 @@ impl Planner {
                     continue;
                 };
                 let identity = voice_identity(OwnerId(reference.id));
-                let input = OwnerInput::new(project, track, reference, group, identity.as_deref());
+                let mut input = OwnerInput::new(project, track, reference, group, identity.as_deref());
+                input.kernel = kernel;
                 let Some(coverage) = input.coverage() else {
                     continue;
                 };

@@ -48,7 +48,7 @@ impl RecordLayout {
                 .iter()
                 .enumerate()
                 .any(|(part, note)| {
-                    note.kind != 0
+                    !(note.kind == 0 || (note.kind == 2 && crate::model::is_sustain_lyric(&source.lyrics)))
                         || note.parts as usize != count
                         || note.part_index as usize != part
                         || note.duration_seconds != first.duration_seconds

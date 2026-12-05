@@ -7,7 +7,6 @@ use super::{PreparedModule, PreparedNode, Result, TensorStorage, VoiceError};
 /// One matrix followed by an optional bias vector.
 /// Raw storage and decoded CPU weights are shared, not copied for each execution.
 pub struct PreparedAffine {
-    pub weights: Arc<TensorStorage>,
     pub bias: Option<Arc<TensorStorage>>,
     pub input_features: usize,
     pub output_features: usize,
@@ -30,6 +29,7 @@ impl PreparedAffine {
                 rows,
                 columns,
                 values,
+                ..
             } => DenseMatrix::from_float(*rows, *columns, Arc::clone(values)),
             TensorStorage::QuantizedMatrix {
                 rows,
@@ -62,7 +62,6 @@ impl PreparedAffine {
         Ok(Self {
             input_features: operator.input_channels(),
             output_features: operator.output_channels(),
-            weights,
             bias,
             operator,
         })

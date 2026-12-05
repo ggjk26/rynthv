@@ -69,9 +69,13 @@ impl PreparedTree {
         let mut shapes = BTreeMap::<_, TensorShapeSummary>::new();
         for (index, node) in self.nodes.iter().enumerate() {
             match &node.module {
-                PreparedModule::Tensor(storage) => {
+                PreparedModule::Tensor(_) | PreparedModule::PackedTensor(..) => {
                     summary.tensor_nodes += 1;
-                    let layout = storage.layout();
+                    let layout = match &node.module {
+                        PreparedModule::Tensor(storage) => storage.layout(),
+                        PreparedModule::PackedTensor(layout, _) => layout.clone(),
+                        _ => unreachable!(),
+                    };
                     let key = (
                         layout.storage,
                         layout.rows,

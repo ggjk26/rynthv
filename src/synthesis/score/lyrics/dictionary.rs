@@ -1,5 +1,4 @@
-//! Exact installed dictionary lookups. This does not implement the editor's
-//! statistical pronunciation models or choose between ambiguous word readings.
+//! Pronunciation tables, lexical lookup and English fragment syllabification.
 
 use crate::{
     model::Language,
@@ -55,8 +54,27 @@ impl PhoneTable {
         Ok(table)
     }
 
+    /// Insert a bundled phonetic syllable (not a user override).
+    pub(super) fn insert_reading(&mut self, key: &str, phones: &str) {
+        let key = key.to_lowercase();
+        let tokens = phones.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        if tokens.is_empty() {
+            return;
+        }
+        self.max_key_bytes = self.max_key_bytes.max(key.len());
+        let alternatives = self.entries.entry(key).or_default();
+        if !alternatives.contains(&tokens) {
+            alternatives.push(tokens);
+        }
+    }
+
     pub(super) fn contains(&self, key: &str) -> bool {
         self.entries.contains_key(key)
+    }
+
+    pub(super) fn overlay(&mut self, installed: Self) {
+        self.entries.extend(installed.entries);
+        self.max_key_bytes = self.max_key_bytes.max(installed.max_key_bytes);
     }
 
     pub(super) fn include_literal(&mut self, phone: &str) {
@@ -83,22 +101,31 @@ impl PhoneTable {
         let mut rest = token;
         let mut output = Vec::new();
         while !rest.is_empty() {
-            let end = rest
-                .char_indices()
-                .map(|(index, _)| index)
-                .chain(std::iter::once(rest.len()))
-                .take_while(|&end| end <= self.max_key_bytes)
-                .filter(|&end| end > 0 && self.contains(&rest[..end]))
-                .max()
+            let key = longest_prefix(rest, self.max_key_bytes, |key| self.contains(key))
                 .ok_or_else(|| unknown(rest))?;
-            let phones = self.get(&rest[..end])?;
+            let phones = self.get(key)?;
             if !phones.is_empty() {
                 output.push(phones);
             }
-            rest = &rest[end..];
+            rest = &rest[key.len()..];
         }
         Ok(output)
     }
+}
+
+pub(super) fn longest_prefix(
+    text: &str,
+    max_bytes: usize,
+    contains: impl Fn(&str) -> bool,
+) -> Option<&str> {
+    text.char_indices()
+        .skip(1)
+        .map(|(end, _)| end)
+        .chain(std::iter::once(text.len()))
+        .take_while(|&end| end <= max_bytes)
+        .map(|end| &text[..end])
+        .filter(|key| !key.is_empty() && contains(key))
+        .last()
 }
 
 pub(super) struct Dictionary {
@@ -109,14 +136,51 @@ pub(super) struct Dictionary {
 }
 
 impl Dictionary {
+    /// Bundled CMU Pronouncing Dictionary; the unnumbered base pronunciation
+    /// is kept, and numbered alternative pronunciations are omitted in the
+    /// packaged data. Explicit note phonemes can override any reading.
+    pub(super) fn builtin_english() -> Self {
+        let mut phones = PhoneTable::default();
+        for line in include_str!("cmudict.dict").lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let Some(key) = parts.next() else {
+                continue;
+            };
+            let reading = parts.map(|phone| {
+                phone.trim_end_matches(['0', '1', '2']).to_lowercase()
+            }).collect::<Vec<_>>().join(" ");
+            phones.insert_reading(key, &reading);
+        }
+        let nuclei = [
+            "aa", "ae", "ah", "ao", "aw", "ax", "ay", "eh",
+            "er", "ey", "ih", "iy", "ow", "oy", "uh", "uw",
+        ].into_iter().map(str::to_owned).collect();
+        Self {
+            language: Language::English,
+            phones,
+            words: WordReadings::default(),
+            nuclei,
+        }
+    }
+
+    pub(super) fn overlay_english(&mut self, directory: &Path) -> Result<()> {
+        self.phones.overlay(PhoneTable::load(&directory.join("cmudict-07b.txt"), true)?);
+        Ok(())
+    }
+
+    pub(super) fn english_reading(&self, word: &str) -> Option<Vec<Phones>> {
+        let word = word.to_ascii_lowercase();
+        let phones = self.phones.entries.get(&word)?.first()?.clone();
+        Some(split_nuclei(phones, &self.nuclei))
+    }
+
     pub(super) fn load(directory: &Path, language: Language) -> Result<Self> {
-        let english = language == Language::English;
-        let name = if english {
-            "cmudict-07b.txt".into()
-        } else {
-            format!("{}-dict.txt", language.phone_set())
-        };
-        let phones = PhoneTable::load(&directory.join(name), english)?;
+        let name = format!("{}-dict.txt", language.phone_set());
+        let phones = PhoneTable::load(&directory.join(name), false)?;
         let words = if language == Language::Cantonese {
             WordReadings::load(&directory.join("cedict-canto.txt"))?
         } else {
@@ -158,7 +222,21 @@ impl Dictionary {
     fn romanized(&self, token: &str) -> Result<Vec<Phones>> {
         let token = token.to_lowercase();
         match self.language {
-            Language::English => Ok(split_nuclei(self.phones.get(&token)?, &self.nuclei)),
+            Language::English => {
+                let normalized = token.replace('’', "'");
+                let trimmed = normalized.trim_matches(|ch: char| {
+                    (ch.is_ascii_punctuation() && ch != '\'' && ch != '-')
+                        || "，。！？；：、…（）「」“”".contains(ch)
+                });
+                // Marked fragments can be consonant-only (e.g. "s-").
+                if !trimmed.starts_with('-') && !trimmed.ends_with('-')
+                    && let Some(syllables) = self.english_reading(trimmed)
+                {
+                    return Ok(syllables);
+                }
+                let word = super::english::word(trimmed).ok_or_else(|| unknown(&token))?;
+                Ok(split_nuclei(super::english::approximate(word), &self.nuclei))
+            }
             Language::Cantonese => {
                 Ok(vec![self.phones.get(
                     token.trim_end_matches(['1', '2', '3', '4', '5', '6']),
@@ -201,6 +279,17 @@ pub(super) struct WordReadings {
 }
 
 impl WordReadings {
+    pub(super) fn insert_preferred(&mut self, word: &str, reading: &str) {
+        if word.is_empty() || reading.is_empty() { return; }
+        self.max_key_bytes = self.max_key_bytes.max(word.len());
+        self.entries.insert(word.to_owned(), vec![reading.to_owned()]);
+    }
+
+    pub(super) fn preferred_prefix<'a, 'b>(&'b self, text: &'a str) -> Option<(&'a str, &'b str)> {
+        let key = longest_prefix(text, self.max_key_bytes, |key| self.entries.contains_key(key))?;
+        Some((key, self.entries.get(key)?.first()?.as_str()))
+    }
+
     pub(super) fn load(path: &Path) -> Result<Self> {
         let mut result = Self::default();
         for (index, line) in read(path)?.lines().enumerate() {
