@@ -112,7 +112,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
             }
             if ui.button(t("清除","Clear","クリア")).clicked() { config.python = PathBuf::new(); manager.message = None; }
         });
-        ui.label(if config.python.as_os_str().is_empty() { t("未配置 Python","Python not configured","Python 未設定").to_owned() } else { config.python.display().to_string() });
+        ui.label(if config.python.as_os_str().is_empty() { t("自动发现 Python（开始任务时检查兼容性）","Auto-discover Python (check compatibility on job start)","Python 自動検出（ジョブ開始時に互換性を確認）").to_owned() } else { config.python.display().to_string() });
         let python_ok = config.python_path().is_ok();
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(python_ok,Button::new(t("检测环境","Check environment","環境を確認"))).clicked() { manager.start(config,Action::Probe,ui.ctx()); }
@@ -121,6 +121,15 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
         ComboBox::from_id_salt("qwen-device").selected_text(&config.device).show_ui(ui,|ui| {
             for (id,label) in [("auto",t("自动","Auto","自動")),("cuda","CUDA"),("cpu","CPU")] { ui.selectable_value(&mut config.device,id.into(),label); }
         });
+        ui.horizontal_wrapped(|ui|{
+            if ui.checkbox(&mut config.reuse_models,t("跨任务复用已加载模型","Reuse loaded models across jobs","ジョブ間でモデルを再利用")).changed()&&!config.reuse_models{
+                manager.start(config,Action::ReleaseResident,ui.ctx());
+            }
+            if ui.add_enabled(!manager.busy(),Button::new(t("释放模型内存","Release model memory","モデルメモリを解放"))).clicked(){
+                manager.start(config,Action::ReleaseResident,ui.ctx());
+            }
+        });
+        ui.weak(t("Qwen / Demucs 各保留一个模型；GPU 推理后尝试转存到内存，空闲 120 秒自动释放。不兼容时使用独立进程。","One cached bundle each for Qwen and Demucs; GPU weights are parked in RAM when safe. Released after 120 s idle. Incompatible models use isolated processes.","Qwen・Demucs 各1モデルを保持。GPU 推論後は可能な場合に RAM へ退避。120秒で自動解放。非対応モデルは独立プロセス。"));
         ComboBox::from_id_salt("qwen-language").selected_text(&config.language).show_ui(ui,|ui| {
             for id in ["auto","Chinese","Cantonese","English","Japanese","Korean","Spanish","French","German","Russian","Italian","Portuguese"] { ui.selectable_value(&mut config.language,id.into(),id); }
         });
