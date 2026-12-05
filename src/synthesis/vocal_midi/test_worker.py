@@ -12,6 +12,114 @@ from slicing import plan_slices, merge_labels
 from lyrics_match import assign_reference,stitch_reference
 
 class WorkerTests(unittest.TestCase):
+    def test_resident_slot_reuses_factory_and_rejects_changed_identity(self):
+        import qwen
+        from unittest.mock import patch, Mock
+        model = object()
+        factory = Mock(return_value=model)
+        with patch.object(qwen, "_RESIDENT", True), patch.object(qwen, "_MODEL_SLOT", None):
+            self.assertIs(qwen.load_model("align_text", ("model",), "cpu", factory), model)
+            self.assertIs(qwen.load_model("align_text", ("model",), "cpu", factory), model)
+            factory.assert_called_once()
+            with self.assertRaisesRegex(RuntimeError, "identity changed"):
+                qwen.load_model("align_text", ("other",), "cpu", factory)
+
+    def test_resident_restore_does_not_move_entire_demucs_ensemble(self):
+        import qwen
+        from unittest.mock import patch, Mock
+        model = object()
+        factory = Mock()
+        key = ("demucs", ("root", "htdemucs_ft"), "cuda:0")
+        with patch.object(qwen, "_RESIDENT", True), patch.object(qwen, "_MODEL_SLOT", (key, model, True)), patch.object(qwen, "move_modules") as move:
+            self.assertIs(qwen.load_model("demucs", key[1], key[2], factory), model)
+            move.assert_not_called()
+            factory.assert_not_called()
+            self.assertFalse(qwen._MODEL_SLOT[2])
+
+    def test_resident_restore_failure_is_distinct_from_inference_error(self):
+        import qwen
+        from unittest.mock import patch, Mock
+        model = SimpleNamespace(model=object())
+        key = ("align_text", ("model",), "cuda:0")
+        with patch.object(qwen, "_RESIDENT", True), patch.object(qwen, "_MODEL_SLOT", (key, model, True)), patch.object(qwen, "move_modules", side_effect=RuntimeError("move failed")):
+            with self.assertRaises(qwen.ResidentRestoreError):
+                qwen.load_model("align_text", key[1], key[2], Mock())
+
+    def test_resident_parking_refuses_hooks_and_low_ram(self):
+        import qwen
+        from unittest.mock import patch
+        plain = SimpleNamespace(modules=lambda: [])
+        hooked = SimpleNamespace(modules=lambda: [SimpleNamespace(_hf_hook=object())])
+        self.assertTrue(qwen.movable_modules([plain]))
+        self.assertFalse(qwen.movable_modules([hooked]))
+        plain.hf_device_map={"a":"cuda:0","b":"cpu"}
+        self.assertFalse(qwen.movable_modules([plain]))
+        key=("align_text", ("model",), "cpu")
+        with patch.object(qwen, "_MODEL_SLOT", (key, object(), False)):
+            with patch.object(qwen, "host_available_bytes", return_value=128*1024**2):
+                self.assertFalse(qwen.park_model())
+            with patch.object(qwen, "host_available_bytes", return_value=4*1024**3):
+                self.assertTrue(qwen.park_model())
+
+    def test_resident_protocol_reuses_process_and_terminates_on_failure(self):
+        import json
+        import subprocess
+        import sys
+        import time
+        import uuid
+        # Exercise real pipe and atomic completion, without model downloads.
+        script = """
+import pathlib, sys, qwen
+loads = 0
+def factory():
+    global loads
+    loads += 1
+    return object()
+def fake(action):
+    if action == "fail":
+        raise RuntimeError("mock inference failed")
+    qwen.load_model("align_text", ("fake",), "cpu", factory)
+    pathlib.Path(sys.argv[1], "loads.txt").write_text(str(loads))
+qwen.transcribe = fake
+qwen.host_available_bytes = lambda: 4*1024**3
+qwen.resident_loop(sys.argv[1], 5)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = pathlib.Path(tmp)
+            log = folder/"log"
+            with log.open("wb") as out:
+                proc = subprocess.Popen([sys.executable, "-u", "-c", script, tmp],
+                    cwd=pathlib.Path(__file__).resolve().parent, stdin=subprocess.PIPE,
+                    stdout=out, stderr=subprocess.STDOUT)
+                try:
+                    def job(action):
+                        ident=str(uuid.uuid4())
+                        request=json.dumps({"id":ident,"args":["transcribe",action]})+"\n"
+                        proc.stdin.write(request.encode())
+                        proc.stdin.flush()
+                        deadline=time.monotonic()+10
+                        while time.monotonic()<deadline:
+                            result=folder/"result.json"
+                            if result.exists():
+                                reply=json.loads(result.read_text())
+                                if reply["id"]==ident:
+                                    return reply
+                            time.sleep(.02)
+                        self.fail("resident worker did not reply")
+                    self.assertTrue(job("first")["reusable"])
+                    self.assertTrue(job("second")["success"])
+                    self.assertEqual((folder/"loads.txt").read_text(),"1")
+                    reply=job("fail")
+                    self.assertFalse(reply["success"])
+                    self.assertFalse(reply["retry_cold"])
+                    self.assertFalse(reply["reusable"])
+                    proc.wait(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=5)
+                    proc.stdin.close()
+
     def test_weak_octave_candidates_require_bracket_and_no_attack(self):
         import numpy as np
         from qwen import prune_weak_octaves
