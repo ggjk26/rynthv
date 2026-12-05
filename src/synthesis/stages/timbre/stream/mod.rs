@@ -4,6 +4,7 @@ mod features;
 mod input;
 mod program;
 mod queue;
+mod sixteen;
 
 use std::sync::Arc;
 
@@ -19,9 +20,36 @@ use input::Input;
 use program::Program;
 
 pub struct TimbreStream<'network, 'tree> {
-    program: Program<'network, 'tree>,
+    program: AcousticProgram<'network, 'tree>,
 }
 
+enum AcousticProgram<'network,'tree>{
+    Nineteen(Program<'network,'tree>),
+    Sixteen(sixteen::Program16<'network,'tree>),
+}
+impl<'network,'tree> AcousticProgram<'network,'tree>{
+    fn new(network:&'network TimbreNetwork<'tree>,input:Input)->Result<Self>{
+        use super::config::TimbreArchitecture;
+        match network.layout.architecture{
+            TimbreArchitecture::Nineteen{..}=>Ok(Self::Nineteen(Program::new(network,input))),
+            TimbreArchitecture::Sixteen=>{
+                if network.sampler.ppg_mean.is_some() && matches!(&input.features,Features::Dense(_)){
+                    return Err(VoiceError::new("16-child mean projection requires prepared pointwise features"));
+                }
+                Ok(Self::Sixteen(sixteen::Program16::new(network,input)))
+            }
+        }
+    }
+    fn advance(&mut self,max:usize)->Result<TimbreOutput>{
+        match self{Self::Nineteen(p)=>p.advance(max),Self::Sixteen(p)=>p.advance(max)}
+    }
+    fn input(&self)->&Input{
+        match self{Self::Nineteen(p)=>&p.input,Self::Sixteen(p)=>&p.input}
+    }
+    fn consumed(&self)->usize{
+        match self{Self::Nineteen(p)=>p.consumed,Self::Sixteen(p)=>p.consumed}
+    }
+}
 impl<'network, 'tree> TimbreStream<'network, 'tree> {
     pub(super) fn from_records(
         network: &'network TimbreNetwork<'tree>,
@@ -29,10 +57,10 @@ impl<'network, 'tree> TimbreStream<'network, 'tree> {
         records: &AcousticRecords,
     ) -> Result<Self> {
         Ok(Self {
-            program: Program::new(
+            program: AcousticProgram::new(
                 network,
                 Input::from_records(network, Features::Dense(features), records, None, None)?,
-            ),
+            )?,
         })
     }
 
@@ -53,7 +81,7 @@ impl<'network, 'tree> TimbreStream<'network, 'tree> {
             first_frame: records.first_frame,
         };
         Ok(Self {
-            program: Program::new(
+            program: AcousticProgram::new(
                 network,
                 Input::from_records(
                     network,
@@ -62,7 +90,7 @@ impl<'network, 'tree> TimbreStream<'network, 'tree> {
                     primary_style_weights,
                     secondary_style_weights,
                 )?,
-            ),
+            )?,
         })
     }
 
@@ -71,7 +99,7 @@ impl<'network, 'tree> TimbreStream<'network, 'tree> {
         input: TimbreConditions<'_>,
     ) -> Result<Self> {
         Ok(Self {
-            program: Program::new(network, Input::from_conditions(network, input)?),
+            program: AcousticProgram::new(network, Input::from_conditions(network, input)?)?,
         })
     }
 
@@ -83,15 +111,15 @@ impl<'network, 'tree> TimbreStream<'network, 'tree> {
     }
 
     pub fn is_finished(&self) -> bool {
-        self.program.consumed == self.program.input.features.frames()
+        self.program.consumed() == self.program.input().features.frames()
     }
 
     pub fn first_frame(&self) -> usize {
-        self.program.input.first_frame
+        self.program.input().first_frame
     }
 
     pub fn total_frames(&self) -> usize {
-        self.program.input.first_frame + self.program.input.features.frames()
+        self.program.input().first_frame + self.program.input().features.frames()
     }
 
     /// Materialize a requested prefix through the same streaming numerical
