@@ -25,6 +25,13 @@ impl Features {
         }
     }
 
+    pub fn pointwise_slice_frames(&self,network:&TimbreNetwork<'_>,range:Range<usize>)->Result<Sequence>{
+        if range.start>range.end||range.end>self.frames(){return Err(VoiceError::new("Timbre pointwise interval is out of bounds"));}
+        match self{
+            Self::Dense(_)=>Err(VoiceError::new("Dense acoustic features omit the separate PPG mean branch")),
+            Self::Prepared{source,first_frame}=>source.pointwise_rows(network,first_frame+range.start..first_frame+range.end),
+        }
+    }
     pub fn slice_frames(
         &self,
         network: &TimbreNetwork<'_>,
