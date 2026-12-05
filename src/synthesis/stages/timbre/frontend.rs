@@ -85,11 +85,7 @@ impl<'tree> TimbreNetwork<'tree> {
                 "Timbre frame feature width differs from its program",
             ));
         }
-        if feature_config.style_channels != 0 {
-            return Err(VoiceError::new(
-                "Feature note style presence or shape differs from model",
-            ));
-        }
+        let style=self.feature_style(notes.len())?;
         if features.note_count != notes.len()
             || features.phone_count != phones.len()
             || features.note_channels != feature_config.note_channels
@@ -116,7 +112,7 @@ impl<'tree> TimbreNetwork<'tree> {
         let expanded = input.network.expand_encoding(
             &FrameFeatureInputs {
                 notes: &input.normalized_notes,
-                style: None,
+                style: style.as_deref(),
                 encoding: features,
                 note_durations: &note_durations,
                 note_positions: &positions,
