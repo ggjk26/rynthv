@@ -7,6 +7,8 @@ use std::{collections::BTreeMap,io::Read,path::Path};
 pub struct NoteMetrics{
     pub reference:usize,pub predicted:usize,pub matched:usize,pub matched_offsets:usize,
     pub onset_f1:f64,pub onset_offset_f1:f64,
+    pub onset_precision:f64,pub onset_recall:f64,
+    pub missed_notes:usize,pub extra_notes:usize,
     pub onset_mae_ms:Option<f64>,pub offset_mae_ms:Option<f64>,
     pub lyric_token_error_rate:Option<f64>,
 }
@@ -14,6 +16,7 @@ pub struct NoteMetrics{
 pub struct PitchMetrics{
     pub reference_voiced:usize,pub predicted_voiced:usize,pub paired_voiced:usize,
     pub raw_pitch_accuracy:f64,pub voicing_recall:f64,pub voicing_false_alarm:f64,
+    pub raw_chroma_accuracy:f64,pub octave_error_frames:usize,pub octave_error_rate:f64,
     pub overall_accuracy:f64,pub cents_mae:Option<f64>,
 }
 fn ratio(a:usize,b:usize)->f64{if b==0{0.0}else{a as f64/b as f64}}
@@ -51,7 +54,9 @@ impl VocalTranscription{
     pub fn compare_midi(&self,reference:&MidiFile)->Result<NoteMetrics,String>{self.compare_notes(reference,true)}
     pub(super) fn compare_notes(&self,reference:&MidiFile,lyrics:bool)->Result<NoteMetrics,String>{
         let plain=self.midi_for_export(false);
-        let predicted=single_track(&plain)?;
+        // A completely missed melody is a valid zero-recall result, not
+        // an evaluation failure. Still reject poly-track predictions.
+        let predicted=if plain.tracks.iter().all(|t|t.notes.is_empty()){&[][..]}else{single_track(&plain)?};
         let expected=single_track(reference)?;
         let mut by_pitch:BTreeMap<i32,(Vec<(f64,f64)>,Vec<(f64,f64)>)>=BTreeMap::new();
         for n in expected{by_pitch.entry(n.pitch).or_default().0.push(times(reference,n));}
@@ -77,6 +82,8 @@ impl VocalTranscription{
         let mut r=expected.to_vec();r.sort_by_key(|n|n.onset);
         let mut p=predicted.to_vec();p.sort_by_key(|n|n.onset);
         Ok(NoteMetrics{reference:expected.len(),predicted:predicted.len(),matched,matched_offsets:offsets,onset_f1:ratio(2*matched,count),onset_offset_f1:ratio(2*offsets,count),
+            onset_precision:ratio(matched,predicted.len()),onset_recall:ratio(matched,expected.len()),
+            missed_notes:expected.len()-matched,extra_notes:predicted.len()-matched,
             onset_mae_ms:(matched>0).then(||1000.0*onset_error/matched as f64),
             offset_mae_ms:(matched>0).then(||1000.0*offset_error/matched as f64),
             lyric_token_error_rate:if lyrics{token_error(&tokens(&r),&tokens(&p))}else{None}})
@@ -115,10 +122,22 @@ impl VocalTranscription{
 }
 fn pitch_metrics(reference:&[Option<f32>],predicted:&[Option<f32>])->PitchMetrics{
     let(mut r,mut p,mut paired,mut accurate,mut both_silent,mut false_alarm,mut error)=(0,0,0,0,0,0,0.0);
+    let(mut chroma,mut octaves)=(0usize,0usize);
     for (&a,&b) in reference.iter().zip(predicted){
         r+=usize::from(a.is_some());p+=usize::from(b.is_some());
         match(a,b){
-            (Some(a),Some(b))=>{paired+=1;let cents=f64::from((a-b).abs())*100.0;error+=cents;if cents<=50.0{accurate+=1;}},
+            (Some(a),Some(b))=>{
+                paired+=1;
+                let cents=f64::from((a-b).abs())*100.0;
+                error+=cents;
+                let octave=(cents/1200.0).round();
+                let chroma_error=(cents-1200.0*octave).abs();
+                if cents<=50.0{accurate+=1;}
+                if chroma_error<=50.0{
+                    chroma+=1;
+                    if octave>=1.0{octaves+=1;}
+                }
+            },
             (None,None)=>both_silent+=1,
             (None,Some(_))=>false_alarm+=1,
             _=>{}
@@ -126,6 +145,7 @@ fn pitch_metrics(reference:&[Option<f32>],predicted:&[Option<f32>])->PitchMetric
     }
     PitchMetrics{reference_voiced:r,predicted_voiced:p,paired_voiced:paired,raw_pitch_accuracy:ratio(accurate,r),voicing_recall:ratio(paired,r),
         voicing_false_alarm:ratio(false_alarm,reference.len()-r),overall_accuracy:ratio(accurate+both_silent,reference.len()),
+        raw_chroma_accuracy:ratio(chroma,r),octave_error_frames:octaves,octave_error_rate:ratio(octaves,paired),
         cents_mae:(paired>0).then(||error/paired as f64)}
 }
 #[cfg(test)]
@@ -139,6 +159,17 @@ mod tests{
         assert_eq!(m.raw_pitch_accuracy,0.5);assert_eq!(m.voicing_recall,0.5);
         assert_eq!(m.voicing_false_alarm,0.5);assert_eq!(m.overall_accuracy,0.5);
         assert_eq!(m.cents_mae,Some(25.0));
+    }
+    #[test]
+    fn octave_errors_are_distinct_from_wrong_pitch_and_missing_voicing(){
+        let r=[Some(60.0),Some(60.0),Some(60.0),Some(60.0),None];
+        let p=[Some(72.25),Some(58.0),Some(36.0),None,Some(60.0)];
+        let m=pitch_metrics(&r,&p);
+        assert_eq!(m.raw_pitch_accuracy,0.0);
+        assert_eq!(m.raw_chroma_accuracy,0.5);
+        assert_eq!(m.octave_error_frames,2);
+        assert_eq!(m.octave_error_rate,2.0/3.0);
+        assert_eq!(m.voicing_recall,0.75);
     }
     #[test]
     fn token_error_counts_insertions_deletions_substitutions(){
@@ -155,6 +186,12 @@ mod tests{
         let p=VocalTranscription::plain(file(vec![note(0.12,0.31,60),note(0.14,0.32,60),note(0.5,0.8,62)]));
         let m=p.compare_midi(&r).unwrap();
         assert_eq!(m.matched,2);assert_eq!(m.matched_offsets,1);
+        assert_eq!(m.missed_notes,0);assert_eq!(m.extra_notes,1);
+        assert_eq!(m.onset_precision,2.0/3.0);assert_eq!(m.onset_recall,1.0);
+        let empty=VocalTranscription::plain(file(vec![]));
+        let m0=empty.compare_midi(&r).unwrap();
+        assert_eq!(m0.missed_notes,2);
+        assert_eq!(m0.onset_recall,0.0);
         assert!((m.onset_f1-0.8).abs()<1e-9);
         assert!((m.onset_offset_f1-0.4).abs()<1e-9);
     }
