@@ -2,7 +2,7 @@
 
 ## 安装方式
 
-Windows x64（Windows 10 2004 或更新版本）默认发行物为 `RynthV-Setup.exe`，采用 NSIS Modern UI 2，包含品牌图标、欢迎页、许可证、组件页、目录页、进度与完成页。支持简体中文、English、日本語。主程序不再通过 MSIX 注册，不要求导入开发证书。
+Windows x64（Windows 10 2004 或更新版本）提供 `RynthV-Windows-x64-Portable.zip` 和 `RynthV-Setup.exe` 两种发行物。便携版解压到可写目录后运行 `rynthv.exe`，模型默认下载至同级 models/；配置仍使用用户配置目录。便携版不自动安装 Python/GPU 依赖或 VST3。安装版，采用 NSIS Modern UI 2，包含品牌图标、欢迎页、许可证、组件页、目录页、进度与完成页。支持简体中文、English、日本語。主程序不再通过 MSIX 注册，不要求导入开发证书。
 
 默认安装到 `%LOCALAPPDATA%\Programs\RynthV`，允许选择其他目录，当前用户安装无需管理员权限。添加开始菜单快捷方式、Windows 已安装应用条目及卸载程序；桌面快捷方式可选。升级应关闭 RynthV 和 DAW，使用原目录；如需迁移目录，先卸载旧版。不自动删除以前安装的 MSIX 版本，使用 Windows 设置按需卸载，避免误删其中的配置。Linux 保留 TAR.GZ。
 
@@ -19,6 +19,7 @@ Windows x64（Windows 10 2004 或更新版本）默认发行物为 `RynthV-Setup
 安装 NSIS 3.x，编译 Rust release binaries，再执行：
 
 ```powershell
+./packaging/windows/build-portable.ps1
 ./packaging/windows/build-nsis.ps1 -PluginDir dist/plugin
 ```
 

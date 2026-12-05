@@ -19,7 +19,7 @@ concurrency:
 jobs:
   build:
     # Build and package both Windows and Linux on PRs, including draft PRs.
-    # Windows uses NSIS; Linux retains tar.gz.
+    # Windows builds portable ZIP and NSIS from the same tested binaries; Linux retains tar.gz.
     name: ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -92,6 +92,10 @@ jobs:
           Copy-Item vst3sdk/LICENSE.txt "$resources/Steinberg-SDK-LICENSE.txt"
           Copy-Item LICENSE "$resources/RynthV-LICENSE.txt"
           Copy-Item MOZC-DICTIONARY-LICENSE.txt "$resources/MOZC-DICTIONARY-LICENSE.txt"
+      - name: Package and validate portable Windows ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/windows/build-portable.ps1
       - name: Install NSIS compiler
         if: runner.os == 'Windows'
         shell: pwsh
@@ -126,13 +130,33 @@ jobs:
           done
           cp README.md LICENSE MOZC-DICTIONARY-LICENSE.txt dist/
           tar -C dist -czf RynthV-Linux-x64.tar.gz .
-      - name: Upload prebuild artifact
+      - name: Upload Windows portable ZIP
+        if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: RynthV-*.*
+          name: RynthV-Windows-x64-Portable
+          path: RynthV-Windows-x64-Portable.zip
           if-no-files-found: error
           retention-days: 14
+          compression-level: 0
+      - name: Upload Windows NSIS installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: RynthV-Windows-x64-NSIS
+          path: RynthV-Setup.exe
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+      - name: Upload Linux package
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: RynthV-Linux-x64
+          path: RynthV-Linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
 
   release:
     name: Publish tagged release
@@ -155,5 +179,5 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gh release create "$TAG" packages/RynthV-Setup.exe packages/RynthV-Linux-x64.tar.gz \
+          gh release create "$TAG" packages/RynthV-Setup.exe packages/RynthV-Windows-x64-Portable.zip packages/RynthV-Linux-x64.tar.gz \
             --verify-tag --generate-notes --title "$TAG"
