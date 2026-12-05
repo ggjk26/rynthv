@@ -1,7 +1,7 @@
 //! Conservative estimates for a single unvoiced onset consonant followed by
 //! a vowel. These are not phoneme-level forced alignments.
 use super::{VocalTranscription,syllables};
-use crate::model::{Language,Note,PhonemeAttributes,PhonemeParameter};
+use crate::{model::{Language,Note,PhonemeAttributes,PhonemeParameter},synthesis::score::LyricFrontend};
 use std::collections::BTreeMap;
 #[derive(Clone,Debug)]
 pub(super) struct VowelOffset{
@@ -13,6 +13,23 @@ pub(super) struct VowelOffset{
 
 fn is_vowel(p:&str)->bool{
     matches!(p,"aa"|"ae"|"ah"|"ao"|"aw"|"ax"|"ay"|"eh"|"er"|"ey"|"ih"|"iy"|"ow"|"oy"|"uh"|"uw")
+}
+// Explicitly use the built-in frontend's phone inventory. Only estimate
+// a single initial fricative -> vowel boundary; never split affricates,
+// closures, voiced onsets or consonant clusters using broad-band noise.
+fn simple_fricative(language:Language,tokens:&[&str])->bool{
+    if tokens.len()<2{return false;}
+    match language{
+        Language::English=>matches!(tokens[0],"s"|"sh"|"f"|"th"|"hh")&&is_vowel(tokens[1])
+            &&tokens[1..].iter().filter(|p|is_vowel(p)).count()==1,
+        Language::Japanese=>matches!(tokens[0],"s"|"sh"|"f"|"h")&&matches!(tokens[1],"a"|"i"|"u"|"e"|"o")
+            &&tokens[2..].iter().all(|p|matches!(*p,"N"|"cl")),
+        Language::Mandarin=>matches!(tokens[0],"s"|"f"|"x"|"s`"|"s\\")&&matches!(tokens[1],
+            "a"|"o"|"7"|"i"|"u"|"y"|"i`"|"i\\"|"AU"|"@U"|"A"|"@"|"U"|
+            "ia"|"ie"|"iAU"|"i@U"|"iE"|"iA"|"iU"|"ua"|"uo"|"ue"|"uA"|"u@"|"yE"|"y{"|"e")
+            &&tokens[2..].iter().all(|p|matches!(*p,":n"|"N"|":\\i")),
+        _=>false,
+    }
 }
 fn estimate(frames:&[Option<f32>],noise:&[f32],start:f64,end:f64,pitch:i32)->Option<f64>{
     if frames.len()!=noise.len()||end-start<0.10{return None;}
@@ -62,18 +79,26 @@ fn measured_word(expected:&str,word:&super::textgrid::Interval,aligned:&[super::
 }
 impl VocalTranscription{
     pub(super) fn estimate_vowel_offsets(&mut self,noise:&[f32]){
-        if self.language!=Some(Language::English)||noise.len()!=self.pitch_frames.len(){return;}
+        let Some(language)=self.language.filter(|l|matches!(l,Language::English|Language::Mandarin|Language::Japanese))else{return;};
+        if noise.len()!=self.pitch_frames.len(){return;}
+        let frontend=if language!=Language::English{LyricFrontend::new(None,language.id(),&[language.id().to_owned()]).ok()}else{None};
         let Some(track)=self.midi.tracks.first()else{return;};
         let mut output=BTreeMap::new();
         for n in &track.notes{
             let Some(lyric)=n.lyrics.as_deref()else{continue};
             let phones=if let Some(s)=self.syllables.get(&n.onset){s.phones.clone()}else{
-                let Some(p)=syllables::single_syllable(lyric)else{continue};p
+                if lyric.trim().is_empty()||matches!(lyric.trim(),"-"|"－"|"−"|"ー"|"ｰ"){continue;}
+                if language==Language::English{let Some(p)=syllables::single_syllable(lyric)else{continue;};p}else{
+                    let Some(frontend)=&frontend else{continue;};
+                    let Ok(groups)=frontend.resolve(language,lyric)else{continue;};
+                    if groups.len()!=1{continue;}
+                    groups[0].join(" ")
+                }
             };
             let tokens:Vec<_>=phones.split_whitespace().collect();
             // Only fricatives with a single, clear onset boundary. Do not
             // infer cluster interiors, voiced consonants or coda boundaries.
-            if tokens.len()<2||!matches!(tokens[0],"s"|"sh"|"f"|"th"|"hh")||!is_vowel(tokens[1])||tokens[1..].iter().filter(|p|is_vowel(p)).count()!=1{continue;}
+            if !simple_fricative(language,&tokens){continue;}
             let start=self.midi.time.seconds_at(n.onset)-self.midi.time.start_time_seconds;
             let end=self.midi.time.seconds_at(n.onset+n.duration)-self.midi.time.start_time_seconds;
             if let Some(seconds)=estimate(&self.pitch_frames,noise,start,end,n.pitch){
@@ -163,6 +188,33 @@ mod tests{
         assert!(measured_word("s iy ng",&word,&phones,0.0,0.5,60,&f).is_none());
         assert!(measured_word("s ih ng",&word,&phones,0.0,0.5,60,&[None;50]).is_none());
         assert!(measured_word("s ih ng",&word,&phones,0.1,0.5,60,&f).is_none());
+    }
+    #[test]
+    fn multilingual_fricatives_use_language_specific_phone_inventory(){
+        assert!(simple_fricative(Language::Mandarin,&["s\\","i"]));
+        assert!(simple_fricative(Language::Mandarin,&["s","a",":n"]));
+        assert!(simple_fricative(Language::Japanese,&["sh","i"]));
+        assert!(!simple_fricative(Language::Japanese,&["cl","sh","i"]));
+        assert!(!simple_fricative(Language::Mandarin,&["ts\\h","i"]));
+        assert!(!simple_fricative(Language::Japanese,&["sh","i","a"]));
+        assert!(!simple_fricative(Language::English,&["s","t","aa"]));
+    }
+    #[test]
+    fn multilingual_estimate_uses_actual_noise_and_raw_f0(){
+        use crate::midi::{MidiFile,MidiTrack,MidiNote};
+        use crate::model::TimeAxis;
+        let time=TimeAxis::default();
+        for (language,lyric) in [("Chinese","西"),("Japanese","し")]{
+            let mut r=VocalTranscription::plain(MidiFile{time:time.clone(),tracks:vec![MidiTrack{name:"test".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes:vec![MidiNote{onset:0,duration:time.position_at(0.3),pitch:60,lyrics:Some(lyric.into())}]}],warnings:vec![]});
+            r.set_language(language);
+            r.pitch_frames=vec![None;30];r.pitch_frames[4..].fill(Some(60.0));
+            let mut noise=vec![0.0;30];noise[..4].fill(0.8);
+            r.estimate_vowel_offsets(&noise);
+            assert!((r.vowel_offset(0).unwrap()-0.04).abs()<1e-8);
+            assert!(!r.has_measured_phone_timing(0));
+            r.estimate_vowel_offsets(&[0.0;30]);
+            assert_eq!(r.estimated_vowels(),0);
+        }
     }
     #[test]
     fn requires_noise_followed_by_stable_voicing(){

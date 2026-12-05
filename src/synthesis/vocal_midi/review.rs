@@ -115,9 +115,11 @@ impl VocalTranscription{
         let mut cursor=0;
         let mut covered=vec![false;self.pitch_frames.len()];
         for (i,value) in covered.iter_mut().enumerate(){
-            let tick=time.position_at(time.start_time_seconds+i as f64*0.01);
-            while cursor<track.notes.len()&&track.notes[cursor].onset+track.notes[cursor].duration<=tick{cursor+=1;}
-            *value=track.notes.get(cursor).is_some_and(|n|n.onset<=tick);
+            let seconds=time.start_time_seconds+i as f64*0.01;
+            // Compare in the measured F0 time domain, avoiding truncation
+            // of an exact boundary by seconds -> blick conversion.
+            while cursor<track.notes.len()&&time.seconds_at(track.notes[cursor].onset+track.notes[cursor].duration)<=seconds+1e-9{cursor+=1;}
+            *value=track.notes.get(cursor).is_some_and(|n|time.seconds_at(n.onset)<=seconds+1e-9);
         }
         let labels=self.analysis.as_ref().and_then(|c|c.labels.as_deref()).unwrap_or(&[]);
         let mut result=Vec::new();
@@ -163,10 +165,15 @@ impl VocalTranscription{
             (c.start-candidate.start).abs()<1e-7&&(c.end-candidate.end).abs()<1e-7&&c.pitch==candidate.pitch)
             .ok_or("Recovery candidate is no longer valid")?;
         let time=&self.midi.time;
-        let start=time.position_at(time.start_time_seconds+fresh.start);
-        let end=time.position_at(time.start_time_seconds+fresh.end);
         let track=self.midi.tracks.first_mut().ok_or("Missing vocal track")?;
-        let index=track.notes.partition_point(|n|n.onset<start);
+        let index=track.notes.partition_point(|n|time.seconds_at(n.onset+n.duration)-time.start_time_seconds<=fresh.start+1e-9);
+        let mut start=time.position_at(time.start_time_seconds+fresh.start);
+        let mut end=time.position_at(time.start_time_seconds+fresh.end);
+        if let Some(prev)=index.checked_sub(1).and_then(|i|track.notes.get(i)){
+            // Clamp only to the exact already-validated gap boundaries.
+            start=start.max(prev.onset+prev.duration);
+        }
+        if let Some(next)=track.notes.get(index){end=end.min(next.onset);}
         if end<=start||index.checked_sub(1).is_some_and(|i|track.notes[i].onset+track.notes[i].duration>start)
             ||track.notes.get(index).is_some_and(|n|n.onset<end){return Err("Recovered note overlaps a neighbor".into());}
         // A new word immediately before a continuation would change its

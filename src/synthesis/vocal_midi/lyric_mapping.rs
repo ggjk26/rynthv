@@ -31,11 +31,11 @@ fn overlap(a:f64,b:f64,l:&Label)->f64{(b.min(l.end)-a.max(l.start)).max(0.0)}
 fn bounds(n:&MidiNote,time:&TimeAxis)->(f64,f64){
     (time.seconds_at(n.onset),time.seconds_at(n.onset+n.duration))
 }
-fn voiced_near(frames:&[Option<f32>],at:f64,pitch:i32)->bool{
-    let center=(at*100.0).round().max(0.0) as usize;
-    let lo=center.saturating_sub(2).min(frames.len());
-    let hi=center.saturating_add(3).min(frames.len());
-    frames[lo..hi].iter().filter(|v|v.is_some_and(|p|(p-pitch as f32).abs()<=2.0)).count()>=2
+fn voiced_cut(frames:&[Option<f32>],at:f64,pitch:i32)->bool{
+    let k=((at*100.0-1e-6).ceil().max(0.0) as usize).min(frames.len());
+    let supported=|v:&[Option<f32>]|v.iter().filter(|v|v.is_some_and(|p|(p-pitch as f32).abs()<=2.0)).count()>=2;
+    // Disjoint windows: the same voiced frame cannot justify both sides.
+    supported(&frames[k.saturating_sub(5)..k])&&supported(&frames[k..k.saturating_add(5).min(frames.len())])
 }
 fn candidates(notes:&[MidiNote],time:&TimeAxis,labels:&[Label],frames:&[Option<f32>],onsets:Option<&[f32]>,min:f64,cancel:&AtomicBool)->Result<Vec<Candidate>,String>{
     let mut result=Vec::with_capacity(notes.len());
@@ -61,14 +61,14 @@ fn candidates(notes:&[MidiNote],time:&TimeAxis,labels:&[Label],frames:&[Option<f
                 let lo=((target-0.04).max(previous_cut+min)*100.0).ceil().max(0.0) as usize;
                 let hi=((target+0.04).min(b-min)*100.0).floor().max(0.0) as usize;
                 if lo<=hi&&lo<onsets.len(){
-                    if let Some(k)=(lo..=hi.min(onsets.len()-1)).filter(|&k|onsets[k]>=0.60)
+                    if let Some(k)=(lo..=hi.min(onsets.len()-1)).filter(|&k|onsets[k]>=0.60&&voiced_cut(frames,k as f64*0.01,n.pitch))
                         .max_by(|&x,&y|{
                             let score=|k:usize|onsets[k] as f64-0.8*(k as f64*0.01-target).abs();
                             score(x).total_cmp(&score(y))
                         }){cut=k as f64*0.01;}
                 }
             }
-            if !voiced_near(frames,cut-0.025,n.pitch)||!voiced_near(frames,cut+0.025,n.pitch){continue;}
+            if !voiced_cut(frames,cut,n.pitch){continue;}
             let tick=time.position_at(cut);
             let cut=time.seconds_at(tick);
             if cut-previous_cut<min-EPS||b-cut<min-EPS||tick<=n.onset||tick>=n.onset+n.duration{continue;}
@@ -252,6 +252,20 @@ mod tests{
         let stats=map(&mut notes,&t,&labels,&[None;60],None,80,&AtomicBool::new(false)).unwrap();
         assert_eq!(stats.splits,0);
         assert_eq!(notes.len(),1);
+    }
+    #[test]
+    fn unsupported_onset_does_not_hide_supported_lyric_boundary(){
+        let t=TimeAxis::default();
+        let mut frames=[None;60];
+        frames[25..32].fill(Some(60.0));
+        let mut onsets=[0.0;60];onsets[34]=0.95;
+        let mut notes=vec![note(&t,0.0,0.6,60)];
+        let labels=[label(0.0,0.3,"a"),label(0.3,0.6,"b")];
+        let stats=map(&mut notes,&t,&labels,&frames,Some(&onsets),80,&AtomicBool::new(false)).unwrap();
+        assert_eq!(stats.splits,1);
+        assert_eq!(notes[1].onset,t.position_at(0.3));
+        let mut frames=[None;60];frames[29..31].fill(Some(60.0));
+        assert!(!voiced_cut(&frames,0.3,60));
     }
     #[test]
     fn continuation_does_not_cross_real_rest(){

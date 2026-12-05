@@ -212,7 +212,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if result.estimated_vowels()>0{
             ui.label(format!("{}: {} (FA: {})",t("可用音素时间的音符","Notes with phone timing","音素時刻付きノート"),result.estimated_vowels(),result.measured_phone_notes()));
             ui.checkbox(&mut tool.estimated_timing,t("应用音素边界（实验性，仅支持此控制的声库）","Apply phone boundaries (experimental, compatible voices only)","音素境界を適用（実験的、対応音源のみ）"));
-            ui.weak(t("原生 SV1 不支持此控制。FA 表示外部对齐的匹配边界；~ 表示清擦音后的估计元音起点。未匹配音素不覆盖。","Native SV1 rejects this control. FA means matched external alignment; ~ means estimated vowel onset after an unvoiced fricative. Unmatched phones are not overridden.","ネイティブ SV1 非対応。FA は外部照合境界、~ は摩擦音後の母音推定。未照合音素は上書きしません。"));
+            ui.weak(t("原生 SV1 不支持此控制。FA 表示外部对齐的匹配边界；~ 表示中日英清擦音后的估计元音起点。未匹配音素不覆盖。","Native SV1 rejects this control. FA means matched external alignment; ~ means estimated vowel onset after an unvoiced fricative (Chinese, Japanese, English). Unmatched phones are not overridden.","ネイティブ SV1 非対応。FA は外部照合境界、~ は中日英の摩擦音後の母音推定。未照合音素は上書きしません。"));
         }
         if result.has_syllables(){ui.checkbox(&mut tool.midi_literal_phones,t("MIDI 歌词使用显式音素（兼容旧方式）","Use literal phoneme lyrics in MIDI (legacy)","MIDI 歌詞に音素表記を使用（旧方式）"));}
         if ui.add_enabled(!busy&&app.midi_import.is_none(),Button::new(t("导入当前工程：音符、歌词与音高曲线","Import notes, lyrics and pitch curves","ノート・歌詞・音高曲線をインポート"))).clicked(){native_import=Some((result.clone(),*strength,tool.estimated_timing));}
