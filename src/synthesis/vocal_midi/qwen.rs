@@ -479,6 +479,9 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
                 }
             }
         }
+        if !config.overrides[index].as_os_str().is_empty(){
+            return Err("Explicit Qwen model path is incomplete; repair manually or clear the override to download a managed copy.".into());
+        }
         let message = run(config, &[arg("download"),arg(name),path.as_os_str().to_owned()],cancel,Duration::from_secs(7200))?;
         if !model_files_present(&path) { return Err("Download ended but model weights/config are incomplete".into()); }
         publish(&format!("Verify: {name}"),"");
@@ -498,6 +501,7 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
         Action::DownloadDemucs => run(config,&[arg("download_demucs"),config.demucs_path()?.into_os_string(),arg(config.demucs_name())],cancel,Duration::from_secs(7200)),
         Action::DownloadRmvpe => {
             let path=config.rmvpe_path()?;
+            if !config.rmvpe_model.as_os_str().is_empty()&&!path.is_file(){return Err("Explicit RMVPE model path is missing; clear the override to download a managed copy.".into());}
             let managed=config.rmvpe_model.as_os_str().is_empty()&&path==config.model_root()?.join("rmvpe").join("rmvpe.onnx");
             run(config,&[arg("download_rmvpe"),path.into_os_string(),arg(if managed{"1"}else{"0"})],cancel,Duration::from_secs(7200))
         },
@@ -722,6 +726,18 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
 mod tests {
     use super::*;
     #[test]
+    fn cache_fingerprint_changes_with_same_length_content(){
+        let scratch=Scratch::new().unwrap();
+        let path=scratch.0.join("audio.wav");
+        let cancel=AtomicBool::new(false);
+        fs::write(&path,b"abc").unwrap();
+        let old=fingerprint(&path,&cancel).unwrap();
+        fs::write(&path,b"abd").unwrap();
+        assert_ne!(old,fingerprint(&path,&cancel).unwrap());
+        cancel.store(true,Ordering::Relaxed);
+        assert!(fingerprint(&path,&cancel).is_err());
+    }
+    #[test]
     fn safetensors_check_rejects_truncation_and_bad_offsets(){
         let scratch=Scratch::new().unwrap();
         let path=scratch.0.join("model.safetensors");
@@ -798,6 +814,9 @@ mod tests {
         let c: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(c.selected(),0);
         assert!(!c.enabled);
-        assert!(c.python_path().is_err());
+        assert!(c.python.as_os_str().is_empty());
+        if let Ok(path)=c.python_path(){assert!(path.is_absolute()&&path.is_file());}
+        let manual=Config{python:PathBuf::from("not-an-existing-python"),..c};
+        assert!(manual.python_path().is_err());
     }
 }
