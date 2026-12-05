@@ -85,17 +85,19 @@ impl Editor {
     /// that note to automatic dictionary pronunciation.
     pub fn set_single_note_phonemes(&mut self, id: EntityId, text: String) {
         let value = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !self.notes().iter().any(|note| note.id == id && note.phonemes != value) {
+        if !self.notes().iter().any(|note| note.id == id && (note.phonemes != value || note.automatic_phonemes)) {
             return;
         }
         self.begin("编辑音符音素");
         if let Some(note) = self.group_mut().and_then(|group| {
             group.notes.iter_mut().find(|note| note.id == id)
         }) {
-            note.phonemes = value;
-            // Phone-index-based timing properties cannot be safely reused
-            // after changing the token count or ordering.
-            note.attributes.remove("phonemes");
+            // Phone-indexed edits only become invalid if the text changes.
+            if note.phonemes != value {
+                note.phonemes = value;
+                note.attributes.remove("phonemes");
+            }
+            note.automatic_phonemes = false;
         }
         self.finish();
     }
@@ -109,6 +111,7 @@ impl Editor {
         {
             n.lyrics = lyric;
             n.phonemes.clear();
+            n.automatic_phonemes = false;
             n.attributes.remove("phonemes");
         }
         self.finish();

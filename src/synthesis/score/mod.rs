@@ -15,6 +15,7 @@ mod pitch;
 mod pronunciation;
 mod records;
 mod retakes;
+mod singing_style;
 mod types;
 mod voice_binding;
 mod voice_controls;

@@ -192,6 +192,9 @@ fn validate(p: &Project) -> Result<(), String> {
         }
     }
     for track in &p.tracks {
+        if !track.singing_style.valid() {
+            return bad("RynthV 演唱风格强度超出范围");
+        }
         if !track.effects.valid() || !track.unison.valid() { return bad("音轨效果或齐唱参数超出范围"); }
         if track.audio_clip().is_some_and(|c| !c.valid()) {
             return bad("伴奏文件路径或时间范围无效");

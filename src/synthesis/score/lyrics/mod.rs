@@ -86,7 +86,7 @@ impl LyricFrontend {
         if lyric.is_empty()
             || matches!(lyric.to_ascii_lowercase().as_str(), "-" | "+" | "sil" | "pau" | "br")
             || lyric.starts_with('.')
-            || !note.phonemes.trim().is_empty()
+            || (!note.automatic_phonemes && !note.phonemes.trim().is_empty())
             || ["languageOverride", "phonesetOverride"].iter().any(|key| {
                 note.attributes.get(*key).and_then(serde_json::Value::as_str)
                     .is_some_and(|value| !value.is_empty())

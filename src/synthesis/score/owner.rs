@@ -16,11 +16,13 @@ pub fn prepare_owner(
     duration_tree: &PreparedTree,
     family: VoiceFamily,
 ) -> Result<PreparedPhrase> {
-    let mut phrase = ExplicitScore::from_owner(input, lexicon, duration_tree, family)?
-        .prepare(duration_tree, family)?;
+    let score = ExplicitScore::from_owner(input, lexicon, duration_tree, family)?;
+    let mut phrase = score.prepare(duration_tree, family)?;
+    let style = super::singing_style::PreparedSingingStyle::new(input.singing_style, &score);
+    drop(score);
     phrase.automations = super::PreparedAutomations::new(input)?.map(std::sync::Arc::new);
     phrase.voice_controls =
-        super::PreparedVoiceControls::new(input, family, phrase.automations.clone())?;
+        super::PreparedVoiceControls::new(input, family, phrase.automations.clone(), style)?;
     let tuning = phrase
         .voice_controls
         .as_ref()
@@ -46,6 +48,9 @@ impl ExplicitScore {
         family: VoiceFamily,
     ) -> Result<Self> {
         options::validate_owner(input, family)?;
+        if !input.singing_style.valid() {
+            return Err(VoiceError::new("RynthV 演唱风格强度超出范围"));
+        }
         validate_tempo(&input.tempo)?;
         let language = lexicon.language(input)?;
         let mut sources = Vec::new();
@@ -205,6 +210,7 @@ impl ExplicitScore {
                     lexicon,
                     dictionary,
                     word_part.as_deref(),
+                    input.singing_style.uses_older_initials() && note.musical_type == "singing",
                     duration_tree,
                 )?
             };

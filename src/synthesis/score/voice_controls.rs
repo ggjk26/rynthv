@@ -14,7 +14,7 @@ use crate::{
     },
 };
 
-use super::PreparedAutomations;
+use super::{PreparedAutomations, singing_style::PreparedSingingStyle};
 
 #[derive(Clone, Debug)]
 pub struct PreparedVoiceControls {
@@ -23,13 +23,15 @@ pub struct PreparedVoiceControls {
     styles: BTreeMap<String, VocalModeValues>,
     automations: Option<Arc<PreparedAutomations>>,
     family: VoiceFamily,
+    singing_style: Option<Arc<PreparedSingingStyle>>,
 }
 
 impl PreparedVoiceControls {
-    pub fn new(
+    pub(super) fn new(
         input: &OwnerInput,
         family: VoiceFamily,
         automations: Option<Arc<PreparedAutomations>>,
+        singing_style: Option<PreparedSingingStyle>,
     ) -> Result<Option<Self>> {
         let settings =
             VoiceSettings::resolve(&input.voice.instance_options).map_err(VoiceError::new)?;
@@ -76,6 +78,7 @@ impl PreparedVoiceControls {
             && tuning_semitones == 0.0
             && styles.is_empty()
             && !has_curves
+            && singing_style.is_none()
         {
             return Ok(None);
         }
@@ -85,11 +88,20 @@ impl PreparedVoiceControls {
             styles,
             automations,
             family,
+            singing_style: singing_style.map(Arc::new),
         }))
     }
 
     pub fn tuning_semitones(&self) -> f64 {
         self.tuning_semitones
+    }
+
+    pub(crate) fn has_singing_style(&self) -> bool {
+        self.singing_style.is_some()
+    }
+
+    pub(crate) fn singing_style_pitch_offset(&self, seconds: f64) -> f32 {
+        self.singing_style.as_ref().map_or(0.0, |style| style.pitch_offset(seconds))
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -100,7 +112,8 @@ impl PreparedVoiceControls {
                     + name.capacity()
                     + 3 * std::mem::size_of::<usize>()
             })
-            .sum()
+            .sum::<usize>()
+            + self.singing_style.as_ref().map_or(0, |style| style.memory_bytes())
     }
 
     fn scalar(&self, parameter: VoiceParameter) -> f64 {

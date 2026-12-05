@@ -32,7 +32,10 @@ impl App {
     }
 
     pub(super) fn freeze_rendered_phonemes(&mut self) {
-        if self.editor.is_editing()
+        // Accent variants are derived from the current style; freezing one
+        // would prevent the same note from returning to its baseline reading.
+        if self.editor.current_track().singing_style.uses_older_initials()
+            || self.editor.is_editing()
             || self.editor.transport.playing
             || self.gesture.is_some()
             || self.group_gesture.is_some()
@@ -93,6 +96,7 @@ impl App {
             for note in &mut group.notes {
                 if let Some(text) = updates.get(&note.id) {
                     note.phonemes.clone_from(text);
+                    note.automatic_phonemes = true;
                 }
             }
         }

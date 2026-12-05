@@ -37,6 +37,13 @@ impl IncrementalEdit {
         {
             return Ok(None);
         }
+        // Style controls depend on the adjacent pitches and phrase breaks.
+        // Rebuild the styled owner when its score or pronunciation changes.
+        if [previous, phrase].iter().any(|phrase| {
+            phrase.voice_controls.as_ref().is_some_and(|voice| voice.has_singing_style())
+        }) {
+            return Ok(None);
+        }
         // Row reuse keeps each record's phone allocation on the score clock.
         // Manual boundaries can cross records, so prepare the complete owner.
         if previous

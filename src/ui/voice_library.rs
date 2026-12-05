@@ -6,6 +6,7 @@ mod panel;
 mod parameters;
 mod paths;
 mod selector;
+mod singing_style;
 mod widgets;
 
 use super::theme::*;

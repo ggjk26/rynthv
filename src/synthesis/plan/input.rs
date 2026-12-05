@@ -1,6 +1,7 @@
 use super::units::*;
 use crate::model::{
-    Automation, Extra, Group, GroupRef, Note, Project, QUARTER, Track, pitch::PitchControl,
+    Automation, Extra, Group, GroupRef, Note, Project, QUARTER, SingingStyleSettings, Track,
+    pitch::PitchControl,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -13,6 +14,7 @@ pub struct NoteInput {
     pub pitch: i32,
     pub lyrics: String,
     pub phonemes: String,
+    pub automatic_phonemes: bool,
     pub musical_type: String,
     /// Includes note-level `muted`; it is not equivalent to track mixer mute.
     pub attributes: Extra,
@@ -39,6 +41,7 @@ impl From<&Note> for NoteInput {
             pitch: note.pitch,
             lyrics: note.lyrics.clone(),
             phonemes: note.phonemes.clone(),
+            automatic_phonemes: note.automatic_phonemes,
             musical_type: note.musical_type.clone(),
             attributes,
             extensions: {
@@ -153,6 +156,7 @@ impl TempoMapping {
 /// unchecked collisions. Unknown synthesis fields are retained, not defaulted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OwnerInput {
+    pub singing_style: SingingStyleSettings,
     pub ensemble: Option<EnsembleVoice>,
     pub(crate) kernel: crate::synthesis::inference::quantized::Kernel,
     pub group_id: String,
@@ -223,6 +227,7 @@ impl OwnerInput {
         // The editor's export enable switch is not a neural model input.
         track_options.remove("renderEnabled");
         Self {
+            singing_style: track.singing_style,
             ensemble: None,
             kernel: Default::default(),
             group_id: group.uuid.clone(),

@@ -1,4 +1,4 @@
-use super::{language, parameters, selected_entry, selector, weak, widgets};
+use super::{language, parameters, selected_entry, selector, singing_style, weak, widgets};
 use crate::{
     app::App,
     synthesis::{runtime::VoiceState, settings::VoiceSelection},
@@ -28,6 +28,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     });
     section(ui, lang.text("语言", "Language", "言語"), |ui| language::show(app, ui));
     section(ui, lang.text("齐唱", "Unison", "ユニゾン"), |ui| crate::ui::panels::show_unison(app, ui));
+    section(ui, lang.text("RynthV 演唱风格", "RynthV performance styles", "RynthV 演唱スタイル"), |ui| {
+        singing_style::show(app, ui);
+    });
     section(ui, lang.text("唱法", "Vocal styles", "歌唱スタイル"), |ui| parameters::styles(app, ui));
     section(ui, lang.text("参数", "Parameters", "パラメーター"), |ui| parameters::scalars(app, ui));
     section(ui, lang.text("调音", "Tuning", "チューニング"), |ui| parameters::tuning(app, ui));
