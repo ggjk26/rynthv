@@ -7,7 +7,7 @@ pub(super) fn retained_only(version:&str)->bool{
     let Ok(revision)=version[..prefix].parse::<u32>() else{return false;};
     let tail=&version[prefix..];
     if !tail.is_empty(){
-        let Some(first)=tail.as_bytes().first() else{return false;};
+        let Some(first)=tail.as_bytes().first().copied() else{return false;};
         if !matches!(first,b'a'|b'b'|b'.')||tail.len()==1||!tail[1..].bytes().all(|b|b.is_ascii_digit()){
             return false;
         }
