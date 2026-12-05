@@ -15,6 +15,7 @@ mod family;
 pub mod flat;
 mod format;
 mod inventory;
+mod noise_cadence;
 mod nofs;
 mod phones;
 mod phonetic;
