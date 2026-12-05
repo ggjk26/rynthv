@@ -45,6 +45,9 @@ def move_modules(modules, target):
             if tensor.device.type != expected.type or (expected.index is not None and tensor.device.index != expected.index):
                 raise RuntimeError("Resident model has unexpected tensor placement")
 
+class ResidentRestoreError(RuntimeError):
+    """A parked model failed before any inference was performed."""
+
 def load_model(kind, key, target, factory):
     global _MODEL_SLOT
     if not _RESIDENT:
@@ -57,7 +60,10 @@ def load_model(kind, key, target, factory):
             # accidental cross-model request rather than retaining two copies.
             raise RuntimeError("Resident model identity changed")
         if parked:
-            move_modules(model_modules(kind, model), target)
+            try:
+                move_modules(model_modules(kind, model), target)
+            except Exception as error:
+                raise ResidentRestoreError("Cannot restore parked model") from error
             _MODEL_SLOT = (key, model, False)
         print("Resident model reused:", kind, flush=True)
         return model
@@ -116,7 +122,8 @@ def resident_loop(directory, idle_seconds=120):
         try:
             line = commands.get(timeout=idle_seconds)
         except queue.Empty:
-            return
+            # Avoid interpreter shutdown while the daemon owns stdin's lock.
+            os._exit(0)
         request = json.loads(line)
         ident = request["id"]
         args = request["args"]
@@ -126,18 +133,24 @@ def resident_loop(directory, idle_seconds=120):
             raise ValueError("Unsupported resident action")
         success = False
         reusable = False
+        retry_cold = False
         try:
             allowed[args[0]](*args[1:])
             success = True
             reusable = park_model()
+        except ResidentRestoreError:
+            retry_cold = True
+            traceback.print_exc()
         except Exception:
             traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
         # Atomic completion file; stdout/stderr are exclusively diagnostics.
         temp = directory / "result.tmp"
-        temp.write_text(json.dumps({"id":ident,"success":success,"reusable":reusable}), encoding="utf-8")
+        temp.write_text(json.dumps({"id":ident,"success":success,"reusable":reusable,"retry_cold":retry_cold}), encoding="utf-8")
         os.replace(temp, directory / "result.json")
         if not reusable:
-            return
+            os._exit(0)
 
 def check_python():
     if not (3, 10) <= sys.version_info[:2] <= (3, 13):
