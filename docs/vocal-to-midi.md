@@ -180,3 +180,10 @@ Demucs's single RAM-only stem cache grows from 128 to 384 MiB; larger-than-128 M
 The completed conversion panel reports total job duration, per-stage elapsed time and successful cache hits/eligible stage attempts. Qwen/Demucs workers also report sampled process RSS and peak PyTorch allocated/reserved CUDA memory where supported; these are not whole-system RAM or total device VRAM and do not include ONNX allocator usage. Reports are scoped to the current job, not global historical benchmarks.
 
 Tests cover order-preserving batch fallback, independent model component identity, cache size guards and mode-specific result identity. Real CUDA batch parity, throughput and GPU/RAM peaks remain to be measured using actual weights.
+
+
+## Expression-aware adaptive segmentation and diagnostic evaluation
+
+Adaptive note pitch selection now prefers a sustained stable core (at least 120 ms and at least half the note, within two semitones of its median), rather than allowing long scoops/releases to bias the note center. Raw F0 and pitch-curve reconstruction are unchanged. In the slow-transition branch, a pitch excursion within 2.5 semitones that returns to its prior center within a bounded 360 ms look-ahead, without a nearby lyric or acoustic boundary, is treated conservatively as expression rather than a separate note. Abrupt stable changes and corroborated attacks retain the existing splitting paths. This rule is heuristic: soft legato ornament notes without attacks can be ambiguous, so compare adaptive and non-adaptive segmentation on representative songs.
+
+Reference MIDI evaluation now reports onset precision/recall and missed/extra note counts, including zero-recall results for empty predicted melodies. Reference F0 evaluation additionally reports raw chroma accuracy (within 50 cents modulo octaves) and octave error rate among paired voiced frames. Missing voicing and false alarms remain separately measured. These diagnostics use actual reference annotations, not model confidence. No real-song accuracy improvement has been measured yet; the added regression cases are synthetic.
