@@ -72,6 +72,18 @@ impl<'a> TimbreNetwork<'a> {
             (TimbreArchitecture::Nineteen{..},SamplerChildren::Nineteen(_),Refinement::Nineteen(_))){
             return Err(VoiceError::new("Timbre root, sampler and refinement architectures disagree"));
         }
+        if matches!(layout.architecture,TimbreArchitecture::Sixteen){
+            if feature_network.configuration().frame_channels!=128 || sampler.config.ppg_prior!=128{
+                return Err(VoiceError::new("16-child acoustic feature and PPG prior width must be 128"));
+            }
+            if sampler.ppg_mean.is_some() && !feature_network.has_pointwise_head()?{
+                return Err(VoiceError::new("16-child PPG mean requires an independent pointwise feature head"));
+            }
+            let normalizer=tree.range_normalizer(layout.log_pitch_normalizer)?;
+            if normalizer.channels()!=1{
+                return Err(VoiceError::new("16-child log-pitch normalizer requires one channel"));
+            }
+        }
         if refinement.input_channels() != layout.ppg_noise_channels + 2 * styles.neutral.len() + refinement.pitch_channels()
             || (matches!(layout.architecture,TimbreArchitecture::Nineteen{..}) && refinement.latent_channels() != sampler.config.timbre_prior)
             || refinement.output_channels() != 256
