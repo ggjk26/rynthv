@@ -46,7 +46,11 @@ pub fn prepare(
             }
         }
     }
-    let base = base.filter(|_| !legacy && !phonetic && input.kernel != crate::synthesis::inference::quantized::Kernel::Precise);
+    let sixteen=voice.family==VoiceFamily::Sv2 && {
+        let tree=voice.model("timbre")?;
+        tree.node(tree.root_index())?.type_id==crate::synthesis::stages::timbre::TIMBRE16_ROOT_TYPE_ID
+    };
+    let base = base.filter(|_| !legacy && !phonetic && !sixteen && input.kernel != crate::synthesis::inference::quantized::Kernel::Precise);
     let curves = base
         .map(|base| curve_edit::reuse(base, input, &phrase))
         .transpose()?
