@@ -146,7 +146,7 @@ fn store_stage(spec:StageSpec,cancel:&AtomicBool)->Option<StageMemo>{
         if cancel.load(Ordering::Relaxed){return None;}
         let n=file.read(&mut buf).ok()?;
         if n==0{break;}
-        if bytes.len() as u64+n as u64>limit{return None;}
+        if bytes.len() as u64+n as u64>size{return None;}
         bytes.extend_from_slice(&buf[..n]);
     }
     if bytes.len() as u64!=size{return None;}
@@ -158,6 +158,7 @@ fn store_stage(spec:StageSpec,cancel:&AtomicBool)->Option<StageMemo>{
     Some(StageMemo{key:spec.key,bytes})
 }
 fn restore_stage(memo:&StageMemo,output:&Path,cancel:&AtomicBool)->Result<(),String>{
+    if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
     let mut file=fs::File::create(output).map_err(|e|e.to_string())?;
     for chunk in memo.bytes.chunks(256*1024){
         if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
@@ -434,6 +435,87 @@ pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Dur
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn fake_key(scratch:&Scratch,backend:Backend,action:&str)->Key{
+        let python=scratch.0.join("fake-python");
+        fs::write(&python,b"test").unwrap();
+        Key{backend,action:action.into(),python:stamp(&python).unwrap(),python_path:python,
+            device:"cpu".into(),roots:vec![],models:vec![]}
+    }
+    #[test]
+    fn stage_identity_ignores_scratch_paths_but_tracks_actual_inputs(){
+        let scratch=Scratch::new().unwrap();
+        let model=fake_key(&scratch,Backend::Qwen,"transcribe");
+        let audio=scratch.0.join("audio.wav");
+        let same_audio=scratch.0.join("copy.wav");
+        let pitch=scratch.0.join("pitch.npz");
+        let lyrics=scratch.0.join("reference.txt");
+        fs::write(&audio,b"audio").unwrap();
+        fs::copy(&audio,&same_audio).unwrap();
+        fs::write(&pitch,b"pitch").unwrap();
+        fs::write(&lyrics,b"hello").unwrap();
+        let cancel=AtomicBool::new(false);
+        let mut args:Vec<OsString>=["transcribe","asr","aligner","","","cpu","English","smart","8","22","",""].into_iter().map(OsString::from).collect();
+        args[3]=audio.into_os_string();
+        args[4]=scratch.0.join("out.json").into_os_string();
+        args[10]=pitch.clone().into_os_string();
+        args[11]=lyrics.clone().into_os_string();
+        let first=stage_spec(&model,&args,&cancel).unwrap().unwrap();
+        args[3]=same_audio.into_os_string();
+        args[4]=scratch.0.join("new-out.json").into_os_string();
+        assert_eq!(first.key,stage_spec(&model,&args,&cancel).unwrap().unwrap().key);
+        args[8]="9".into();
+        assert_ne!(first.key,stage_spec(&model,&args,&cancel).unwrap().unwrap().key);
+        args[8]="8".into();
+        fs::write(&lyrics,b"world").unwrap();
+        assert_ne!(first.key,stage_spec(&model,&args,&cancel).unwrap().unwrap().key);
+        fs::write(&lyrics,b"hello").unwrap();
+        fs::write(&pitch,b"other").unwrap();
+        assert_ne!(first.key,stage_spec(&model,&args,&cancel).unwrap().unwrap().key);
+        cancel.store(true,Ordering::Relaxed);
+        assert!(stage_spec(&model,&args,&cancel).is_err());
+    }
+    #[test]
+    fn stage_cache_validates_labels_and_never_publishes_cancelled_result(){
+        let scratch=Scratch::new().unwrap();
+        let model=fake_key(&scratch,Backend::Qwen,"align_text");
+        let audio=scratch.0.join("audio.wav");
+        let lyrics=scratch.0.join("lyrics.txt");
+        let output=scratch.0.join("labels.json");
+        fs::write(&audio,b"audio").unwrap();
+        fs::write(&lyrics,b"hello").unwrap();
+        let args=vec!["align_text".into(),"aligner".into(),audio.into_os_string(),lyrics.into_os_string(),
+            output.clone().into_os_string(),"cpu".into(),"English".into()];
+        let cancel=AtomicBool::new(false);
+        let spec=||stage_spec(&model,&args,&cancel).unwrap().unwrap();
+        fs::write(&output,b"not json").unwrap();
+        assert!(store_stage(spec(),&cancel).is_none());
+        fs::write(&output,br#"[{"start":0.0,"end":0.5,"text":"hello"}]"#).unwrap();
+        let memo=store_stage(spec(),&cancel).unwrap();
+        let restored=scratch.0.join("restored.json");
+        restore_stage(&memo,&restored,&cancel).unwrap();
+        assert_eq!(fs::read(&output).unwrap(),fs::read(&restored).unwrap());
+        let pending=spec();
+        cancel.store(true,Ordering::Relaxed);
+        assert!(store_stage(pending,&cancel).is_none());
+        assert!(restore_stage(&memo,&scratch.0.join("cancelled.json"),&cancel).is_err());
+        assert!(!scratch.0.join("cancelled.json").exists());
+    }
+    #[test]
+    fn stem_cache_rejects_non_wave_and_oversized_results(){
+        let scratch=Scratch::new().unwrap();
+        let model=fake_key(&scratch,Backend::Demucs,"separate");
+        let audio=scratch.0.join("audio.wav");
+        let output=scratch.0.join("vocals.wav");
+        fs::write(&audio,b"audio").unwrap();
+        let args=vec!["separate".into(),"root".into(),"htdemucs".into(),audio.into_os_string(),
+            output.clone().into_os_string(),"cpu".into()];
+        let cancel=AtomicBool::new(false);
+        let spec=||stage_spec(&model,&args,&cancel).unwrap().unwrap();
+        fs::write(&output,b"invalid audio").unwrap();
+        assert!(store_stage(spec(),&cancel).is_none());
+        fs::File::create(&output).unwrap().set_len(STEM_LIMIT+1).unwrap();
+        assert!(store_stage(spec(),&cancel).is_none());
+    }
     #[test]
     fn model_signature_tracks_replacement_and_ignores_download_staging(){
         let scratch=Scratch::new().unwrap();
