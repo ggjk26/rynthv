@@ -141,8 +141,7 @@ impl<'network, 'tree> Program16<'network, 'tree> {
             .push(&runtime.execute(children[4], &hidden, flush)?)?;
 
         let range = checked_range(self.refinement_rows,latent.frames,target)?;
-        let identity=network.tree.tensor(layout.default_secondary_style)?.vector()
-            .ok_or_else(||VoiceError::new("Expected a timbre identity vector"))?;
+        let identity=crate::synthesis::voice::speakers::vector(network.tree,layout.default_secondary_style,network.speaker)?;
         let identity = Sequence::new(
             latent.frames,
             identity.len(),
