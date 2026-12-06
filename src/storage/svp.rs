@@ -100,3 +100,28 @@ pub(super) fn encode(mut project: Project) -> Result<Vec<u8>, String> {
     bytes.push(0);
     Ok(bytes)
 }
+
+
+#[cfg(test)]
+mod vocal_mode_roundtrip_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unsupported_mode_and_named_preset_survive_svp_roundtrip(){
+        let mut project=Project::default();
+        let voice=json!({
+            "vocalModePreset":"Joyfu",
+            "vocalModeParams":{
+                "Joyfu":{"pitch":35.0,"timbre":70.0,"pronunciation":45.0},
+                "Soft":25.0
+            }
+        });
+        project.tracks[0].main_ref.extra.insert("voice".into(),voice.clone());
+        let bytes=encode(project).unwrap();
+        let decoded=decode(&bytes).unwrap();
+        let settings=decoded.tracks[0].main_ref.extra.get("voice").unwrap();
+        assert_eq!(settings.get("vocalModeParams"),voice.get("vocalModeParams"));
+        assert_eq!(settings.get("vocalModePreset"),voice.get("vocalModePreset"));
+    }
+}
