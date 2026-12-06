@@ -3,6 +3,7 @@ pub(in crate::synthesis) mod english;
 mod japanese;
 mod mandarin;
 mod european_onset;
+mod spanish;
 #[path="korean/phonology.rs"]
 mod korean_phonology;
 
@@ -133,7 +134,7 @@ impl LyricFrontend {
         };
         // Do not silently reinterpret a missing European word/dictionary
         // as English. Explicit language selection and local vocabulary win.
-        if matches!(language,Language::French|Language::German|Language::Portuguese|Language::Italian)
+        if matches!(language,Language::Spanish|Language::French|Language::German|Language::Portuguese|Language::Italian)
             && candidate==Language::English{return Ok(language);}
         if language != candidate
             && self.dictionaries.contains_key(&candidate)
@@ -173,6 +174,17 @@ impl LyricFrontend {
                 (Some(directory), Language::English) => Ok(Lexicon::Dictionary(Arc::new(
                     self.english_dictionary(directory)
                 ))),
+                (Some(directory), Language::Spanish) => {
+                    let dictionary=match Dictionary::load(directory,Language::Spanish){
+                        Ok(value)=>value,
+                        Err(error)=>{
+                            eprintln!("RynthV: Spanish dictionary fallback: {error}");
+                            Dictionary::builtin_spanish()
+                        }
+                    };
+                    Ok(Lexicon::Dictionary(Arc::new(dictionary)))
+                },
+                (None, Language::Spanish) => Ok(Lexicon::Dictionary(Arc::new(Dictionary::builtin_spanish()))),
                 (Some(directory), language) =>
                     Dictionary::load(directory, language).map(Arc::new).map(Lexicon::Dictionary),
                 (None, Language::Mandarin) => Ok(Lexicon::Mandarin(Arc::clone(
