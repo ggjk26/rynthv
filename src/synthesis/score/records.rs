@@ -8,6 +8,54 @@ use crate::synthesis::{
     voice::{PreparedTree, Result, VoiceError, VoiceFamily},
 };
 
+/// Keep the score's individual note/pitch rows but let a truly inherited
+/// sustain share one continuous phone allocation with its lexical owner.
+/// Adapted from the reference RynthV linked-duration approach (MIT).
+/// Only native SV2 uses this contract; DDS clocks retain their old path.
+pub(super) fn link_sustains(
+    tree:&PreparedTree,records:&mut [DurationRecord],notes:&mut [FrontendNote],
+    family:VoiceFamily,
+)->Result<()>{
+    if records.len()!=notes.len(){return Err(VoiceError::new("Sustain record count mismatch"));}
+    if family!=VoiceFamily::Sv2{return Ok(());}
+    let mut owner:Option<usize>=None;
+    for index in 0..records.len(){
+        if notes[index].kind==2 && records[index].phones.len()==1{
+            let candidate=&records[index].phones[0];
+            if let Some(anchor)=owner{
+                let mut nucleus=None;
+                let mut consonant=None;
+                for phone in &records[anchor].phones{
+                    let p=tree.resolve_phone(&phone.language,&phone.token)?;
+                    if matches!(phone.token.as_str(),"sil"|"pau"|"br")||p.used_silence_fallback
+                        ||matches!(p.source_class,Some("silence"|"breath")){
+                        nucleus=None;consonant=None;
+                    }else if matches!(p.source_class,Some("vowel"|"diphthong")){
+                        nucleus=Some(phone);
+                    }else{
+                        consonant=Some(phone);
+                    }
+                }
+                let inherited=nucleus.or(consonant).is_some_and(|p|p.language==candidate.language&&p.token==candidate.token);
+                // Explicit per-phone edits cannot be merged without losing
+                // their source-note identity; keep those records independent.
+                if inherited && candidate.duration_seconds.is_none()
+                    && candidate.attributes==Default::default(){
+                    let seconds=crate::synthesis::stages::f0::frontend::frame_count(&notes[index])? as f64*notes[index].frame_seconds;
+                    records[anchor].linked_durations_seconds.push(seconds);
+                    records[index].phones.clear();
+                    notes[index].phones.clear();
+                    continue;
+                }
+            }
+        }
+        owner=if notes[index].kind==1 || records[index].phones.iter().all(|p|matches!(p.token.as_str(),"sil"|"pau"|"br")){
+            None
+        }else{Some(index)};
+    }
+    Ok(())
+}
+
 pub(super) fn redistribute_onsets(
     tree: &PreparedTree,
     records: &mut [DurationRecord],
@@ -62,21 +110,20 @@ pub(super) fn redistribute_onsets(
         });
     }
 
-    // Each tie owns its own duration record. Place the next attack at the
-    // end of the immediately preceding record, including the final tie of
-    // a melisma. A tie itself only sustains and must not donate an onset.
-    for (index, &prefix) in prefixes.iter().enumerate().skip(1) {
-        let previous = index - 1;
-        if notes[index].kind != 2
-            && prefix > 0
-            && (!barriers[previous] || audible_preroll == Some(previous))
-            && (notes[previous].kind != 1 || audible_preroll == Some(previous))
-        {
-            let (earlier, current) = records.split_at_mut(index);
-            earlier[previous]
-                .phones
-                .extend(current[0].phones.drain(..prefix));
+    // The final empty tie remains a musical note, but its phoneme owner
+    // is the last nonempty record. Borrow the next onset from that owner.
+    let mut previous:Option<usize>=None;
+    for (index,&prefix) in prefixes.iter().enumerate(){
+        if records[index].phones.is_empty(){continue;}
+        if let Some(earlier_index)=previous{
+            if notes[index].kind!=2 && prefix>0
+                && (!barriers[earlier_index]||audible_preroll==Some(earlier_index))
+                && (notes[earlier_index].kind!=1||audible_preroll==Some(earlier_index)){
+                let (earlier,current)=records.split_at_mut(index);
+                earlier[earlier_index].phones.extend(current[0].phones.drain(..prefix));
+            }
         }
+        previous=Some(index);
     }
 
     for (record, note) in records.iter().zip(notes) {

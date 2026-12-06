@@ -266,7 +266,7 @@ fn validate_voice(value: &Value, scope: &str) -> Result<()> {
         }
         let supported = match key.as_str() {
             "vocalModeInherited" => value.is_boolean(),
-            "vocalModePreset" => matches!(value.as_str(), Some("" | "Customized")),
+            "vocalModePreset" => value.is_string(), // Preserve presets from other voicebanks.
             "vocalModeParams" => {
                 validate_vocal_modes(value, scope)?;
                 true

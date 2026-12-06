@@ -98,7 +98,7 @@ fn read_lyric(
         let lyric = if part.starts_with('.') {
             // Japanese phonemes are romanized. Kana or kanji after a literal
             // run start an ordinary lyric even with a plain space separator.
-            let (reading, suffix) = if language == Language::Japanese {
+            let (reading, suffix) = if matches!(language,Language::Japanese|Language::Mandarin) {
                 part.split_at(part.find(|ch: char| !ch.is_ascii()).unwrap_or(part.len()))
             } else {
                 (part, "")
@@ -112,21 +112,22 @@ fn read_lyric(
             part
         };
         if !lyric.is_empty() {
-            let mut syllables = match frontend.resolve(language, lyric) {
-                Ok(syllables) => syllables,
-                Err(error) => {
-                    eprintln!("RynthV: unresolved {} lyric {lyric:?}: {error}", language.id());
-                    return Ok(None);
-                }
+            let mut syllables=frontend.resolve(language,lyric).ok();
+            if language==Language::Mandarin && match syllables.as_ref(){
+                Some(rows)=>!supported_reading(rows,language,tree)?,
+                None=>true,
+            } {
+                // Installed dictionaries can contain symbols from a different
+                // alphabet. Retry native Mandarin before turning a note into sil.
+                syllables=frontend.resolve_builtin_mandarin(lyric).ok();
+            }
+            let Some(mut syllables)=syllables.take() else{
+                eprintln!("RynthV: unresolved {} lyric {lyric:?}",language.id());
+                return Ok(None);
             };
-            for token in syllables.iter().flatten() {
-                if tree
-                    .resolve_phone(language.id(), token)?
-                    .used_silence_fallback
-                {
-                    eprintln!("RynthV: {} lyric {lyric:?} maps to unsupported voice phoneme {token:?}", language.id());
-                    return Ok(None);
-                }
+            if !supported_reading(&syllables,language,tree)?{
+                eprintln!("RynthV: {} lyric {lyric:?} contains unsupported local phonemes",language.id());
+                return Ok(None);
             }
             if keep_older_initials && language == Language::Mandarin {
                 super::singing_style::guoyin::restore_initials(lyric, &mut syllables, tree)?;
@@ -154,7 +155,7 @@ pub(super) fn split_phones(
     let mut nucleus = None;
     for (index, token) in tokens.iter().enumerate() {
         let phone = tree.resolve_phone(language.id(), token)?;
-        if phone.used_silence_fallback {
+        if !supported_phone(&phone,language,token) {
             return Ok(None);
         }
         if matches!(phone.source_class, Some("vowel" | "diphthong")) {
@@ -177,4 +178,39 @@ pub(super) fn split_phones(
             .collect(),
     );
     Ok(Some(parts))
+}
+
+
+// The multiphone table may contain English symbols such as "ih" even when
+// Mandarin's local table has no such phone. Never treat that pass-through
+// as a valid native reading. Common control phones can legitimately live
+// only in the unified table.
+fn supported_phone(phone:&crate::synthesis::voice::ResolvedPhone<'_>,language:Language,token:&str)->bool{
+    !phone.used_silence_fallback && (language!=Language::Mandarin ||
+        phone.selected_phone_set.contains(language.id())&&phone.local_stored_index.is_some()
+        || matches!(token,"sil"|"pau"|"br"|"cl"|"vf"))
+}
+fn supported_reading(rows:&Syllables,language:Language,tree:&PreparedTree)->Result<bool>{
+    for token in rows.iter().flatten(){
+        if !supported_phone(&tree.resolve_phone(language.id(),token)?,language,token){return Ok(false);}
+    }
+    Ok(true)
+}
+#[cfg(test)]
+mod compatibility_tests{
+    use super::*;
+    #[test]
+    fn mandarin_rejects_foreign_unified_pass_through(){
+        let mut phone=crate::synthesis::voice::ResolvedPhone{
+            language_index:0,selected_phone_set:"mandarin-xsampa",local_stored_index:None,source_class:None,
+            unified_phone_index:1,unified_symbol:"ih",used_silence_fallback:false,
+        };
+        assert!(!supported_phone(&phone,Language::Mandarin,"ih"));
+        assert!(supported_phone(&phone,Language::English,"ih"));
+        assert!(supported_phone(&phone,Language::Mandarin,"br"));
+        phone.local_stored_index=Some(1);phone.unified_symbol="i";
+        assert!(supported_phone(&phone,Language::Mandarin,"i"));
+        phone.used_silence_fallback=true;
+        assert!(!supported_phone(&phone,Language::Mandarin,"i"));
+    }
 }

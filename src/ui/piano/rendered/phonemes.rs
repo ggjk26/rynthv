@@ -104,7 +104,7 @@ pub(crate) fn begin_text_edit(app: &mut App, canvas: Rect, pointer: Pos2) -> boo
             if label.contains(pointer)
                 && let Some(label) = snapshot.data.label(note.id)
             {
-                let text = if note.phonemes.trim().is_empty() {
+                let text = if note.phonemes.trim().is_empty() || note.automatic_phonemes {
                     label.to_owned()
                 } else {
                     note.phonemes.clone()

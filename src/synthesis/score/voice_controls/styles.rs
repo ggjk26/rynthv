@@ -20,27 +20,14 @@ impl PreparedVoiceControls {
         if self.family != VoiceFamily::Sv2 && component != VocalModeComponent::Timbre {
             return Ok(None);
         }
-        let fixed = self
-            .styles
-            .iter()
-            .filter_map(|(name, values)| (values.component(component) != 0.0).then_some(name));
-        let curves = self
-            .automations
-            .iter()
-            .flat_map(|curves| curves.vocal_mode_names_for(component));
-        let mut configured = false;
-        for name in fixed.chain(curves) {
-            if !names.contains(name) {
-                return Err(VoiceError::new(format!(
-                    "当前声库不支持唱法 {name} 的{}参数。",
-                    component.label()
-                )));
-            }
-            configured = true;
-        }
-        if !configured {
-            return Ok(None);
-        }
+        // A project may carry modes from another bank or a newer revision.
+        // Sample only the receiving model's named columns. The project and
+        // all fixed/automated settings remain intact for round-trip or switching.
+        let configured = names.iter().any(|name| {
+            self.styles.get(name).is_some_and(|value|value.component(component)!=0.0)
+                || self.automations.as_ref().is_some_and(|curves|curves.has_vocal_mode_for(name,component))
+        });
+        if !configured { return Ok(None); }
         let count = frames
             .checked_mul(names.len())
             .ok_or_else(|| VoiceError::new("Voice style frame count overflows"))?;
@@ -91,5 +78,27 @@ impl PreparedVoiceControls {
             return Ok(None);
         }
         Ok(Some(Sequence::new(frames, names.len(), values)?))
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::model::VocalModeValues;
+    use std::collections::BTreeMap;
+    #[test]
+    fn unsupported_modes_do_not_block_or_change_supported_columns(){
+        let mut styles=BTreeMap::new();
+        styles.insert("Joyfu".into(),VocalModeValues{pitch:100.,timbre:100.,pronunciation:100.});
+        styles.insert("Soft".into(),VocalModeValues{pitch:20.,timbre:40.,pronunciation:60.});
+        let controls=PreparedVoiceControls{scalars:[0.;5],tuning_semitones:0.,styles,automations:None,family:VoiceFamily::Sv2,singing_style:None};
+        for component in VocalModeComponent::ALL{
+            assert!(controls.sample_styles(&["Other".into()],component,0.,0.005,4).unwrap().is_none());
+            assert!(controls.sample_styles(&[],component,0.,0.005,4).unwrap().is_none());
+            let rows=controls.sample_styles(&["Soft".into()],component,0.,0.005,4).unwrap().unwrap();
+            assert_eq!(rows.values,vec![(controls.styles["Soft"].component(component)/100.) as f32;4]);
+        }
+        assert!(controls.styles.contains_key("Joyfu"));
+        assert!(controls.sample_styles(&["Joyfu".into()],VocalModeComponent::Timbre,0.,0.005,4).unwrap().is_some());
     }
 }
