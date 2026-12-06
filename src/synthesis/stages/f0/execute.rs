@@ -237,6 +237,13 @@ impl F0Stage<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut pitch = finish_pitch(&absolute, &controls.transpose[frame_range.clone()])?;
+        // Apply a conservative native SV2 correction in original MIDI units,
+        // not the transposed feature domain. Work intervals contain complete
+        // note rows; read protection from the full owner even for a crop.
+        calibrate_automatic_notes(
+            &mut pitch, &vowel_mask, request, &note_features.frame_counts,
+            &frame_range, self.frontend.frame_seconds(),
+        );
         mix_controls(&mut pitch, &request.absolute_controls[frame_range])
             .map_err(|e| VoiceError::new(e.to_string()))?;
         Ok(PitchResult {
@@ -255,4 +262,99 @@ fn as_u32(values: &[usize]) -> Result<Vec<u32>> {
                 .map_err(|_| VoiceError::new("F0 frame index exceeds its original u32 range"))
         })
         .collect()
+}
+
+
+/// Keep calibration away from the 15-frame support of drawn-pitch blending,
+/// including controls outside the current work interval.
+fn automatic_pitch_region(controls: &[f32], span: Range<usize>) -> bool {
+    if span.start > span.end || span.end > controls.len() {
+        return false;
+    }
+    let begin = span.start.saturating_sub(15);
+    let end = span.end.saturating_add(15).min(controls.len());
+    controls[begin..end].iter().all(|value| value.is_nan())
+}
+
+fn calibrate_automatic_notes(
+    pitch: &mut [f32],
+    vowels: &[bool],
+    request: &PitchRequest<'_>,
+    counts: &[usize],
+    work: &Range<usize>,
+    hop: f64,
+) {
+    if pitch.len() != work.len() || work.end > vowels.len()
+        || counts.len() != request.notes.len() || counts.len() != request.modulation.len()
+    {
+        return;
+    }
+    let mut start = 0usize;
+    for ((note, modulation), &count) in request.notes.iter().zip(request.modulation).zip(counts) {
+        let Some(end) = start.checked_add(count) else { return; };
+        let span = start..end;
+        start = end;
+        if span.is_empty() || span.start < work.start || span.end > work.end
+            || !matches!(note.kind, 0 | 2)
+            || note.performance != crate::model::NotePerformance::default()
+            || note.tag.as_ref().is_some_and(|tag| !tag.is_empty())
+            || modulation.pitch_center.is_some() || modulation.pitch_motion.is_some()
+            || !automatic_pitch_region(request.absolute_controls, span.clone())
+            || (note.kind != 2 && note.phones.iter().all(|p| matches!(p.as_str(), "sil" | "pau" | "br")))
+        {
+            continue;
+        }
+        let local = span.start - work.start..span.end - work.start;
+        super::postprocess::calibrate_note_center(
+            &mut pitch[local], &vowels[span], note.pitch + note.pitch_offset, hop, 0.5,
+        );
+    }
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::*;
+
+    #[test]
+    fn drawn_pitch_halo_is_checked_on_full_owner() {
+        let mut controls = vec![f32::NAN; 200];
+        assert!(automatic_pitch_region(&controls, 60..140));
+        controls[44] = 60.0;
+        assert!(automatic_pitch_region(&controls, 60..140));
+        controls[45] = 60.0;
+        assert!(!automatic_pitch_region(&controls, 60..140));
+        controls[45] = f32::NAN;
+        controls[154] = 60.0;
+        assert!(!automatic_pitch_region(&controls, 60..140));
+        assert!(!automatic_pitch_region(&controls, 0..201));
+    }
+
+    #[test]
+    fn native_sv2_uses_untransposed_note_target_and_bounded_correction() {
+        use super::super::condition::NoteModulation;
+        use super::super::frontend::FrontendNote;
+        let note = FrontendNote {
+            phones: vec!["a".into()], pitch: 84.0, pitch_offset: 0.25,
+            duration_seconds: 0.5, frame_seconds: 0.005, kind: 0,
+            flag: false, tag: None, parts: 1, part_index: 0,
+            appended_durations: Vec::new(), performance: Default::default(),
+        };
+        let notes = vec![note.clone(), note];
+        let modulation = vec![NoteModulation { frames: 100, ..Default::default() }; 2];
+        let mut controls = vec![f32::NAN; 200];
+        controls[10] = 84.0;
+        let request = PitchRequest {
+            notes: &notes, phones: &[], modulation: &modulation,
+            absolute_controls: &controls, expressiveness: &[], style_weights: None,
+        };
+        let vowels = vec![true; 200];
+        let mut full = vec![83.0; 200];
+        calibrate_automatic_notes(&mut full, &vowels, &request, &[100, 100], &(0..200), 0.005);
+        assert_eq!(&full[..100], &[83.0; 100]);
+        assert_eq!(full[150], 83.5);
+        assert_eq!(full[100], 83.0);
+        let mut crop = vec![83.0; 100];
+        calibrate_automatic_notes(&mut crop, &vowels, &request, &[100, 100], &(100..200), 0.005);
+        assert_eq!(crop.as_slice(), &full[100..]);
+    }
 }
