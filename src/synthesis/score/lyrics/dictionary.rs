@@ -167,6 +167,11 @@ impl Dictionary {
         }
     }
 
+    pub(super) fn builtin_spanish()->Self{
+        Self{language:Language::Spanish,phones:PhoneTable::default(),words:WordReadings::default(),
+            nuclei:["a","e","i","o","u"].into_iter().map(str::to_owned).collect()}
+    }
+
     pub(super) fn overlay_english(&mut self, directory: &Path) -> Result<()> {
         self.phones.overlay(PhoneTable::load(&directory.join("cmudict-07b.txt"), true)?);
         Ok(())
@@ -268,8 +273,13 @@ impl Dictionary {
                 Ok(super::european_onset::split(phones,&positions,self.language))
             }
             Language::Spanish => {
-                let phones = self.phones.segment(&token)?.into_iter().flatten().collect();
-                Ok(split_nuclei(phones, &self.nuclei))
+                // Explicit installed whole-word readings take precedence.
+                // Otherwise use a contextual orthographic transducer rather
+                // than independent letter substitutions.
+                let phones=if self.phones.contains(&token){self.phones.get(&token)?}
+                    else{super::spanish::reading(&token)?};
+                let positions=phones.iter().enumerate().filter_map(|(i,p)|self.nuclei.contains(p).then_some(i)).collect::<Vec<_>>();
+                Ok(super::european_onset::split(phones,&positions,self.language))
             }
             _ => unreachable!("dedicated language adapters"),
         }
