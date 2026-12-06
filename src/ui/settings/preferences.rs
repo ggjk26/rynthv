@@ -192,6 +192,9 @@ pub struct Preferences {
     pub zoom: f32,
     pub show_status_bar: bool,
     pub control_hints: bool,
+    /// Presentation only; the underlying voice parameters are unchanged.
+    #[serde(default)]
+    pub voice_parameter_knobs: bool,
     #[serde(default = "default_voice_illustration_opacity")]
     pub voice_illustration_opacity: u8,
     #[serde(default)]
@@ -219,6 +222,7 @@ impl Default for Preferences {
             zoom: 1.0,
             show_status_bar: true,
             control_hints: false,
+            voice_parameter_knobs: false,
             voice_illustration_opacity: default_voice_illustration_opacity(),
             graphics_backend: super::GraphicsBackend::default(),
             quality_rendering: false,
@@ -285,5 +289,21 @@ impl Preferences {
         ctx.style_mut_of(eframe::egui::Theme::Dark, |style| {
             style.explanation_tooltips = self.control_hints
         });
+    }
+}
+
+
+#[cfg(test)]
+mod rotary_preference_tests{
+    use super::*;
+    #[test]
+    fn rotary_layout_is_backward_compatible_and_persisted(){
+        let mut json=serde_json::to_value(Preferences::default()).unwrap();
+        json.as_object_mut().unwrap().remove("voice_parameter_knobs");
+        let mut old:Preferences=serde_json::from_value(json).unwrap();
+        assert!(!old.voice_parameter_knobs);
+        old.voice_parameter_knobs=true;
+        let restored:Preferences=serde_json::from_value(serde_json::to_value(old).unwrap()).unwrap();
+        assert!(restored.voice_parameter_knobs);
     }
 }
