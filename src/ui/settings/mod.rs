@@ -15,7 +15,7 @@ use crate::{
     },
 };
 use eframe::egui::*;
-pub use preferences::{Preferences, UiLanguage};
+pub use preferences::{Preferences, UiLanguage, VocalModePreset};
 pub use graphics::{GraphicsBackend, GraphicsInfo};
 
 const FILL: Color32 = Color32::from_rgb(61, 59, 63);
