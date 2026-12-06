@@ -117,9 +117,9 @@ fn vocoder_override(app:&mut App,ui:&mut Ui,entry:&VoiceCatalogEntry){
     ui.separator();
     text(ui,lang.text("声码器（实验性）","Vocoder (experimental)","ボコーダー（実験的）"));
     weak(ui,lang.text(
-        "仅替换此声库版本的声码器。支持独立 DNNI v1/v2，必须与原声码器条件结构一致；不保证音质匹配。",
-        "Replace only this voice revision's vocoder. Standalone DNNI v1/v2 must match the original conditioning structure; audio quality is not guaranteed.",
-        "この歌声バージョンのボコーダーのみを置換します。独立した DNNI v1/v2 の条件構造が一致する必要があり、音質は保証されません。"));
+        "仅替换此声库版本的声码器。支持独立 DNNI v1/v2/v3，必须与原声码器条件结构一致；不保证音质匹配。",
+        "Replace only this voice revision's vocoder. Standalone DNNI v1/v2/v3 must match the original conditioning structure; audio quality is not guaranteed.",
+        "この歌声バージョンのボコーダーのみを置換します。独立した DNNI v1/v2/v3 の条件構造が一致する必要があり、音質は保証されません。"));
     let source=chosen.as_ref().map_or_else(String::new,|p|p.to_string_lossy().into_owned());
     let id=ui.make_persistent_id(("vocoder-path",&key.database_id,key.revision));
     let mut draft=ui.ctx().data_mut(|data|{
