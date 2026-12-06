@@ -17,7 +17,8 @@ pub fn prepare_owner(
     family: VoiceFamily,
 ) -> Result<PreparedPhrase> {
     let score = ExplicitScore::from_owner(input, lexicon, duration_tree, family)?;
-    let mut phrase = score.prepare(duration_tree, family)?;
+    let performance_controls=super::PreparedPerformanceControls::new(input)?;
+    let mut phrase = score.prepare_with_timing_controls(duration_tree, family,performance_controls.as_ref())?;
     let style = super::singing_style::PreparedSingingStyle::new(input.singing_style, &score);
     drop(score);
     phrase.automations = super::PreparedAutomations::new(input)?.map(std::sync::Arc::new);
@@ -36,7 +37,7 @@ pub fn prepare_owner(
         }
     }
     phrase.pitch_controls = super::PreparedPitchControls::new(input, tuning);
-    phrase.performance_controls = super::PreparedPerformanceControls::new(input)?;
+    phrase.performance_controls = performance_controls;
     Ok(phrase)
 }
 
