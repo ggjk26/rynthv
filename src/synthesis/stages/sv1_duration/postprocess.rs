@@ -53,9 +53,12 @@ pub(super) fn execute(
             ));
         }
         let reciprocal = sum.recip();
+        let sustained=crate::synthesis::stages::duration::frontend::linked_nucleus(tree,record)?;
+        let extra=if sustained.is_some(){record.linked_durations_seconds.iter().sum::<f64>()}else{0.0};
+        let base=seconds-extra;
         let mut seconds_by_phone: Vec<_> = predictions
             .iter()
-            .map(|value| f64::from((f64::from(*value * reciprocal) * seconds) as f32))
+            .map(|value| f64::from((f64::from(*value * reciprocal) * base) as f32))
             .collect();
         let classes = record
             .phones
@@ -88,7 +91,12 @@ pub(super) fn execute(
             record_seconds.push(split.next().expect("nonempty linked owner"));
             linked_clock.extend(split);
         }
-        redistribute(&mut seconds_by_phone, &classes, target)?;
+        // Use the base syllable clock for consonants; reserve the linked
+        // time for its nucleus. If earlier onset borrowing shortened the
+        // chain, reduce the reserved time proportionally with its clock.
+        let reserved=if target<seconds{extra*target/seconds}else{extra};
+        redistribute(&mut seconds_by_phone, &classes, target-reserved)?;
+        if let Some(index)=sustained{seconds_by_phone[index]+=reserved;}
         result.extend(seconds_by_phone.into_iter().enumerate().map(
             |(phone_index, duration_seconds)| PhoneDuration {
                 record_index,
