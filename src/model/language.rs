@@ -91,6 +91,15 @@ impl Language {
     }
 }
 
+/// Explicitly tagged labels use the project's input alphabet, which may
+/// differ from the model-native rendered label. Avoid freezing or opening an
+/// editor with a native label under an incompatible inherited input tag.
+pub fn has_phoneme_alphabet(attributes:&super::Extra,database:&Value,track:&Value)->bool{
+    [attributes.get("phoneset"),attributes.get("phonesetOverride"),
+        database.get("phonesetOverride"),track.get("phonesetOverride")]
+        .into_iter().flatten().any(|value|value.as_str().is_some_and(|s|!s.is_empty()))
+}
+
 /// Apply one database scope over its inherited language. Both fields are SVP
 /// fields: `language` describes the bank, `languageOverride` selects cross-language singing.
 pub fn database_language(database: &Value, inherited: Language) -> Result<Language, String> {
