@@ -185,6 +185,26 @@ impl UiLanguage {
 }
 
 
+/// Local preset, scoped to an exact voice database and revision.
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VocalModePreset {
+    pub voice:crate::synthesis::settings::VoiceSelection,
+    pub name:String,
+    pub modes:std::collections::BTreeMap<String,[f64;3]>,
+    pub components:[bool;3],
+}
+
+impl VocalModePreset{
+    pub fn valid_for(&self,voice:&crate::synthesis::settings::VoiceSelection,styles:&[String],components:[bool;3])->bool{
+        &self.voice==voice&&self.components==components
+            &&!self.name.trim().is_empty()&&self.name.len()<=128
+            &&self.modes.len()<=256&&self.modes.len()==styles.len()
+            &&styles.iter().all(|name|self.modes.contains_key(name))
+            &&self.modes.values().all(|values|crate::model::VocalModeValues::from_array(*values).valid())
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Preferences {
     #[serde(default)]
@@ -195,6 +215,8 @@ pub struct Preferences {
     /// Presentation only; the underlying voice parameters are unchanged.
     #[serde(default)]
     pub voice_parameter_knobs: bool,
+    #[serde(default)]
+    pub vocal_mode_presets:Vec<VocalModePreset>,
     #[serde(default = "default_voice_illustration_opacity")]
     pub voice_illustration_opacity: u8,
     #[serde(default)]
@@ -223,6 +245,7 @@ impl Default for Preferences {
             show_status_bar: true,
             control_hints: false,
             voice_parameter_knobs: false,
+            vocal_mode_presets:Vec::new(),
             voice_illustration_opacity: default_voice_illustration_opacity(),
             graphics_backend: super::GraphicsBackend::default(),
             quality_rendering: false,
