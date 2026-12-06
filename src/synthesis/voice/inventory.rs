@@ -161,6 +161,36 @@ impl VoiceInventory {
             .clone()
     }
 
+    /// Validate the declared member count and stage-owned vocal-mode bases.
+    /// A valid catalogue does not mean project routing has selected a member.
+    pub fn member_vocal_modes(&self)->Result<Vec<super::MemberVocalModes>>{
+        let config=self.configuration.as_ref().ok_or_else(||VoiceError::new("Voice configuration is missing"))?;
+        if config.speakers.is_empty(){return Ok(Vec::new());}
+        let voice=self.prepare()?;
+        super::speakers::catalogue(voice.model("f0")?,voice.model("timbre")?,&config.speakers,&config.styles)
+    }
+
+    /// Preflight all explicit member stage programs without silently choosing
+    /// a first member. The project renderer still requires member routing.
+    pub fn validate_member_stages(&self)->Result<Vec<super::MemberVocalModes>>{
+        use crate::synthesis::stages::{f0::F0Stage,timbre::{LegacyTimbreNetwork,TimbreNetwork}};
+        let modes=self.member_vocal_modes()?;
+        if modes.is_empty(){return Ok(modes);}
+        let voice=self.prepare()?;
+        let pitch=voice.model("f0")?;
+        let timbre=voice.model("timbre")?;
+        for member in &modes{
+            let id=Some(member.speaker_id);
+            F0Stage::prepare_member(pitch,id)?;
+            if LegacyTimbreNetwork::matches(timbre)?{
+                LegacyTimbreNetwork::prepare_member(timbre,id)?;
+            }else{
+                TimbreNetwork::prepare_member(timbre,id)?;
+            }
+        }
+        Ok(modes)
+    }
+
     pub fn preparation(&self) -> Option<&Arc<PreparedVoice>> {
         self.preparation.get()?.as_ref().ok()
     }
