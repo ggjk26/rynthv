@@ -83,6 +83,18 @@ impl LyricFrontend {
             return Err(VoiceError::new(format!("当前声库不支持{}", language.label())));
         }
         let lyric = note.lyrics.trim();
+        // Latin-language defaults must not send Hanzi through an English
+        // dictionary/G2P fallback (e.g. ting -> t ih n). Preserve deliberate
+        // per-note language overrides and a matching project dictionary.
+        let explicit_language=["languageOverride","phonesetOverride"].iter().any(|key|
+            note.attributes.get(*key).and_then(serde_json::Value::as_str).is_some_and(|v|!v.is_empty()));
+        if language==Language::English && !explicit_language
+            && lyric.chars().any(mandarin::is_han)
+            && self.dictionaries.contains_key(&Language::Mandarin)
+            && !dictionary.is_some_and(|dict|dict.language==language&&dict.entries.contains_key(lyric))
+        {
+            return Ok(Language::Mandarin);
+        }
         if lyric.is_empty()
             || matches!(lyric.to_ascii_lowercase().as_str(), "-" | "+" | "sil" | "pau" | "br")
             || lyric.starts_with('.')
@@ -180,6 +192,10 @@ impl LyricFrontend {
             eprintln!("RynthV: English dictionary: {error}");
         }
         dictionary
+    }
+
+    pub(super) fn resolve_builtin_mandarin(&self,lyrics:&str)->Result<Vec<Vec<String>>>{
+        BUILTIN_MANDARIN.get_or_init(||Arc::new(MandarinLexicon::builtin())).resolve(lyrics)
     }
 
     pub(crate) fn resolve(&self, language: Language, lyrics: &str) -> Result<Vec<Vec<String>>> {
