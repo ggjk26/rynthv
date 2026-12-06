@@ -382,3 +382,30 @@ pub(super) fn unknown(text: &str) -> VoiceError {
         "词典未覆盖歌词 {text:?}，请使用对应语言的注音或显式音素"
     ))
 }
+
+
+#[cfg(test)]
+mod extended_language_tests {
+    use super::*;
+    fn fixture(language:Language,rows:&[(&str,&str)])->Dictionary{
+        let mut phones=PhoneTable::default();
+        for (key,reading) in rows{phones.insert_reading(key,reading);}
+        Dictionary{language,phones,words:WordReadings::default(),nuclei:vec!["a".into(),"e".into(),"u".into()]}
+    }
+    #[test]
+    fn korean_hangul_uses_rewritten_syllables_not_english_g2p(){
+        let dictionary=fixture(Language::Korean,&[("gung","k u N"),("mul","m u l")]);
+        assert_eq!(dictionary.resolve("국물").unwrap(),vec![vec!["k","u","N"],vec!["m","u","l"]]);
+        assert!(dictionary.resolve("한").is_err());
+    }
+    #[test]
+    fn european_whole_word_lookup_preserves_clusters_and_rejects_unknown_words(){
+        for language in [Language::French,Language::German,Language::Portuguese,Language::Italian]{
+            let dictionary=fixture(language,&[("abra","a b r a"),("a","a")]);
+            let reading=dictionary.resolve("abra").unwrap();
+            assert_eq!(reading.len(),2);
+            assert_eq!(reading.into_iter().flatten().collect::<Vec<_>>(),["a","b","r","a"]);
+            assert!(dictionary.resolve("aaaa").is_err());
+        }
+    }
+}
