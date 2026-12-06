@@ -98,6 +98,7 @@ fn input_hint(language: Language, lang: crate::ui::settings::UiLanguage) -> &'st
         Language::Japanese => lang.text("可输入假名、罗马音或词典覆盖的汉字；多读音词可用假名指定", "Enter kana, romaji, or dictionary-covered kanji; specify kana for ambiguous readings", "仮名・ローマ字・辞書にある漢字を入力できます。複数の読みには仮名を指定してください"),
         Language::Spanish => lang.text("支持词典覆盖的音节与字母组合；未覆盖的读音需填写显式音素", "Dictionary-covered syllables and letter combinations are supported; enter phonemes for others", "辞書に登録された音節・文字列に対応します。それ以外は音素を指定してください"),
         Language::Cantonese => lang.text("可输入粤拼或词典覆盖的汉字；多读音字可用粤拼指定", "Enter Jyutping or dictionary-covered Chinese characters; Jyutping selects ambiguous readings", "粤拼または辞書にある漢字を入力できます。複数の読みは粤拼で指定してください"),
-        Language::Korean => lang.text("当前支持按音节分隔的罗马音或显式音素；韩文整句自动注音尚未接入", "Use syllable-separated romanization or explicit phonemes; full Hangul text conversion is unavailable", "音節で区切ったローマ字または音素を使用してください。ハングル全文の自動変換は未対応です"),
+        Language::Korean => lang.text("支持韩文及罗马音；自动注音需要兼容的韩语词典，也可指定显式音素", "Hangul and romanization use a compatible Korean dictionary; explicit phonemes also work", "ハングルとローマ字は対応辞書が必要です。明示的な音素も使用できます"),
+        Language::French | Language::German | Language::Portuguese | Language::Italian => lang.text("需声库声明支持及对应发音词典；也可输入声库支持的显式音素", "Requires voice-declared support and a matching pronunciation dictionary; explicit supported phonemes also work", "歌声が対応する言語と発音辞書が必要です。対応する音素を直接入力することもできます"),
     }
 }
