@@ -537,15 +537,32 @@ mod sustain_tests {
                     assert_eq!(record.phones.len(),1);
                 }
             }
-            // Run the real score preparation, including boundary padding
-            // and onset redistribution; source phone identities survive.
+            // Run the real score preparation, including boundary padding,
+            // native SV2 linked duration ownership, and onset redistribution.
             let prepared = score.prepare(&tree, family).unwrap();
+            if family==VoiceFamily::Sv2{
+                let anchor=prepared.source_note_ids.iter().position(|id|*id==Some(expected[1].0)).unwrap();
+                assert_eq!(prepared.records[anchor].linked_durations_seconds.len(),2);
+                let explicit_m=prepared.source_note_ids.iter().position(|id|*id==Some(expected[4].0)).unwrap();
+                assert_eq!(prepared.records[explicit_m].linked_durations_seconds.len(),1);
+                let linked_seconds:f64=prepared.records.iter().flat_map(|r|r.linked_durations_seconds.iter()).sum();
+                let missing_seconds:f64=prepared.records.iter().zip(&prepared.notes).filter(|(r,n)|r.phones.is_empty()&&n.kind==2)
+                    .map(|(_,n)|crate::synthesis::stages::f0::frontend::frame_count(n).unwrap() as f64*n.frame_seconds).sum();
+                assert!((linked_seconds-missing_seconds).abs()<1e-9);
+            }
             for &(id,token,kind,_) in &expected {
                 if kind == 2 {
                     let inherited = prepared.records.iter().flat_map(|r| &r.phones)
                         .filter(|p| p.source.is_some_and(|s| s.note_id == id))
                         .map(|p| p.token.as_str()).collect::<Vec<_>>();
-                    assert_eq!(inherited,vec![token]);
+                    // Native SV2 uses an empty phone row for inherited ties;
+                    // the source note ID and its own pitch row still exist.
+                    let row=prepared.source_note_ids.iter().position(|source|*source==Some(id)).unwrap();
+                    if family==VoiceFamily::Sv2 && (token=="a" || (token=="m" && prepared.records[row].phones.is_empty())){
+                        assert!(inherited.is_empty());
+                        assert!(prepared.records[row].phones.is_empty());
+                        assert_eq!(prepared.notes[row].kind,2);
+                    }else{assert_eq!(inherited,vec![token]);}
                 }
             }
         }
