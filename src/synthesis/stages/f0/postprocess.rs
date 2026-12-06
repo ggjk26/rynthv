@@ -227,3 +227,58 @@ fn allocated_frames(length: usize, value: f32) -> Result<Vec<f32>, PostprocessEr
     result.resize(length, value);
     Ok(result)
 }
+
+/// Bounded TrainSV-style long-note correction on model-local vowel frames.
+/// Input and target use semitones; the model pitch is not a voicing flag.
+pub(crate) fn calibrate_note_center(pitch: &mut [f32], vowels: &[bool], target: f32, hop: f64, limit: f64) {
+    let n = pitch.len();
+    if n != vowels.len() || n < 3 || !target.is_finite()
+        || !hop.is_finite() || hop <= 0.0 || !limit.is_finite() || limit <= 0.0
+        || pitch.iter().any(|p| !p.is_finite()) {
+        return;
+    }
+    let duration = n as f64 * hop;
+    let strength = ((duration - 0.3) * 10.0).clamp(0.0, 1.0);
+    if strength == 0.0 { return; }
+    let mut sum = 0.0_f64;
+    let mut weights = 0.0_f64;
+    let mut samples = 0;
+    for i in n / 4..n - n / 4 {
+        if !vowels[i] { continue; }
+        let center = f64::from(pitch[i]);
+        // Do not use a consonant or silence frame to judge vowel stability.
+        // The model may carry a continuous pitch value through such frames.
+        let previous = if i > 0 && vowels[i - 1] { f64::from(pitch[i - 1]) } else { center };
+        let next = if i + 1 < n && vowels[i + 1] { f64::from(pitch[i + 1]) } else { center };
+        let weight = 1.0 / (0.1 + (previous - center).abs() + (next - center).abs());
+        sum += center * weight;
+        weights += weight;
+        samples += 1;
+    }
+    // A consonant-only note or a very short vowel cannot establish a centre.
+    if samples < 3 || weights <= 0.0 || !weights.is_finite() { return; }
+    let error = f64::from(target) - sum / weights;
+    if !error.is_finite() || error.abs() <= 0.2 { return; }
+    // Bound the correction rather than flattening deliberate octave motion
+    // or compensating for a completely incompatible model.
+    let correction = error.clamp(-limit, limit) * strength;
+    // Reserve the correction for contiguous vowel/diphthong runs. The
+    // note edge still has a 50 ms taper; internal phone boundaries use a
+    // shorter 25 ms taper so neighboring consonants remain unchanged.
+    let mut begin = 0;
+    while begin < n {
+        if !vowels[begin] {
+            begin += 1;
+            continue;
+        }
+        let mut end = begin + 1;
+        while end < n && vowels[end] { end += 1; }
+        for i in begin..end {
+            let note_edge = i.min(n - 1 - i) as f64 * hop;
+            let phone_edge = (i - begin).min(end - 1 - i) as f64 * hop;
+            let taper = (note_edge / 0.05).min(phone_edge / 0.025).clamp(0.0, 1.0);
+            pitch[i] = (f64::from(pitch[i]) + taper * correction) as f32;
+        }
+        begin = end;
+    }
+}
