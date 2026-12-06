@@ -13,7 +13,7 @@ mod sampling;
 mod stream;
 mod styles;
 
-pub use config::{TIMBRE_ROOT_TYPE_ID, TimbreLayout};
+pub use config::{TIMBRE_ROOT_TYPE_ID, TIMBRE16_ROOT_TYPE_ID, TimbreArchitecture, TimbreLayout};
 pub use frames::PreparedTimbreFrames;
 pub use legacy::{LEGACY_TIMBRE_ROOT_TYPE_ID, LegacyTimbreConditions, LegacyTimbreNetwork};
 pub use frontend::TimbreRequest;

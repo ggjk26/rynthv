@@ -42,6 +42,13 @@ impl PreparedTimbreFrames {
         self.expanded.frames
     }
 
+    pub(super) fn pointwise_rows(&self,network:&TimbreNetwork<'_>,range:Range<usize>)->Result<Sequence>{
+        let count=range.len();
+        let projected=network.feature_network.project_range(&self.expanded,range)?;
+        let values=projected.pointwise.ok_or_else(||VoiceError::new("16-child mean requires a distinct pointwise feature branch"))?;
+        if values.iter().any(|v|!v.is_finite()){return Err(VoiceError::new("Invalid PPG mean feature value"));}
+        Sequence::new(count,self.channels,values)
+    }
     pub(super) fn rows(
         &self,
         network: &TimbreNetwork<'_>,
