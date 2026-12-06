@@ -13,6 +13,7 @@ use super::{
 
 pub struct TimbreNetwork<'a> {
     pub(super) tree: &'a PreparedTree,
+    pub(super) speaker:Option<usize>,
     pub layout: TimbreLayout,
     pub(super) sampler: AcousticSampler,
     pub(super) refinement: Refinement,
@@ -52,13 +53,14 @@ pub struct TimbreOutput {
 }
 
 impl<'a> TimbreNetwork<'a> {
-    pub fn prepare(tree: &'a PreparedTree) -> Result<Self> {
+    pub fn prepare(tree: &'a PreparedTree) -> Result<Self> {Self::prepare_member(tree,None)}
+    pub fn prepare_member(tree:&'a PreparedTree,speaker:Option<usize>)->Result<Self>{
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("timbre.prepare");
-        let layout = TimbreLayout::prepare(tree)?;
+        let layout = TimbreLayout::prepare_member(tree,speaker)?;
         let sampler = AcousticSampler::prepare(tree, layout.sampler)?;
         let refinement = Refinement::prepare(tree, layout.refinement)?;
-        let styles = TimbreStyles::prepare(tree, layout.styles)?;
+        let styles = TimbreStyles::prepare(tree,crate::synthesis::voice::speakers::style(tree,layout.styles,speaker)?)?;
         let feature_network = FeatureNetwork::prepare(tree, layout.feature_network)?;
         if sampler.config.ppg_noise != layout.ppg_noise_channels
             || sampler.config.timbre_noise != layout.timbre_noise_channels
@@ -94,6 +96,7 @@ impl<'a> TimbreNetwork<'a> {
         }
         Ok(Self {
             tree,
+            speaker,
             layout,
             sampler,
             refinement,
