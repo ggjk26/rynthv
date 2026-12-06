@@ -75,7 +75,7 @@ fn master(ui:&mut Ui,id:Id,rect:Rect,values:&mut [f64;3],enabled:[bool;3],lang:c
     // Reuse the existing transactional control implementation (drag origin,
     // cancellation, precise entry, fine stepping and undo). A group drag
     // applies one relative delta only to enabled components.
-    let center=pos2(rect.right()-65.0,rect.top()+31.0);
+    let center=pos2(rect.right()-65.0,rect.top()+29.0);
     let pointer=Rect::from_center_size(center,vec2(54.0,54.0));
     let number=Rect::from_center_size(pos2(center.x,rect.bottom()-10.0),vec2(66.0,16.0));
     let response=numeric::control(ui,id.with("master"),values,&enabled,
