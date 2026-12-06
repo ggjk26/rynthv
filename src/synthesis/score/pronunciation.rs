@@ -186,7 +186,7 @@ pub(super) fn split_phones(
 // as a valid native reading. Common control phones can legitimately live
 // only in the unified table.
 fn supported_phone(phone:&crate::synthesis::voice::ResolvedPhone<'_>,language:Language,token:&str)->bool{
-    !phone.used_silence_fallback && (language!=Language::Mandarin ||
+    !phone.used_silence_fallback && (!matches!(language,Language::Mandarin|Language::French|Language::German|Language::Portuguese|Language::Italian|Language::Korean) ||
         phone.selected_phone_set.contains(language.id())&&phone.local_stored_index.is_some()
         || matches!(token,"sil"|"pau"|"br"|"cl"|"vf"))
 }
