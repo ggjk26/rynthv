@@ -25,6 +25,8 @@ fn valid(phones:&[String],language:Language)->bool {
     }
     let cluster=phones.join(" ");
     match language {
+        Language::Spanish=>matches!(cluster.as_str(),
+            "p l"|"b l"|"k l"|"g l"|"f l"|"p r"|"b r"|"t r"|"d r"|"k r"|"g r"|"f r"|"B r"|"D r"),
         Language::German=>matches!(cluster.as_str(),
             "p f"|"t s"|"t S"|"p l"|"b l"|"k l"|"g l"|"f l"|"S l"|
             "p R"|"b R"|"t R"|"d R"|"k R"|"g R"|"f R"|"S R"|"S p"|"S t"|"s k"|"k v"|
