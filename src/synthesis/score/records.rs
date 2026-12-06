@@ -11,13 +11,12 @@ use crate::synthesis::{
 /// Keep the score's individual note/pitch rows but let a truly inherited
 /// sustain share one continuous phone allocation with its lexical owner.
 /// Adapted from the reference RynthV linked-duration approach (MIT).
-/// Only native SV2 uses this contract; DDS clocks retain their old path.
+/// Native SV1 retains continuous seconds; frame-based families use their quantized partition.
 pub(super) fn link_sustains(
     tree:&PreparedTree,records:&mut [DurationRecord],notes:&mut [FrontendNote],
-    family:VoiceFamily,
+    family:VoiceFamily,seeds:&[Option<crate::model::RetakeSeeds>],
 )->Result<()>{
-    if records.len()!=notes.len(){return Err(VoiceError::new("Sustain record count mismatch"));}
-    if family!=VoiceFamily::Sv2{return Ok(());}
+    if records.len()!=notes.len()||records.len()!=seeds.len(){return Err(VoiceError::new("Sustain record count mismatch"));}
     let mut owner:Option<usize>=None;
     for index in 0..records.len(){
         if notes[index].kind==2 && records[index].phones.len()==1{
@@ -39,9 +38,14 @@ pub(super) fn link_sustains(
                 let inherited=nucleus.or(consonant).is_some_and(|p|p.language==candidate.language&&p.token==candidate.token);
                 // Explicit per-phone edits cannot be merged without losing
                 // their source-note identity; keep those records independent.
-                if inherited && candidate.duration_seconds.is_none()
+                if inherited && (family==VoiceFamily::Sv2 || seeds[anchor].unwrap_or_default().timbre==seeds[index].unwrap_or_default().timbre)
+                    && candidate.duration_seconds.is_none()
                     && candidate.attributes==Default::default(){
-                    let seconds=crate::synthesis::stages::f0::frontend::frame_count(&notes[index])? as f64*notes[index].frame_seconds;
+                    let seconds=if family==VoiceFamily::Sv1{
+                        notes[index].duration_seconds/f64::from(notes[index].parts)
+                    }else{
+                        crate::synthesis::stages::f0::frontend::frame_count(&notes[index])? as f64*notes[index].frame_seconds
+                    };
                     records[anchor].linked_durations_seconds.push(seconds);
                     records[index].phones.clear();
                     notes[index].phones.clear();
