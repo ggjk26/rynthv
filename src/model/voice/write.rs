@@ -22,6 +22,25 @@ impl VoiceSettings {
         Ok(())
     }
 
+    /// Apply only the active catalogue and supported model components.
+    /// Existing unknown modes and disabled component values are preserved.
+    pub fn apply_vocal_mode_preset(extra:&mut Extra,name:&str,modes:&BTreeMap<String,[f64;3]>,styles:&[String],enabled:[bool;3])->Result<(),String>{
+        if name.trim().is_empty()||name.len()>128||modes.len()!=styles.len()||modes.len()>256
+            ||styles.iter().any(|style|!modes.contains_key(style))
+            ||modes.values().any(|values|!VocalModeValues::from_array(*values).valid()){
+            return Err("Invalid or incompatible vocal mode preset".into());
+        }
+        let current=Self::from_extra(extra)?;
+        let changes=styles.iter().map(|style|{
+            let mut values=current.style(style,enabled).as_array();
+            for i in 0..3{if enabled[i]{values[i]=modes[style][i];}}
+            (style.clone(),VocalModeValues::from_array(values))
+        }).collect::<BTreeMap<_,_>>();
+        Self::write_vocal_modes(extra,&changes,enabled)?;
+        voice_mut(extra)?.insert("vocalModePreset".into(),name.into());
+        Ok(())
+    }
+
     /// Changes only the supplied styles and preserves other fields in each object.
     pub fn write_vocal_modes(
         extra: &mut Extra,
