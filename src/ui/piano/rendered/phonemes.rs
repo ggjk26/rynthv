@@ -104,7 +104,7 @@ pub(crate) fn begin_text_edit(app: &mut App, canvas: Rect, pointer: Pos2) -> boo
             if label.contains(pointer)
                 && let Some(label) = snapshot.data.label(note.id)
             {
-                let tagged=crate::model::language::has_phoneme_alphabet(&note.attributes,&reference.database,
+                let tagged=crate::model::has_phoneme_alphabet(&note.attributes,&reference.database,
                     &app.editor.current_track().main_ref.database);
                 let text = if tagged {
                     // Input uses the original explicit alphabet, not the
