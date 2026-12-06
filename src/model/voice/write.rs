@@ -89,3 +89,34 @@ fn voice_mut(extra: &mut Extra) -> Result<&mut Map<String, Value>, String> {
         .as_object_mut()
         .ok_or_else(|| "歌声参数 voice 必须是对象".into())
 }
+
+
+#[cfg(test)]
+mod preset_tests{
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn preset_preserves_unknown_modes_disabled_components_and_scalars(){
+        let mut extra=Extra::default();
+        extra.insert("voice".into(),json!({
+            "paramTension":0.2,
+            "vocalModePreset":"Imported",
+            "vocalModeParams":{"Joyfu":50,"Soft":{"pitch":25,"timbre":40,"pronunciation":35,"extension":"preserve"}}
+        }));
+        let modes=BTreeMap::from([("Soft".into(),[0.0,80.0,0.0])]);
+        let styles=vec!["Soft".to_owned()];
+        VoiceSettings::apply_vocal_mode_preset(&mut extra,"My Soft",&modes,&styles,[false,true,false]).unwrap();
+        let voice=&extra["voice"];
+        assert_eq!(voice["vocalModeParams"]["Joyfu"],json!(50));
+        let soft=&voice["vocalModeParams"]["Soft"];
+        assert_eq!(soft["pitch"].as_f64(),Some(25.0));
+        assert_eq!(soft["timbre"].as_f64(),Some(80.0));
+        assert_eq!(soft["pronunciation"].as_f64(),Some(35.0));
+        assert_eq!(soft["extension"],json!("preserve"));
+        assert_eq!(voice["paramTension"],json!(0.2));
+        assert_eq!(voice["vocalModePreset"],json!("My Soft"));
+        let before=extra.clone();
+        assert!(VoiceSettings::apply_vocal_mode_preset(&mut extra,"Bad",&modes,&["Other".into()],[true;3]).is_err());
+        assert_eq!(extra,before);
+    }
+}
