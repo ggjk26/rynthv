@@ -2,6 +2,9 @@ mod dictionary;
 pub(in crate::synthesis) mod english;
 mod japanese;
 mod mandarin;
+mod european_onset;
+#[path="korean/phonology.rs"]
+mod korean_phonology;
 
 use crate::{
     model::{Language, PronunciationDictionary},
@@ -119,13 +122,19 @@ impl LyricFrontend {
         }
         // Han characters are shared with Japanese and Cantonese. Keep the
         // inherited reading if it works, including valid rōmaji or pinyin.
-        let candidate = if lyric.chars().any(mandarin::is_han) {
+        let candidate = if lyric.chars().any(|ch| matches!(ch as u32,0xac00..=0xd7a3|0x1100..=0x11ff)) {
+            Language::Korean
+        } else if lyric.chars().any(mandarin::is_han) {
             Language::Mandarin
         } else if lyric.is_ascii() && lyric.bytes().any(|ch| ch.is_ascii_alphabetic()) {
             Language::English
         } else {
             return Ok(language);
         };
+        // Do not silently reinterpret a missing European word/dictionary
+        // as English. Explicit language selection and local vocabulary win.
+        if matches!(language,Language::French|Language::German|Language::Portuguese|Language::Italian)
+            && candidate==Language::English{return Ok(language);}
         if language != candidate
             && self.dictionaries.contains_key(&candidate)
             && self.resolve(language, lyric).is_err()
