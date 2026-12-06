@@ -101,6 +101,33 @@ impl<'a> VocoderStage<'a> {
         })
     }
 
+    /// Strict structural compatibility for an explicitly selected alternate
+    /// vocoder. This is not a guarantee of acoustic training-distribution match.
+    pub(crate) fn validate_override(original:&'a PreparedTree,replacement:&'a PreparedTree)->Result<()>{
+        let old=Self::prepare(original)?;
+        let new=Self::prepare(replacement)?;
+        let old_root=original.node(original.root_index())?;
+        let new_root=replacement.node(replacement.root_index())?;
+        let old_condition=original.node(old.modules.conditions)?;
+        let new_condition=replacement.node(new.modules.conditions)?;
+        if old_root.type_id!=new_root.type_id
+            || old.config.bands!=new.config.bands
+            || old.positional.is_some()!=new.positional.is_some()
+            || old.condition.sample_rate!=new.condition.sample_rate
+            || old.condition.frame_seconds.to_bits()!=new.condition.frame_seconds.to_bits()
+            || old.condition.frame_samples!=new.condition.frame_samples
+            || old.condition.force_voiced!=new.condition.force_voiced
+            || old.condition.legacy_minmax!=new.condition.legacy_minmax
+            || old_condition.type_id!=new_condition.type_id
+            || original.payload(old.modules.conditions)?.as_ref()!=replacement.payload(new.modules.conditions)?.as_ref()
+        {
+            return Err(VoiceError::new("External vocoder does not match the original conditioning contract"));
+        }
+        // Validate the DSP/filterbank/parameter stream too, not just the root.
+        new.into_stream()?;
+        Ok(())
+    }
+
     pub fn parameters(
         &self,
         physical: &Sequence,

@@ -96,6 +96,7 @@ impl Runtime {
                     entry.directory.clone(),
                     dictionaries,
                     self.library.settings.voice_resources(),
+                    self.library.settings.vocoder_override(&key).map(std::path::Path::to_path_buf),
                     self.repaint.clone(),
                 )
             })();

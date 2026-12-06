@@ -29,6 +29,7 @@ pub(super) fn run(
     path: PathBuf,
     dictionaries: Option<PathBuf>,
     resources: VoiceResources,
+    vocoder_override: Option<PathBuf>,
     commands: Receiver<Command>,
     events: Events,
     alive: Arc<AtomicBool>,
@@ -45,7 +46,9 @@ pub(super) fn run(
         }
     };
     let started = Instant::now();
-    let loaded = VoiceInventory::load_with_resources(&path, &resources).and_then(|inventory| {
+    let loaded = VoiceInventory::load_with_resources(&path, &resources).and_then(|mut inventory| {
+        loading_checkpoint()?;
+        if let Some(path)=vocoder_override.as_deref(){inventory.apply_vocoder_override(path)?;}
         loading_checkpoint()?;
         let prepared = inventory.prepare()?;
         prepared.ensure_renderable()?;

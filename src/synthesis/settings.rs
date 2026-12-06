@@ -15,6 +15,14 @@ pub struct VoiceSelection {
     pub revision: u32,
 }
 
+/// Explicit per-revision local vocoder override; never shared automatically.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceVocoderOverride {
+    pub voice:VoiceSelection,
+    pub path:PathBuf,
+}
+
 /// Distinct installation roots. SV1 and SV2 must not be inferred from the
 /// same Synthesizer V installation folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +56,8 @@ pub struct SynthesisSettings {
     pub flat_timing_model: Option<PathBuf>,
     pub dictionaries: Option<PathBuf>,
     pub selected_voice: Option<VoiceSelection>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub vocoder_overrides:Vec<VoiceVocoderOverride>,
     /// Older and third-party RynthV builds stored voicebank locations under
     /// "roots" rather than the dedicated database fields. Keep the original
     /// JSON so updating another preference never discards those locations.
@@ -56,6 +66,14 @@ pub struct SynthesisSettings {
 }
 
 impl SynthesisSettings {
+    pub fn vocoder_override(&self,voice:&VoiceSelection)->Option<&Path>{
+        self.vocoder_overrides.iter().find(|entry|&entry.voice==voice).map(|entry|entry.path.as_path())
+    }
+    pub(crate) fn set_vocoder_override(&mut self,voice:VoiceSelection,path:Option<PathBuf>){
+        self.vocoder_overrides.retain(|entry|entry.voice!=voice);
+        if let Some(path)=path{self.vocoder_overrides.push(VoiceVocoderOverride{voice,path});}
+    }
+
     pub fn voice_resources(&self) -> VoiceResources {
         VoiceResources {
             sv2_duration: self.sv2_duration_model.clone(),
@@ -337,5 +355,22 @@ mod legacy_root_tests {
         assert!(serde_json::from_value::<SynthesisSettings>(
             json!({"unrelated_unknown_field": true})
         ).is_err());
+    }
+}
+
+#[cfg(test)]
+mod vocoder_override_tests{
+    use super::*;
+    #[test]
+    fn override_is_revision_scoped_and_roundtrips(){
+        let mut settings:SynthesisSettings=serde_json::from_str("{}").unwrap();
+        let a=VoiceSelection{database_id:"voice".into(),revision:106};
+        let b=VoiceSelection{database_id:"voice".into(),revision:107};
+        settings.set_vocoder_override(a.clone(),Some("test.dnni".into()));
+        assert!(settings.vocoder_override(&b).is_none());
+        let mut settings:SynthesisSettings=serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(settings.vocoder_override(&a),Some(Path::new("test.dnni")));
+        settings.set_vocoder_override(a.clone(),None);
+        assert!(settings.vocoder_override(&a).is_none());
     }
 }

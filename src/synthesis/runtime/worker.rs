@@ -98,6 +98,7 @@ impl Worker {
         path: PathBuf,
         dictionaries: Option<PathBuf>,
         resources: VoiceResources,
+        vocoder_override: Option<PathBuf>,
         repaint: eframe::egui::Context,
     ) -> Result<Self, String> {
         let (tx, commands) = mpsc::channel();
@@ -114,6 +115,7 @@ impl Worker {
                     path,
                     dictionaries,
                     resources,
+                    vocoder_override,
                     commands,
                     Events::new(events, repaint),
                     running,

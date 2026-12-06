@@ -30,6 +30,8 @@ pub struct VoiceInventory {
     pub directory: PathBuf,
     pub display_name: String,
     pub content_hash: String,
+    /// The original file inventory is retained; this reports the active replacement.
+    pub vocoder_override: Option<VocoderOverrideInfo>,
     pub resource_count: usize,
     pub graph_count: usize,
     pub tensor_count: usize,
@@ -41,6 +43,12 @@ pub struct VoiceInventory {
     flat_profile: Option<Arc<FlatRenderProfile>>,
     #[serde(skip)]
     preparation: OnceLock<Result<Arc<PreparedVoice>>>,
+}
+
+#[derive(Serialize)]
+pub struct VocoderOverrideInfo{
+    pub path:PathBuf,
+    pub sha256:String,
 }
 
 /// Each arena stays with its archive: a ResourceId is container-local.
@@ -191,6 +199,39 @@ impl VoiceInventory {
         Ok(modes)
     }
 
+    /// Load a user-selected standalone DNNI vocoder. The exact bytes
+    /// used for execution also enter the owner cache identity. Never modify
+    /// the source voicebank, and never fall back silently to its old vocoder.
+    pub fn apply_vocoder_override(&mut self,path:&Path)->Result<()>{
+        use std::io::Read;
+        if self.vocoder_override.is_some(){
+            return Err(VoiceError::new("A vocoder override has already been applied to this inventory"));
+        }
+        if !path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("dnni")){
+            return Err(VoiceError::new("请选择独立的 .dnni 声码器模型"));
+        }
+        let file=fs::File::open(path)?;
+        let length=file.metadata()?.len();
+        const MAX:u64=512*1024*1024;
+        if length<28||length>MAX{return Err(VoiceError::new("Invalid standalone vocoder file size"));}
+        let mut bytes=Vec::new();
+        bytes.try_reserve_exact(length as usize).map_err(|_|VoiceError::new("Cannot allocate vocoder file buffer"))?;
+        file.take(MAX+1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64!=length{return Err(VoiceError::new("Vocoder file length changed while reading"));}
+        let digest=Sha256::digest(&bytes);
+        let tree=Arc::new(prepare_vocoder_source(path,bytes)?);
+        let original=self.prepare()?;
+        let replacement=original.with_vocoder(tree,path.file_name().unwrap_or_default().to_string_lossy().into_owned())?;
+        let mut identity=Sha256::new();
+        identity.update(b"RynthV explicit vocoder override\0");
+        identity.update(self.content_hash.as_bytes());
+        identity.update(&digest);
+        self.content_hash=super::hex(&identity.finalize());
+        self.preparation=OnceLock::from(Ok(Arc::new(replacement)));
+        self.vocoder_override=Some(VocoderOverrideInfo{path:path.to_owned(),sha256:super::hex(&digest)});
+        Ok(())
+    }
+
     pub fn preparation(&self) -> Option<&Arc<PreparedVoice>> {
         self.preparation.get()?.as_ref().ok()
     }
@@ -250,6 +291,7 @@ impl VoiceInventory {
             configuration: None,
             display_name: String::new(),
             content_hash: String::new(),
+            vocoder_override:None,
             resource_count: 0,
             graph_count: 0,
             tensor_count: 0,
@@ -354,5 +396,66 @@ impl VoiceInventory {
         } else {
             nofs::load(path)
         }
+    }
+}
+
+
+/// Existing archive verification is reused unchanged for v3. A separate
+/// standalone resource must own exactly one vocoder graph, not a voice bank.
+fn prepare_vocoder_source(path:&Path,bytes:Vec<u8>)->Result<PreparedTree>{
+    if super::u32_at(&bytes,0)?!=0x7fca00ff{
+        return Err(VoiceError::new("Invalid standalone DNNI signature"));
+    }
+    match super::u32_at(&bytes,4)?{
+        1|2=>{
+            if embedded::root_type(&bytes)?!=super::embedded::types::VOCODER_TYPE_ID{
+                return Err(VoiceError::new("Standalone inline DNNI is not a vocoder"));
+            }
+            PreparedTree::prepare_embedded(&bytes)
+        }
+        3=>{
+            let archive=Arc::new(Archive::from_bytes(bytes.into(),&FormatContext::dnni_v3())?);
+            archive.verify_all()?;
+            if archive.index(CONFIGURATION_ID).is_some(){
+                return Err(VoiceError::new("Standalone vocoder must not contain a voice configuration"));
+            }
+            let (file,mut trees)=inspect::file(path,&archive)?;
+            if file.graphs.len()!=1||file.graphs[0].role!="vocoder"{
+                return Err(VoiceError::new("DNNI must contain exactly one registered vocoder graph"));
+            }
+            match trees.pop(){
+                Some(LoadedTree::Indexed(tree))=>PreparedTree::prepare(archive,&tree),
+                _=>Err(VoiceError::new("Unsupported standalone DNNI v3 vocoder layout")),
+            }
+        }
+        _=>Err(VoiceError::new("Unsupported standalone vocoder DNNI version")),
+    }
+}
+
+#[cfg(test)]
+mod vocoder_source_tests{
+    use super::*;
+    #[test]
+    fn invalid_sources_do_not_enter_model_execution(){
+        let path=Path::new("invalid.dnni");
+        assert!(prepare_vocoder_source(path,vec![]).is_err());
+        assert!(prepare_vocoder_source(path,vec![0;64]).is_err());
+        for version in [1u32,2,3,4]{
+            let mut bytes=0x7fca00ffu32.to_le_bytes().to_vec();
+            bytes.extend(version.to_le_bytes());bytes.resize(64,0);
+            assert!(prepare_vocoder_source(path,bytes).is_err());
+        }
+    }
+    #[test]
+    fn rejected_override_keeps_identity_and_preparation_unchanged(){
+        let mut inventory=VoiceInventory{
+            database_id:"synthetic".into(),directory:PathBuf::new(),display_name:"synthetic".into(),
+            content_hash:"before".into(),vocoder_override:None,resource_count:0,graph_count:0,tensor_count:0,
+            files:vec![],configuration:None,_models:vec![],flat_profile:None,preparation:OnceLock::new(),
+        };
+        assert!(inventory.apply_vocoder_override(Path::new("not_a_vocoder.txt")).is_err());
+        assert_eq!(inventory.identity(),"before");
+        assert!(inventory.vocoder_override.is_none());
+        assert!(inventory.preparation.get().is_none());
     }
 }

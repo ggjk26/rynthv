@@ -381,6 +381,35 @@ impl Runtime {
         Ok(())
     }
 
+    /// Select an alternate vocoder for exactly one installed voice revision.
+    /// Full graph validation occurs on the synthesis worker, never the UI thread.
+    pub fn set_voice_vocoder(&mut self,voice:VoiceSelection,path:Option<PathBuf>)->Result<(),String>{
+        if self.library.invalid_settings(){return Err("无法保存声库配置".into());}
+        if let Some(path)=path.as_ref(){
+            let entry=self.library.entry(&voice).ok_or("声库不在当前目录中")?;
+            if !entry.availability.is_loadable(){return Err("当前声库不可用".into());}
+            if !path.is_file()||!path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("dnni")){
+                return Err("请选择存在的独立 .dnni 声码器文件".into());
+            }
+            let mut header=[0u8;8];
+            std::fs::File::open(path).and_then(|mut file|file.read_exact(&mut header))
+                .map_err(|error|format!("无法读取声码器文件头：{error}"))?;
+            if header[..4]!=[0xff,0,0xca,0x7f]||!matches!(u32::from_le_bytes(header[4..].try_into().unwrap()),1|2|3){
+                return Err("外部声码器需要独立 DNNI v1/v2/v3".into());
+            }
+        }
+        let path=path.map(std::fs::canonicalize).transpose().map_err(|e|e.to_string())?;
+        let mut settings=self.library.settings.clone();
+        settings.set_vocoder_override(voice,path);
+        if !self.library.update(settings){
+            return Err(self.library.settings_error().unwrap_or("无法保存声码器设置").to_owned());
+        }
+        // Clearing workers and live sources also invalidates cached PCM and
+        // reloads model identity. All tracks using this revision see one source.
+        self.rescan_voices();
+        Ok(())
+    }
+
     pub fn dictionaries(&self) -> Option<&Path> {
         self.library.settings.dictionaries.as_deref()
     }

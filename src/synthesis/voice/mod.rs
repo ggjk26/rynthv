@@ -35,7 +35,7 @@ pub use catalog::{VoiceAvailability, VoiceCatalog, VoiceCatalogEntry};
 pub use duration_frontend::{DURATION_ROOT_TYPE_ID, DurationConfiguration};
 pub use family::VoiceFamily;
 pub(crate) use flat::render::FlatRenderProfile;
-pub use inventory::{VoiceInventory, VoiceResources};
+pub use inventory::{VoiceInventory, VoiceResources, VocoderOverrideInfo};
 pub(crate) use phones::verify_flat_mapping;
 pub use phones::{PHONE_SET_TYPE_ID, PhoneLookup, PhoneSet, ResolvedPhone, resolve_explicit};
 pub use phonetic::{PHONETIC_MAP_TYPE_ID, PhoneticMap};
