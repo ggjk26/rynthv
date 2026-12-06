@@ -394,8 +394,8 @@ impl Runtime {
             let mut header=[0u8;8];
             std::fs::File::open(path).and_then(|mut file|file.read_exact(&mut header))
                 .map_err(|error|format!("无法读取声码器文件头：{error}"))?;
-            if header[..4]!=[0xff,0,0xca,0x7f]||!matches!(u32::from_le_bytes(header[4..].try_into().unwrap()),1|2){
-                return Err("目前外部声码器只接受独立 DNNI v1/v2".into());
+            if header[..4]!=[0xff,0,0xca,0x7f]||!matches!(u32::from_le_bytes(header[4..].try_into().unwrap()),1|2|3){
+                return Err("外部声码器需要独立 DNNI v1/v2/v3".into());
             }
         }
         let path=path.map(std::fs::canonicalize).transpose().map_err(|e|e.to_string())?;
