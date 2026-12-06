@@ -56,6 +56,10 @@ impl UiLanguage {
             Language::Spanish => self.text("西班牙语", "Spanish", "スペイン語"),
             Language::Cantonese => self.text("汉语广东话", "Cantonese Chinese", "広東語"),
             Language::Korean => self.text("韩语", "Korean", "韓国語"),
+            Language::French => self.text("法语", "French", "フランス語"),
+            Language::German => self.text("德语", "German", "ドイツ語"),
+            Language::Portuguese => self.text("葡萄牙语", "Portuguese", "ポルトガル語"),
+            Language::Italian => self.text("意大利语", "Italian", "イタリア語"),
         }
     }
 
