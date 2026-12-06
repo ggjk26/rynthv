@@ -43,6 +43,7 @@ pub struct LegacyTimbreConditions<'a> {
 
 pub struct LegacyTimbreNetwork<'a> {
     tree: &'a PreparedTree,
+    speaker:Option<usize>,
     children: [usize; 16],
     prior: [usize; 3],
     sampler: [usize; 7],
@@ -56,7 +57,8 @@ pub struct LegacyTimbreNetwork<'a> {
 }
 
 impl<'a> LegacyTimbreNetwork<'a> {
-    pub fn prepare(tree: &'a PreparedTree) -> Result<Self> {
+    pub fn prepare(tree: &'a PreparedTree) -> Result<Self> {Self::prepare_member(tree,None)}
+    pub fn prepare_member(tree:&'a PreparedTree,speaker:Option<usize>)->Result<Self>{
         let root = tree.node(tree.root_index())?;
         if root.type_id != LEGACY_TIMBRE_ROOT_TYPE_ID {
             return Err(VoiceError::new("Expected SV2 acoustic_a root"));
@@ -98,17 +100,17 @@ impl<'a> LegacyTimbreNetwork<'a> {
             return Err(VoiceError::new("Acoustic A needs a 71-channel output normalizer"));
         }
         let feature_network = FeatureNetwork::prepare(tree, children[7])?;
-        let styles = TimbreStyles::prepare(tree, children[1])?;
+        let styles = TimbreStyles::prepare(tree,crate::synthesis::voice::speakers::style(tree,children[1],speaker)?)?;
         let config = feature_network.configuration();
-        let identity = tree.tensor(children[4])?.vector()
-            .ok_or_else(|| VoiceError::new("Acoustic A identity is not a vector"))?;
+        let identity=crate::synthesis::voice::speakers::vector(tree,children[4],speaker)?;
+        crate::synthesis::voice::speakers::vector(tree,children[5],speaker)?;
         if config.style_channels != identity.len() || config.style_channels == 0
             || config.condition_channels != styles.neutral.len()
             || config.condition_channels == 0 {
             return Err(VoiceError::new("Acoustic A identity or timbre conditioning width mismatch"));
         }
         NoteFrontend::prepare(tree, children[0])?;
-        Ok(Self { tree, children, prior, sampler, first_noise_width, second_noise_width,
+        Ok(Self { tree, speaker, children, prior, sampler, first_noise_width, second_noise_width,
             pitch_width, embedding_width, embedding_scale, feature_network, styles })
     }
 
@@ -124,8 +126,7 @@ impl<'a> LegacyTimbreNetwork<'a> {
         self.tree.range_normalizer(frontend.normalizer_node)?
             .normalize(&encoded.values,&mut normalized,true)
             .map_err(|e| VoiceError::new(e.to_string()))?;
-        let identity = self.tree.tensor(self.children[4])?.vector()
-            .ok_or_else(|| VoiceError::new("Acoustic A identity is not a vector"))?;
+        let identity=crate::synthesis::voice::speakers::vector(self.tree,self.children[4],self.speaker)?;
         Ok((encoded, normalized, identity.repeat(notes.len())))
     }
 
@@ -243,8 +244,7 @@ impl<'a> LegacyTimbreNetwork<'a> {
         let first = conditioned(s[2],input.first_noise,&first_condition)?;
         let first_latent = execute(s[3],&first)?;
         let metadata = execute(s[4],&first)?;
-        let speaker = self.tree.tensor(c[5])?.vector()
-            .ok_or_else(|| VoiceError::new("Acoustic A speaker condition is not a vector"))?;
+        let speaker=crate::synthesis::voice::speakers::vector(self.tree,c[5],self.speaker)?;
         let speaker = Sequence::new(frames,speaker.len(),speaker.repeat(frames))?;
         let prior = Sequence::concat_channels(&[&first_latent,&metadata,input.controls,&speaker,input.pronunciation])?;
         let refined = conditioned(p[2],&prior,&prior)?;
