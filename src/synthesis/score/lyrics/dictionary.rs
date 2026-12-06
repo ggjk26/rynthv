@@ -180,13 +180,23 @@ impl Dictionary {
 
     pub(super) fn load(directory: &Path, language: Language) -> Result<Self> {
         let name = format!("{}-dict.txt", language.phone_set());
-        let phones = PhoneTable::load(&directory.join(name), false)?;
+        let path=directory.join(&name);
+        // The reference names the Brazilian Portuguese legacy dictionary
+        // separately. Do not substitute system-alphabet files for X-SAMPA.
+        let path=if language==Language::Portuguese && !path.exists(){
+            directory.join("portuguese-brazil-xsampa-dict.txt")
+        }else{path};
+        let phones = PhoneTable::load(&path, false)?;
         let words = if language == Language::Cantonese {
             WordReadings::load(&directory.join("cedict-canto.txt"))?
         } else {
             WordReadings::default()
         };
-        let nuclei = read(&directory.join(format!("{}-phones.txt", language.phone_set())))?
+        let classes_path=directory.join(format!("{}-phones.txt",language.phone_set()));
+        let classes_path=if language==Language::Portuguese && !classes_path.exists(){
+            directory.join("portuguese-brazil-xsampa-phones.txt")
+        }else{classes_path};
+        let nuclei = read(&classes_path)?
             .lines()
             .filter_map(|line| {
                 let mut fields = line.split_whitespace();
@@ -242,9 +252,21 @@ impl Dictionary {
                     token.trim_end_matches(['1', '2', '3', '4', '5', '6']),
                 )?])
             }
-            // Korean dictionary entries are romanized syllables. The installed
-            // korean-dict.txt contains placeholder readings, not usable G2P.
-            Language::Korean => Ok(vec![self.phones.get(&token)?]),
+            Language::Korean => {
+                if token.is_ascii(){
+                    if self.phones.contains(&token){Ok(vec![self.phones.get(&token)?])}
+                    else{self.phones.segment(&token)}
+                }else{
+                    let parts=super::korean_phonology::syllables(&token).ok_or_else(||unknown(&token))?;
+                    super::korean_phonology::rewrite(parts).into_iter()
+                        .map(|part|self.phones.get(&part)).collect()
+                }
+            }
+            Language::French|Language::German|Language::Portuguese|Language::Italian=>{
+                let phones=self.phones.get(&token)?;
+                let positions=phones.iter().enumerate().filter_map(|(i,p)|self.nuclei.contains(p).then_some(i)).collect::<Vec<_>>();
+                Ok(super::european_onset::split(phones,&positions,self.language))
+            }
             Language::Spanish => {
                 let phones = self.phones.segment(&token)?.into_iter().flatten().collect();
                 Ok(split_nuclei(phones, &self.nuclei))
