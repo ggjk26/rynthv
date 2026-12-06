@@ -271,10 +271,20 @@ pub(crate) fn postprocess_typed(
         let total_frames = seconds / step;
         let mut weights = scalars.to_vec();
         softmax::execute(&mut weights).map_err(|error| VoiceError::new(error.to_string()))?;
+        // The whole chain conditions the model, but added tie time should
+        // not stretch the initial or final consonant in proportion to its
+        // length. Allocate that time to the original syllable nucleus.
+        let sustained=linked_nucleus(tree,record)?;
+        let extra=if sustained.is_some(){
+            rounded_frames(record.linked_durations_seconds.iter().sum::<f64>()/step)
+                .clamp(0.0,rounded_frames(total_frames))
+        }else{0.0};
+        let base=rounded_frames(total_frames)-extra;
         let mut accumulated = 0.0;
         let mut previous = 0_usize;
         for (phone_index, weight) in weights.iter().enumerate() {
-            accumulated += rounded_frames(total_frames) * f64::from(*weight);
+            accumulated += base * f64::from(*weight)
+                + if sustained==Some(phone_index){extra}else{0.0};
             let end = if phone_index + 1 == weights.len() {
                 rounded_frames(total_frames)
             } else {
@@ -301,4 +311,52 @@ pub(super) fn rounded_frames(value: f64) -> f64 {
     // Add a sign-matched bias and truncate; replacing this with round()
     // would change the tie rule.
     (value + f64::from_bits(0x3fdf_ffff_ffff_ffff).copysign(value)).trunc()
+}
+
+
+/// The onset of the next syllable may have been moved into this record.
+/// It must not become the sustained phone: prefer the last nucleus belonging
+/// to the lexical owner, or its final consonant for a consonant-only lyric.
+pub(crate) fn linked_nucleus(tree:&PreparedTree,record:&DurationRecord)->Result<Option<usize>>{
+    if record.linked_durations_seconds.is_empty(){return Ok(None);}
+    let owner=record.phones.first().and_then(|p|p.source).map(|p|p.note_id);
+    let mut vowel=None;
+    let mut consonant=None;
+    for (index,phone) in record.phones.iter().enumerate(){
+        if phone.source.map(|p|p.note_id)!=owner{continue;}
+        let resolved=tree.resolve_phone(&phone.language,&phone.token)?;
+        if resolved.used_silence_fallback||matches!(phone.token.as_str(),"sil"|"pau"|"br")
+            ||matches!(resolved.source_class,Some("silence"|"breath")){
+            vowel=None;consonant=None;
+        }else if matches!(resolved.source_class,Some("vowel"|"diphthong")){
+            vowel=Some(index);
+        }else{
+            consonant=Some(index);
+        }
+    }
+    Ok(vowel.or(consonant))
+}
+
+#[cfg(test)]
+mod linked_tests{
+    use super::*;
+    #[test]
+    fn linked_nucleus_excludes_next_note_onset(){
+        let tree=crate::synthesis::voice::test_sustain_phone_tree().unwrap();
+        let phone=|token:&str,note_id,phone_index|ExplicitPhone{
+            language:"japanese".into(),token:token.into(),duration_seconds:None,
+            source:Some(crate::model::SourcePhone{note_id,phone_index}),
+            attributes:Default::default(),source_note_onset_seconds:None,
+        };
+        let mut record=DurationRecord{
+            phones:vec![phone("k",1,0),phone("a",1,1),phone("m",1,2),phone("k",2,0)],
+            note:DurationNote{sample_rate:48000,hop_samples:240.0,duration_seconds:0.25,pitch:60.0},
+            linked_durations_seconds:vec![0.5,0.25],parts:1,part_index:0,pitch_offset:0.0,
+        };
+        assert_eq!(linked_nucleus(&tree,&record).unwrap(),Some(1));
+        record.phones.remove(1);
+        assert_eq!(linked_nucleus(&tree,&record).unwrap(),Some(1));
+        record.linked_durations_seconds.clear();
+        assert_eq!(linked_nucleus(&tree,&record).unwrap(),None);
+    }
 }
