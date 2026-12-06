@@ -30,7 +30,7 @@ impl Catalog{
         if bytes.len() as u64>MAX_BYTES{return Err(VoiceError::new("Phoneme catalogue exceeds 4 MiB"));}
         Self::parse(std::str::from_utf8(&bytes).map_err(|_|VoiceError::new("Invalid UTF-8 phoneme catalogue"))?)
     }
-    fn parse(source:&str)->Result<Self>{
+    pub(super) fn parse(source:&str)->Result<Self>{
         let mut lines=source.trim_start_matches('\u{feff}').lines();
         let columns=match lines.next(){
             Some("Language\tPhoneme (System)\tPhoneme (XSAMPA)\tSys. Category\tExample")=>5,
