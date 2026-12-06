@@ -584,6 +584,42 @@ mod sustain_tests {
     }
 
     #[test]
+    fn sustain_chains_preserve_rap_and_accent_boundaries() {
+        let tree = crate::synthesis::voice::test_sustain_phone_tree().unwrap();
+        let frontend = LyricFrontend::new(None, "japanese", &["japanese".into()]).unwrap();
+        let mut project = Project::default();
+        for (index, lyric) in [".a", "-", "-", "-", "-", "-"].into_iter().enumerate() {
+            let mut note = Note::new(index as i64 * QUARTER, QUARTER, 60 + index as i32);
+            note.lyrics = lyric.into();
+            project.tracks[0].main_group.notes.push(note);
+        }
+        let mut planner = Planner::default();
+        let plan = planner.update(&project, 1, |_| None);
+        let input = &plan.requests.values().next().unwrap().input;
+        for family in [VoiceFamily::Sv2Compatible, VoiceFamily::Sv2] {
+            let mut score = ExplicitScore::from_owner(input, &frontend, &tree, family).unwrap();
+            let ids: Vec<_> = score.notes.iter().map(|note| note.source_note_id).collect();
+            score.notes[1].performance.mode = crate::model::NoteMode::Rap;
+            score.notes[2].performance.mode = crate::model::NoteMode::Rap;
+            score.notes[4].tag = Some("2".into());
+            score.notes[5].tag = Some("2".into());
+            let prepared = score.prepare(&tree, family).unwrap();
+            let rows: Vec<_> = ids.iter().map(|id| {
+                prepared.source_note_ids.iter().position(|source| source == id).unwrap()
+            }).collect();
+            for &row in &rows[..5] {
+                assert!(!prepared.records[row].phones.is_empty());
+            }
+            for &row in &rows[..4] {
+                assert!(prepared.records[row].linked_durations_seconds.is_empty());
+            }
+            assert_eq!(prepared.records[rows[4]].linked_durations_seconds.len(), 1);
+            assert!(prepared.records[rows[5]].phones.is_empty());
+            assert_eq!(prepared.notes[rows[5]].pitch, 65.0);
+        }
+    }
+
+    #[test]
     fn sustain_retake_boundary_is_preserved(){
         let tree=crate::synthesis::voice::test_sustain_phone_tree().unwrap();
         let frontend=LyricFrontend::new(None,"japanese",&["japanese".into()]).unwrap();
