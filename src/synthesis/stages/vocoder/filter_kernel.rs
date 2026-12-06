@@ -228,11 +228,26 @@ impl DynamicFilter {
                 .any(|(&sample, &weight)| sample != 0.0 && weight != 0.0));
         if active && (!self.reference || has_parameters) {
             let parameters = &self.last_parameters;
+            // Packed FFT separation loses precision when one real input is
+            // much quieter than the other. Keep the fast path for comparable
+            // scales and use independent transforms for imbalanced windows.
+            let excitation_peak = self.excitation.iter().take(self.window_frames)
+                .zip(self.window.chunks_exact(self.frame_samples))
+                .flat_map(|(frame, window)| frame.iter().zip(window)
+                    .map(|(&sample, &weight)| (sample * weight).abs()))
+                .fold(0.0_f32, f32::max);
+            let cepstrum_peak = parameters.iter().enumerate().map(|(i, &coefficient)| {
+                let order = i.min(parameters.len() - i);
+                coefficient.abs() * (10.0 / (order + 1) as f32)
+            }).fold(0.0_f32, f32::max);
+            let separate_fft = self.reference || separate_spectral_inputs(excitation_peak, cepstrum_peak);
             if !parameters.is_empty() {
                 let half = parameters.len() / 2;
                 for (sample, &coefficient) in parameters[..=half].iter().enumerate() {
                     if self.reference {
                         self.spectrum[sample][0] = coefficient * (10.0 / (sample + 1) as f32);
+                    } else if separate_fft {
+                        self.spectrum[sample][0] = coefficient * 10.0 / (sample + 1) as f32;
                     } else {
                         self.spectrum[sample][1] = coefficient * 10.0 / (sample + 1) as f32;
                     }
@@ -241,6 +256,8 @@ impl DynamicFilter {
                     let index = self.fft_size - half + 1 + sample;
                     if self.reference {
                         self.spectrum[index][0] = coefficient * (10.0 / (half - sample) as f32);
+                    } else if separate_fft {
+                        self.spectrum[index][0] = coefficient * 10.0 / (half - sample) as f32;
                     } else {
                         self.spectrum[index][1] = coefficient * 10.0 / (half - sample) as f32;
                     }
@@ -249,7 +266,7 @@ impl DynamicFilter {
             // A separate real cepstrum transform avoids cross-talk from
             // the packed FFT when the excitation is small relative to the
             // filter coefficients, as in the independent reference.
-            if self.reference {
+            if separate_fft {
                 fft(&mut self.spectrum, &self.roots, false);
                 for (response, &[real, imag]) in self.response.iter_mut().zip(&self.spectrum) {
                     let (sin, cos) = imag.sin_cos();
@@ -271,7 +288,7 @@ impl DynamicFilter {
             // Split by conjugate symmetry while the negative frequencies still
             // contain the original packed spectrum.
             for bin in 0..=nyquist {
-                if self.reference { break; }
+                if separate_fft { break; }
                 let [real, imag] = self.spectrum[bin];
                 let [mirror_real, mirror_imag] = self.spectrum[(self.fft_size - bin) & wrap];
                 self.spectrum[bin] = [
@@ -328,10 +345,53 @@ impl DynamicFilter {
     }
 }
 
+/// Select by individual analysis window, independently of batch boundaries.
+fn separate_spectral_inputs(excitation_peak: f32, cepstrum_peak: f32) -> bool {
+    let largest = excitation_peak.max(cepstrum_peak);
+    let smallest = excitation_peak.min(cepstrum_peak);
+    largest > 0.0 && smallest < largest / 256.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::synthesis::stages::vocoder::VoiceControl;
+
+    #[test]
+    fn highly_imbalanced_fft_inputs_use_separate_transforms() {
+        assert!(separate_spectral_inputs(1e-9, 0.5));
+        assert!(separate_spectral_inputs(0.5, 1e-9));
+        assert!(separate_spectral_inputs(0.5, 0.0));
+        assert!(!separate_spectral_inputs(0.1, 0.2));
+    }
+
+    #[test]
+    fn quiet_spectral_tail_preserves_gain_and_stream_alignment() {
+        let hop = 240;
+        let frames = 8;
+        let params = Sequence::from_values(2, [2.0_f32.ln() / 10.0, 0.0].repeat(frames)).unwrap();
+        let source = Sequence::from_values(hop, vec![1e-9; frames * hop]).unwrap();
+        let controls = vec![SpectralControl {
+            voice: VoiceControl::default(), f0_hz: 220.0, shape: 1.0,
+        }; frames];
+        let mut whole = DynamicFilter::new(hop, hop * 2, 1024, 48_000, Component::Primary).unwrap();
+        let expected = whole.process(&params, &source, &controls, true).unwrap();
+        assert_eq!(expected.frames, frames);
+        for &value in &expected.values {
+            assert!((value - 2e-9).abs() < 2e-13, "{value}");
+        }
+        let mut split = DynamicFilter::new(hop, hop * 2, 1024, 48_000, Component::Primary).unwrap();
+        let mut actual = Vec::new();
+        for i in 0..frames {
+            actual.extend(split.process(
+                &params.slice_frames(i..i+1).unwrap(), &source.slice_frames(i..i+1).unwrap(),
+                &controls[i..i+1], false,
+            ).unwrap().values);
+        }
+        actual.extend(split.process(&Sequence::zeros(0, 2).unwrap(),
+            &Sequence::zeros(0, hop).unwrap(), &[], true).unwrap().values);
+        assert_eq!(actual, expected.values);
+    }
 
     #[test]
     fn silent_windows_are_exactly_silent_and_do_not_drop_frames() {
