@@ -112,7 +112,11 @@ impl Pulse {
         let sin_te = f64::from(angle).sin() as f32;
         let cos_te = f64::from(angle).cos() as f32;
         let delta = te - period;
-        let epsilon = epsilon(ta, delta)?;
+        let epsilon = if crate::synthesis::execution::reference_dsp() {
+            epsilon(ta, delta)?
+        } else {
+            stable_epsilon(ta, delta)?
+        };
         let decay = f64::from(epsilon * delta).exp() as f32;
         let integral = delta * decay / (ta * epsilon) + (1.0 - decay) / (epsilon * epsilon * ta);
         let a = integral * sin_te;
@@ -178,8 +182,42 @@ impl Pulse {
         let returning = return_scale.mul(return_shape);
         let real = open.0 + returning.0;
         let imaginary = open.1 + returning.1;
-        (real * real + imaginary * imaginary).sqrt()
+        if crate::synthesis::execution::reference_dsp() {
+            (real * real + imaginary * imaginary).sqrt()
+        } else {
+            real.hypot(imaginary)
+        }
     }
+}
+
+/// Solve the nonzero LF return-phase root using x = epsilon * Ta.
+/// The physical equation is x = 1 - exp(-x * (T - Te) / Ta).
+/// Solving in dimensionless coordinates avoids a pitch-dependent tolerance
+/// and excludes the trivial zero solution. Keep the reference solver intact.
+fn stable_epsilon(ta: f32, delta: f32) -> Result<f32> {
+    let ta = f64::from(ta);
+    let ratio = -f64::from(delta) / ta;
+    if !ta.is_finite() || ta <= 0.0 || !ratio.is_finite() || ratio <= 1.0 {
+        return Err(VoiceError::new("Invalid LF return-phase interval"));
+    }
+    // Dividing by x removes the zero root. exp_m1 preserves precision
+    // for a very short return interval or a root close to zero.
+    let residual = |x: f64| -(-ratio * x).exp_m1() / x - 1.0;
+    let mut low = 0.0_f64;
+    let mut high = 1.0_f64;
+    for _ in 0..64 {
+        let mid = (low + high) * 0.5;
+        if residual(mid) > 0.0 {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let result = ((low + high) * 0.5 / ta) as f32;
+    if !result.is_finite() || result <= 0.0 {
+        return Err(VoiceError::new("Invalid LF return-phase root"));
+    }
+    Ok(result)
 }
 
 fn epsilon(ta: f32, delta: f32) -> Result<f32> {
@@ -267,11 +305,19 @@ impl Complex {
     }
 
     fn div(self, other: Self) -> Self {
-        let norm = other.0 * other.0 + other.1 * other.1;
-        Self(
-            (self.0 * other.0 + self.1 * other.1) / norm,
-            (self.1 * other.0 - self.0 * other.1) / norm,
-        )
+        if crate::synthesis::execution::reference_dsp() {
+            let norm = other.0 * other.0 + other.1 * other.1;
+            return Self(
+                (self.0 * other.0 + self.1 * other.1) / norm,
+                (self.1 * other.0 - self.0 * other.1) / norm,
+            );
+        }
+        // Widen before squaring; small/large complex denominators can
+        // underflow/overflow even when the final quotient fits in f32.
+        let (a, b, c, d) = (f64::from(self.0), f64::from(self.1),
+            f64::from(other.0), f64::from(other.1));
+        let norm = c * c + d * d;
+        Self(((a * c + b * d) / norm) as f32, ((b * c - a * d) / norm) as f32)
     }
 }
 
@@ -303,4 +349,39 @@ fn fast_sin(angle: f32) -> f32 {
         + f32::from_bits(sign | 0x3e50_86d7))
         * square
         + parabola * 0.784_444_87
+}
+
+
+#[cfg(test)]
+mod stability_tests {
+    use super::*;
+
+    #[test]
+    fn lf_return_root_is_positive_and_invariant_to_period_scaling() {
+        for ratio in [1.0001_f32, 1.01, 1.5, 4.0, 20.0, 1e6] {
+            let mut previous: Option<f64> = None;
+            for ta in [1e-8_f32, 1e-5, 1e-3] {
+                let delta = -ta * ratio;
+                let e = stable_epsilon(ta, delta).unwrap();
+                let x = f64::from(e) * f64::from(ta);
+                let r = -f64::from(delta) / f64::from(ta);
+                assert!(x > 0.0 && x <= 1.000001);
+                assert!((x + (-r * x).exp_m1()).abs() < 1e-6);
+                if let Some(old) = previous {
+                    assert!((x - old).abs() < 1e-6);
+                }
+                previous = Some(x);
+            }
+        }
+        assert!(stable_epsilon(0.001, -0.0005).is_err());
+    }
+
+    #[test]
+    fn complex_division_survives_extreme_denominator_scales() {
+        for value in [1e-25_f32, 1e25] {
+            let result = Complex(value, value).div(Complex(value, -value));
+            assert!((result.0).abs() < 1e-6);
+            assert!((result.1 - 1.0).abs() < 1e-6);
+        }
+    }
 }
