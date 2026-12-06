@@ -345,7 +345,9 @@ pub fn probe() {
     }
 }
 
-pub(super) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
+/// Shared device entry for eligible affine and lowered convolution batches.
+/// The caller owns whole-operator CPU fallback and cancellation checks.
+pub(in crate::synthesis::inference) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
     let cancellation = crate::synthesis::execution::current();
     let cancelled = || cancellation.as_ref().is_some_and(crate::synthesis::execution::Cancellation::is_cancelled);
     if tuning::active().backend == Backend::Cpu || cancelled() {
