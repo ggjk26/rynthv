@@ -68,6 +68,23 @@ impl PreparedVoice {
         model
     }
 
+    /// Build a new immutable voice while sharing every non-vocoder graph.
+    /// The original inventory and source bank remain untouched.
+    pub(super) fn with_vocoder(&self,tree:Arc<PreparedTree>,source_name:String)->Result<Self>{
+        use crate::synthesis::stages::vocoder::VocoderStage;
+        VocoderStage::validate_override(self.model("vocoder")?,&tree)?;
+        let mut files=self.files.iter().filter_map(|file|{
+            let trees=file.trees.iter().filter(|model|model.role!="vocoder")
+                .map(|model|PreparedModel{role:model.role,tree:Arc::clone(&model.tree)})
+                .collect::<Vec<_>>();
+            (!trees.is_empty()).then(||PreparedFile{name:file.name.clone(),trees})
+        }).collect::<Vec<_>>();
+        files.push(PreparedFile{name:source_name,trees:vec![PreparedModel{role:"vocoder",tree}]});
+        let result=Self::new(files,self.family,self.f0_enhancement,self.style_names.clone(),self.flat_profile.clone());
+        result.ensure_renderable()?;
+        Ok(result)
+    }
+
     pub fn summary(&self) -> &PreparationSummary {
         self.summary.get_or_init(|| {
             let stage_preparation_error =
