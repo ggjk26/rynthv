@@ -151,6 +151,20 @@ impl ExplicitScore {
                     note.id
                 )));
             }
+            let detune = note
+                .extensions
+                .get("detune")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or_default();
+            let pitch = note
+                .pitch
+                .checked_add(input.pitch_offset)
+                .filter(|pitch| (0..=127).contains(pitch))
+                .map(|pitch| f64::from(pitch) + detune / 100.0)
+                .filter(|pitch| (0.0..=127.0).contains(pitch))
+                .ok_or_else(|| {
+                    VoiceError::new(format!("Note {} pitch is outside MIDI range", note.id))
+                })? as f32;
             let previous_count = score.notes.len();
             if gap_seconds > 0.0 {
                 // SV1 gaps are flagged rest records (kind 1); SV2 gaps
@@ -160,7 +174,9 @@ impl ExplicitScore {
                     retake_seeds: Default::default(),
                     performance: Default::default(),
                     duration_seconds: gap_seconds,
-                    pitch: previous_pitch,
+                    // Match the SV2 reference frontend: the following note owns
+                    // the rest pitch context. Native DDS retains the prior pitch.
+                    pitch: if family == VoiceFamily::Sv1 { previous_pitch } else { pitch },
                     phones: vec![ScorePhone {
                                 duration_seconds: None,
                         language: language.id().to_owned(),
@@ -176,20 +192,6 @@ impl ExplicitScore {
                     part_index: 0,
                 });
             }
-            let detune = note
-                .extensions
-                .get("detune")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or_default();
-            let pitch = note
-                .pitch
-                .checked_add(input.pitch_offset)
-                .filter(|pitch| (0..=127).contains(pitch))
-                .map(|pitch| f64::from(pitch) + detune / 100.0)
-                .filter(|pitch| (0.0..=127.0).contains(pitch))
-                .ok_or_else(|| {
-                    VoiceError::new(format!("Note {} pitch is outside MIDI range", note.id))
-                })? as f32;
             let extension = crate::model::is_sustain_lyric(&note.lyrics);
             // Imported note boundaries can differ by less than the 5 ms model
             // frame. Keep the gap on the score clock and carry only the phone.
@@ -630,7 +632,7 @@ mod sustain_tests {
             (6, 60, "br", "", "br", 0),
             (7, 60, "-", "", "sil", 0),
             (8, 62, ".e", "", "e", 0),
-            (10, 62, "-", "", "sil", 0),
+            (10, 74, "-", "", "sil", 0),
         ];
         let mut expected = Vec::new();
         for (beat,pitch,lyric,phonemes,token,kind) in source {
@@ -654,6 +656,11 @@ mod sustain_tests {
                     assert_eq!(record.phones.len(),1);
                 }
             }
+            let gaps: Vec<_> = score.notes.iter().filter(|n| n.source_note_id.is_none()).collect();
+            assert_eq!(gaps.len(), 1);
+            assert_eq!(gaps[0].pitch, if family == VoiceFamily::Sv1 { 62.0 } else { 74.0 });
+            assert_eq!(gaps[0].phones[0].token, "sil");
+            assert_eq!(gaps[0].kind, u32::from(family == VoiceFamily::Sv1));
             // Run the real score preparation, including boundary padding,
             // linked duration ownership and onset redistribution for all families.
             let prepared = score.prepare(&tree, family).unwrap();
