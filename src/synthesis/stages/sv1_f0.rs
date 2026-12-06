@@ -379,8 +379,10 @@ fn calibrate_note_center(pitch: &mut [f32], vowels: &[bool], target: f32, hop: f
     for i in n / 4..n - n / 4 {
         if !vowels[i] { continue; }
         let center = f64::from(pitch[i]);
-        let previous = f64::from(pitch[i.saturating_sub(1)]);
-        let next = f64::from(pitch[(i + 1).min(n - 1)]);
+        // Do not use a consonant or silence frame to judge vowel stability.
+        // The model may carry a continuous pitch value through such frames.
+        let previous = if i > 0 && vowels[i - 1] { f64::from(pitch[i - 1]) } else { center };
+        let next = if i + 1 < n && vowels[i + 1] { f64::from(pitch[i + 1]) } else { center };
         let weight = 1.0 / (0.1 + (previous - center).abs() + (next - center).abs());
         sum += center * weight;
         weights += weight;
@@ -393,10 +395,24 @@ fn calibrate_note_center(pitch: &mut [f32], vowels: &[bool], target: f32, hop: f
     // Bound the correction rather than flattening deliberate octave motion
     // or compensating for a completely incompatible model.
     let correction = error.clamp(-2.0, 2.0) * strength;
-    for (i, value) in pitch.iter_mut().enumerate() {
-        let edge = i.min(n - 1 - i) as f64 * hop;
-        let taper = (edge / 0.05).clamp(0.0, 1.0);
-        *value = (f64::from(*value) + taper * correction) as f32;
+    // Reserve the correction for contiguous vowel/diphthong runs. The
+    // note edge still has a 50 ms taper; internal phone boundaries use a
+    // shorter 25 ms taper so neighboring consonants remain unchanged.
+    let mut begin = 0;
+    while begin < n {
+        if !vowels[begin] {
+            begin += 1;
+            continue;
+        }
+        let mut end = begin + 1;
+        while end < n && vowels[end] { end += 1; }
+        for i in begin..end {
+            let note_edge = i.min(n - 1 - i) as f64 * hop;
+            let phone_edge = (i - begin).min(end - 1 - i) as f64 * hop;
+            let taper = (note_edge / 0.05).min(phone_edge / 0.025).clamp(0.0, 1.0);
+            pitch[i] = (f64::from(pitch[i]) + taper * correction) as f32;
+        }
+        begin = end;
     }
 }
 
@@ -438,5 +454,24 @@ mod calibration_tests {
         assert_eq!(pitch[50], 57.0);
         assert_eq!(pitch[0], 20.0);
         assert_eq!(pitch[99], 20.0);
+        assert_eq!(&pitch[..40], &[20.0; 40]);
+        assert_eq!(&pitch[60..], &[20.0; 40]);
+        assert_eq!(pitch[40], 55.0);
+        assert_eq!(pitch[59], 55.0);
+    }
+
+    #[test]
+    fn calibration_preserves_consonants_between_vowel_runs() {
+        let mut pitch = [59.0; 120];
+        let mut mask = [true; 120];
+        mask[50..70].fill(false);
+        pitch[50..70].fill(48.0);
+        calibrate_note_center(&mut pitch, &mask, 60.0, 0.005);
+        assert_eq!(&pitch[50..70], &[48.0; 20]);
+        assert_eq!(pitch[49], 59.0);
+        assert_eq!(pitch[70], 59.0);
+        assert!((pitch[40] - 60.0).abs() < 0.001);
+        assert!((pitch[80] - 60.0).abs() < 0.001);
+        assert!(pitch[48] > pitch[49] && pitch[48] < pitch[40]);
     }
 }
