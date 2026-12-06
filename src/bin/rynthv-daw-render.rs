@@ -47,13 +47,14 @@ fn main() -> ExitCode {
 }
 
 fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
-    let (mut project, mut output, mut voice) = (None,None,None);
+    let (mut project, mut output, mut voice, mut vocoder) = (None,None,None,None);
     while let Some(key) = args.next() {
         let dest = match key.to_str() {
             Some("--project") => &mut project,
             Some("--wav") => &mut output,
             Some("--voice") => &mut voice,
-            _ => return Err("Usage: rynthv-daw-render --project FILE.svp|.rvp --wav FILE.wav [--voice PATH]".into()),
+            Some("--vocoder") => &mut vocoder,
+            _ => return Err("Usage: rynthv-daw-render --project FILE.svp|.rvp --wav FILE.wav [--voice PATH [--vocoder MODEL.dnni]]".into()),
         };
         if dest.is_some() { return Err("Duplicate option".into()); }
         *dest = Some(PathBuf::from(args.next().ok_or("Missing option value")?));
@@ -77,12 +78,14 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String>
         }
     }
     if voice.is_none() {
+        if vocoder.is_some(){return Err("--vocoder requires explicit --voice PATH".into());}
         return render_editor_mix(&project_path, &output);
     }
     let settings = SynthesisSettings::load()?.0;
     let resources = settings.voice_resources();
     let voice_path = match voice { Some(path) => path, None => settings.selected_directory(&resources)? };
-    let inventory = VoiceInventory::load_with_resources(&voice_path,&resources).map_err(|e| e.to_string())?;
+    let mut inventory = VoiceInventory::load_with_resources(&voice_path,&resources).map_err(|e| e.to_string())?;
+    if let Some(path)=vocoder.as_deref(){inventory.apply_vocoder_override(path).map_err(|e|e.to_string())?;}
     let config = inventory.configuration.as_ref().ok_or("Missing voice configuration")?;
     let voice = inventory.prepare().map_err(|e| e.to_string())?;
     voice.ensure_renderable().map_err(|e| e.to_string())?;
