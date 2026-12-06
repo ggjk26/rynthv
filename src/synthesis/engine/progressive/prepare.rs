@@ -50,7 +50,13 @@ pub fn prepare(
         let tree=voice.model("timbre")?;
         tree.node(tree.root_index())?.type_id==crate::synthesis::stages::timbre::TIMBRE16_ROOT_TYPE_ID
     };
-    let base = base.filter(|_| !legacy && !phonetic && !sixteen && input.kernel != crate::synthesis::inference::quantized::Kernel::Precise);
+    // Duration ownership crosses several musical notes in a linked sustain.
+    // The old local preview assumes one independent duration record per note.
+    // Rebuild the owner instead of splicing a stale vowel position or PCM.
+    let linked = |p:&score::PreparedPhrase|p.records.iter().any(|r|!r.linked_durations_seconds.is_empty());
+    let base = base.filter(|base| !legacy && !phonetic && !sixteen
+        && !linked(&phrase) && !linked(&base.clip.state.prepared.phrase)
+        && input.kernel != crate::synthesis::inference::quantized::Kernel::Precise);
     let curves = base
         .map(|base| curve_edit::reuse(base, input, &phrase))
         .transpose()?
