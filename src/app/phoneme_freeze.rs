@@ -56,7 +56,9 @@ impl App {
         let updates: BTreeMap<EntityId, String> = group
             .notes
             .iter()
-            .filter(|note| note.phonemes.trim().is_empty() && !crate::model::is_sustain_lyric(&note.lyrics))
+            .filter(|note| !crate::model::is_sustain_lyric(&note.lyrics) &&
+                (note.phonemes.trim().is_empty() ||
+                    (note.automatic_phonemes && !note.attributes.contains_key("phonemes"))))
             // Literal lyric spans already fix the pronunciation and may mark
             // syllable boundaries that a flat phone label cannot retain.
             .filter(|note| {
@@ -68,8 +70,8 @@ impl App {
             .filter_map(|note| {
                 let text = snapshot.data.label(note.id)?;
                 // Temporary dictionary/voice misses must be retried on a later edit.
-                text.split_whitespace()
-                    .any(|token| !matches!(token, "sil" | "pau"))
+                (text!=note.phonemes.trim() && text.split_whitespace()
+                    .any(|token| !matches!(token, "sil" | "pau")))
                     .then(|| (note.id, text.to_owned()))
             })
             .collect();
