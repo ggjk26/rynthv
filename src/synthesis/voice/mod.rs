@@ -18,6 +18,8 @@ mod inventory;
 mod noise_cadence;
 mod nofs;
 mod phones;
+pub(crate) mod speakers;
+pub use speakers::{Speaker,MemberVocalModes};
 mod phonetic;
 mod preparation;
 mod prepared;
