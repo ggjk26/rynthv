@@ -177,4 +177,4 @@ cargo run --release --locked --bin rynthv-flat-inspect -- "D:\FlatDatabases"
 
 ### 借鉴的其它分支/项目
 
-[aosumi的RynthV分支](https://github.com/aosumi-rena/rynthv))
+[aosumi的RynthV分支](https://github.com/aosumi-rena/rynthv)
