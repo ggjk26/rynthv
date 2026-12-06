@@ -47,24 +47,33 @@ pub(super) fn allocate_boundaries(
 }
 
 fn apply_frames(durations: &mut [PhoneDuration], step: f64, offsets: Option<&[f64]>) -> Result<()> {
-    let mut seconds = 0.0;
-    let mut previous = 0_usize;
-    for (index, phone) in durations.iter_mut().enumerate() {
-        seconds += phone.duration_seconds;
-        let offset = offsets
-            .and_then(|values| values.get(index + 1))
-            .copied()
-            .unwrap_or(0.0);
-        let boundary = super::frontend::rounded_frames((seconds + offset) / step);
-        if !boundary.is_finite() || boundary > i32::MAX as f64 {
-            return Err(VoiceError::new(
-                "Phoneme boundary exceeds supported frame range",
-            ));
-        }
-        let minimum = if index == 0 { 0 } else { previous + 1 };
-        let end = (boundary.max(0.0) as usize).max(minimum);
-        phone.frames = end - previous;
-        previous = end;
+    if !step.is_finite() || step <= 0.0 || durations.iter().any(|p|!p.duration_seconds.is_finite()||p.duration_seconds<0.0){
+        return Err(VoiceError::new("Invalid phoneme clock"));
+    }
+    let total_seconds=durations.iter().map(|p|p.duration_seconds).sum::<f64>();
+    let total=super::frontend::rounded_frames(total_seconds/step);
+    if !total.is_finite()||total<0.0||total>i32::MAX as f64{
+        return Err(VoiceError::new("Phoneme timeline exceeds supported frame range"));
+    }
+    let total=total as usize;
+    let count=durations.len();
+    let mut seconds=0.0;
+    let mut previous=0_usize;
+    for (index,phone) in durations.iter_mut().enumerate(){
+        seconds+=phone.duration_seconds;
+        let offset=offsets.and_then(|v|v.get(index+1)).copied().unwrap_or(0.0);
+        let boundary=super::frontend::rounded_frames((seconds+offset)/step);
+        if !boundary.is_finite(){return Err(VoiceError::new("Invalid phoneme boundary"));}
+        // Preserve the original phrase clock. Reserve one frame for each
+        // remaining phone if there is enough time. If not, zero-duration
+        // phones are preferable to extending the song beyond its score.
+        let remaining=count-index-1;
+        let can_reserve=total.saturating_sub(previous)>=remaining+usize::from(index>0);
+        let minimum=previous+usize::from(index>0&&can_reserve);
+        let maximum=if can_reserve{total-remaining}else{total};
+        let end=if remaining==0{total}else{(boundary.max(0.0) as usize).clamp(minimum,maximum)};
+        phone.frames=end-previous;
+        previous=end;
     }
     Ok(())
 }
@@ -99,4 +108,29 @@ pub(super) fn apply_impulses(
         }
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod bounded_clock_tests{
+    use super::*;
+    fn phones(seconds:&[f64])->Vec<PhoneDuration>{
+        seconds.iter().enumerate().map(|(phone_index,&duration_seconds)|PhoneDuration{
+            record_index:0,phone_index,duration_seconds,frames:0,
+        }).collect()
+    }
+    #[test]
+    fn offset_cannot_extend_phrase_or_consume_following_phones(){
+        let mut p=phones(&[0.01,0.02,0.01]);
+        apply_frames(&mut p,0.005,Some(&[0.0,0.5,0.0])).unwrap();
+        assert_eq!(p.iter().map(|p|p.frames).collect::<Vec<_>>(),[6,1,1]);
+        apply_frames(&mut p,0.005,Some(&[0.0,-0.5,0.0])).unwrap();
+        assert_eq!(p.iter().map(|p|p.frames).collect::<Vec<_>>(),[0,6,2]);
+    }
+    #[test]
+    fn short_phone_sequence_does_not_grow_musical_timeline(){
+        let mut p=phones(&[0.001,0.001,0.001,0.001,0.001]);
+        apply_frames(&mut p,0.005,None).unwrap();
+        assert_eq!(p.iter().map(|p|p.frames).sum::<usize>(),1);
+    }
 }

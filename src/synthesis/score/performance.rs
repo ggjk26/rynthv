@@ -124,6 +124,10 @@ impl PreparedPerformanceControls {
         self.vibrato.capacity() * std::mem::size_of::<ControlPoint>() + self.legacy.memory_bytes()
     }
 
+    pub(super) fn has_legacy_phone_timing(&self,note_id:u64)->bool{
+        self.legacy.has_phone_timing(note_id)
+    }
+
     pub(crate) fn has_legacy_controls(&self) -> bool {
         self.legacy.is_active()
     }

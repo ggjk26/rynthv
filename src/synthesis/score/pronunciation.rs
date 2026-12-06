@@ -169,6 +169,14 @@ pub(super) fn split_phones(
                 start = previous;
             }
             nucleus = Some(index + 1);
+        } else if nucleus == Some(index) && (
+            phone.source_class == Some("coda")
+            || (language == Language::Mandarin && matches!( *token, ":n" | "N" | r":\i"))
+        ) {
+            // A contiguous, explicitly classified coda belongs to the
+            // preceding nucleus, not to the next syllable's onset.
+            // Ordinary consonants remain ambiguous; keep the old split.
+            nucleus = Some(index + 1);
         }
     }
     parts.push(

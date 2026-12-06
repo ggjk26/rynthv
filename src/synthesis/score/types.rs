@@ -99,6 +99,13 @@ impl ExplicitScore {
         duration_tree: &PreparedTree,
         family: VoiceFamily,
     ) -> Result<PreparedPhrase> {
+        self.prepare_with_timing_controls(duration_tree,family,None)
+    }
+
+    pub(super) fn prepare_with_timing_controls(
+        &self,duration_tree:&PreparedTree,family:VoiceFamily,
+        controls:Option<&super::PreparedPerformanceControls>,
+    )->Result<PreparedPhrase>{
         if !self.start_seconds.is_finite()
             || !self.visible_begin_seconds.is_finite()
             || self
@@ -215,7 +222,7 @@ impl ExplicitScore {
             && start_seconds >= self.visible_begin_seconds.max(0.0))
             .then_some(usize::from(has_alignment_prefix));
         let retake_seeds:Vec<_>=source.iter().map(|note|note.retake_seeds).collect();
-        super::records::link_sustains(duration_tree,&mut records,&mut notes,family,&retake_seeds)?;
+        super::records::link_sustains(duration_tree,&mut records,&mut notes,family,&retake_seeds,controls)?;
         super::records::redistribute_onsets(
             duration_tree, &mut records, &mut notes, family, audible_preroll,
         )?;
