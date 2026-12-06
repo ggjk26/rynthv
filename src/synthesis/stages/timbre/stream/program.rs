@@ -282,10 +282,6 @@ impl<'network, 'tree> Program<'network, 'tree> {
 }
 
 fn identity(network: &TimbreNetwork<'_>, node: usize, frames: usize) -> Result<Sequence> {
-    let vector = network
-        .tree
-        .tensor(node)?
-        .vector()
-        .ok_or_else(|| VoiceError::new("Expected a timbre identity vector"))?;
+    let vector=crate::synthesis::voice::speakers::vector(network.tree,node,network.speaker)?;
     Sequence::new(frames, vector.len(), vector.repeat(frames))
 }
