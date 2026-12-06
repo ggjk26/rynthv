@@ -10,16 +10,24 @@ pub enum Language {
     Spanish,
     Cantonese,
     Korean,
+    French,
+    German,
+    Portuguese,
+    Italian,
 }
 
 impl Language {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 10] = [
         Self::English,
         Self::Mandarin,
         Self::Japanese,
         Self::Spanish,
         Self::Cantonese,
         Self::Korean,
+        Self::French,
+        Self::German,
+        Self::Portuguese,
+        Self::Italian,
     ];
 
     pub fn id(self) -> &'static str {
@@ -30,6 +38,10 @@ impl Language {
             Self::Spanish => "spanish",
             Self::Cantonese => "cantonese",
             Self::Korean => "korean",
+            Self::French => "french",
+            Self::German => "german",
+            Self::Portuguese => "portuguese",
+            Self::Italian => "italian",
         }
     }
 
@@ -41,6 +53,10 @@ impl Language {
             Self::Spanish => "spanish-xsampa",
             Self::Cantonese => "cantonese-xsampa",
             Self::Korean => "korean-xsampa",
+            Self::French => "french-xsampa",
+            Self::German => "german-xsampa",
+            Self::Portuguese => "portuguese-xsampa",
+            Self::Italian => "italian-xsampa",
         }
     }
 
@@ -49,7 +65,7 @@ impl Language {
         match self {
             Self::English => "arpabet",
             Self::Japanese => "romaji",
-            Self::Mandarin | Self::Spanish | Self::Cantonese | Self::Korean => "xsampa",
+            _ => "xsampa",
         }
     }
 
@@ -61,6 +77,10 @@ impl Language {
             Self::Spanish => "西班牙语",
             Self::Cantonese => "汉语广东话",
             Self::Korean => "韩语",
+            Self::French => "法语",
+            Self::German => "德语",
+            Self::Portuguese => "葡萄牙语",
+            Self::Italian => "意大利语",
         }
     }
 
@@ -90,4 +110,18 @@ pub fn database_language(database: &Value, inherited: Language) -> Result<Langua
         }
     }
     Ok(selected)
+}
+
+#[cfg(test)]
+mod extended_language_tests {
+    use super::*;
+    #[test]
+    fn all_language_ids_roundtrip(){
+        for language in Language::ALL{
+            assert_eq!(Language::parse(language.id()),Some(language));
+            assert_eq!(Language::parse(language.phone_set()),Some(language));
+            let value=serde_json::to_value(language).unwrap();
+            assert_eq!(serde_json::from_value::<Language>(value).unwrap(),language);
+        }
+    }
 }
