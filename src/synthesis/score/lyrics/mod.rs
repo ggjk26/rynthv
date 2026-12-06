@@ -1,4 +1,6 @@
 mod dictionary;
+mod alphabet;
+pub(super) use alphabet::Alphabet;
 pub(in crate::synthesis) mod english;
 mod japanese;
 mod mandarin;
@@ -27,6 +29,7 @@ use std::{
 pub struct LyricFrontend {
     directory: Option<PathBuf>,
     default_language: Language,
+    phoneme_catalog: OnceLock<Result<Option<alphabet::Catalog>>>,
     dictionaries: HashMap<Language, OnceLock<Result<Lexicon>>>,
 }
 
@@ -60,6 +63,7 @@ impl LyricFrontend {
         Ok(Self {
             directory: directory.map(Path::to_owned),
             default_language,
+            phoneme_catalog:OnceLock::new(),
             dictionaries,
         })
     }
@@ -144,6 +148,33 @@ impl LyricFrontend {
             return Ok(candidate);
         }
         Ok(language)
+    }
+
+    /// Load the optional alphabet table once per immutable voice frontend.
+    /// Malformed resources do not disable legacy native lookup.
+    fn phoneme_catalog(&self)->Result<Option<&alphabet::Catalog>>{
+        self.phoneme_catalog.get_or_init(||{
+            let Some(path)=self.directory.as_ref().map(|d|d.join("phoneme-table.tsv")) else{return Ok(None);};
+            if !path.is_file(){return Ok(None);}
+            alphabet::Catalog::load(&path).map(Some)
+        }).as_ref().map(|value|value.as_ref()).map_err(Clone::clone)
+    }
+
+    pub(in crate::synthesis::score) fn input_phone(&self,language:Language,token:&str,source:Alphabet,tree:&crate::synthesis::voice::PreparedTree)->Result<Option<String>>{
+        if source==Alphabet::Native || matches!(token,"sil"|"pau"|"br"|"cl"|"vf"){
+            return Ok(Some(token.to_owned()));
+        }
+        // Explicit original spelling: preserve the exact native token when
+        // present. For explicitly System input, require a catalogue row;
+        // a spelling collision alone does not identify the intended sound.
+        if source==Alphabet::Original && alphabet::native(tree,language,token)?{
+            return Ok(Some(token.to_owned()));
+        }
+        match self.phoneme_catalog(){
+            Ok(Some(catalog))=>alphabet::choose(tree,language,catalog.candidates(language,token,source)),
+            Ok(None)=>Ok(None),
+            Err(error)=>{eprintln!("RynthV: phoneme alphabet conversion unavailable: {error}");Ok(None)}
+        }
     }
 
     pub(super) fn english_reading(&self, word: &str) -> Option<Vec<Vec<String>>> {
