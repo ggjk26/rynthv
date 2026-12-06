@@ -6,13 +6,9 @@
 
 使用 Rust + egui 开发的歌声合成引擎。
 
-## 旧工程兼容性（开发分支）
+## 工程兼容性（开发分支）
 
-导入时不再因为 SVP 的数字版本（例如 113）与本项目默认保存版本不一致就拒绝打开；仍会校验时间轴、音符、引用和工程结构，无法安全解析的字段不会被悄悄忽略。旧工程可缺省部分音符、音轨和导出配置字段。导入时会去除旧 SV1 的 `dF0Vbr` / `dF0VbrEnv`，保留当前支持的 `dF0VbrMod`。
-
-支持将 `br` 歌词映射至当前声库明确支持的同名呼吸音素；若声库没有该音素，仍走原有词典流程并报告不支持，避免伪造音素。混音导出文件名改为 `_mixdown.wav`。
-
-这些改动不等于已完成 SVP 全字段兼容，也不等于已实现气声分离导出；后者仍需要真实的音频分离渲染后端。
+注意，由于RynthV本身的SVP检验过于严格，本分支大大放宽了校验标准，使得更多不完全符合RynthV支持标准的SVP工程同样会被加载。目前给予参考的样本过少，但是普通SVP（中/日/英）经过人工校验都没有问题
 
 ## GitHub Actions 预构建
 
@@ -133,10 +129,7 @@ Linux 示例：
 RYNTHV_DURATION_DNNI=/home/me/models/duration.dnni cargo build --release --locked --bins
 ```
 
-运行时只会在所选 SV2 声库**没有自己的 Duration 阶段**时考虑使用内嵌模型（即Flat Timing Duration）。
-它必须通过现有 DNNI v3 格式校验、资源完整性校验，并包含 **SV2 Duration**
-资源标识；否则会报告不兼容。
-有声库自带的 Duration 时优先使用声库自己的模型。
+不能再分布你的Duration模型。此处教程仅作示例，成品请不要传播。
 
 ### SV Flat 命令行诊断
 
@@ -181,3 +174,7 @@ cargo run --release --locked --bin rynthv-flat-inspect -- "D:\FlatDatabases"
 配置目录：Windows 为 `%LOCALAPPDATA%/RynthV`，Linux 为 `$XDG_CONFIG_HOME/RynthV`（未设置时为 `$HOME/.config/RynthV`）。模型上下文在 Windows 保存在 `%APPDATA%/RynthV/context.json`，Linux 保存在上述配置目录的 `context.json`。
 
 命令行合成与诊断工具的用法可通过 `cargo run --release --locked --bin rynthv-synth -- --help` 查看。
+
+### 借鉴的其它分支/项目
+
+[aosumi的RynthV分支](https://github.com/aosumi-rena/rynthv))
