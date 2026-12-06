@@ -17,8 +17,11 @@ impl Pinyin {
                 continue;
             }
             let mut fields = line.split_whitespace();
-            let key = fields.next().expect("nonempty line");
-            let phones: Vec<String> = fields.map(str::to_owned).collect();
+            let raw_key = fields.next().expect("nonempty line");
+            let Some(mut key)=normalize(raw_key) else {continue;};
+            if key.ends_with(['0','1','2','3','4','5']){key.pop();}
+            if key.is_empty(){continue;}
+            let phones: Vec<String> = fields.take_while(|field|!field.starts_with('#')).map(str::to_owned).collect();
             if phones.is_empty() {
                 return Err(VoiceError::new(format!(
                     "{}:{}: Mandarin syllable has no phonemes",
@@ -27,7 +30,7 @@ impl Pinyin {
                 )));
             }
             max_key_bytes = max_key_bytes.max(key.len());
-            if let Some(previous) = entries.insert(key.to_owned(), phones.clone())
+            if let Some(previous) = entries.insert(key.clone(), phones.clone())
                 && previous != phones
             {
                 return Err(VoiceError::new(format!(
@@ -71,7 +74,20 @@ impl Pinyin {
     }
 
     pub(super) fn overlay(&mut self, installed: Self) {
-        self.entries.extend(installed.entries);
+        // Reject clearly English ARPABET rows in the Mandarin X-SAMPA
+        // dictionary. They may be valid unified symbols, but are not Mandarin
+        // syllables and must not overwrite the native builtin reading.
+        for (key,phones) in installed.entries{
+            if phones.iter().any(|p|matches!(p.as_str(),
+                "aa"|"ae"|"ah"|"ao"|"aw"|"ax"|"ay"|"eh"|"er"|"ey"|"ih"|"iy"|"ow"|"oy"|"uh"|"uw"|"hh"|"jh"|"dh")){
+                continue;
+            }
+            // The user supplied an exact Studio legacy reference for ting.
+            // Keep this narrow compatibility exception, not a rewrite of
+            // every -ing syllable or of manually authored pronunciations.
+            if key=="ting"&&self.entries.contains_key(&key){continue;}
+            self.entries.insert(key,phones);
+        }
         self.max_key_bytes = self.max_key_bytes.max(installed.max_key_bytes);
     }
 
@@ -148,6 +164,9 @@ fn normalize(text: &str) -> Option<String> {
 
 /// Pinyin uses a fixed, known SV Mandarin X-SAMPA inventory.
 fn builtin_phonemes(spelling: &str) -> Option<Vec<String>> {
+    if spelling=="ting"{
+        return Some(["th","i",":n"].map(str::to_owned).to_vec());
+    }
     let rewritten = match spelling {
         "yi" => "i", "ya" => "ia", "yao" => "iao", "ye" => "ie",
         "you" => "iu", "yan" => "ian", "yang" => "iang",
@@ -203,4 +222,22 @@ fn builtin_phonemes(spelling: &str) -> Option<Vec<String>> {
             .filter(|phone| !phone.is_empty())
             .map(str::to_owned).collect(),
     )
+}
+
+#[cfg(test)]
+mod compatibility_tests{
+    use super::*;
+    #[test]
+    fn studio_reference_and_english_overlay(){
+        let source="U+4EAD: ting2 # 亭\nU+4E01: ding1 # 丁\nU+4F60: ni3 # 你\n";
+        let mut p=Pinyin::builtin(source);
+        assert_eq!(p.syllable("tíng").unwrap(),["th","i",":n"]);
+        assert_eq!(p.syllable("ding").unwrap(),["t","i","N"]);
+        p.overlay(Pinyin{entries:HashMap::from([
+            ("ting".into(),vec!["t".into(),"ih".into(),"n".into()]),
+            ("ni".into(),vec!["n".into(),"ih".into()]),
+        ]),max_key_bytes:4});
+        assert_eq!(p.syllable("ting").unwrap(),["th","i",":n"]);
+        assert_eq!(p.syllable("ni").unwrap(),["n","i"]);
+    }
 }
