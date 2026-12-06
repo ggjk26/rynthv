@@ -48,18 +48,15 @@ impl PreparedVoiceControls {
         let styles: BTreeMap<_, _> = settings
             .vocal_modes
             .into_iter()
-            .map(|(name, weight)| (name, weight.values(components)))
+            .map(|(name, weight)| {
+                let mut values=weight.values(components);
+                // Separate SV2 weights survive in the project; DDS only
+                // consumes the supported timbre component.
+                if family!=VoiceFamily::Sv2 {values.pitch=0.0;values.pronunciation=0.0;}
+                (name,values)
+            })
             .filter(|(_, value)| *value != VocalModeValues::DEFAULT)
             .collect();
-        if family != VoiceFamily::Sv2
-            && styles
-                .values()
-                .any(|style| style.pitch != 0.0 || style.pronunciation != 0.0)
-        {
-            return Err(VoiceError::new(
-                "一代及一代兼容歌声仅支持唱法的音色参数；音高与发音参数需使用二代歌声。",
-            ));
-        }
         let has_curves = automations.as_ref().is_some_and(|curves| {
             [
                 Parameter::Loudness,
