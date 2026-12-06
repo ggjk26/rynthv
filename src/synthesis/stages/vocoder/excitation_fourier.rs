@@ -12,6 +12,7 @@ use crate::synthesis::voice::{Result, VoiceError};
 #[derive(Debug)]
 pub struct ChirpSynthesizer {
     reference: bool,
+    vector: bool,
     chirp: Vec<Complex>,
     input: Vec<Complex>,
     kernel: Vec<Complex>,
@@ -38,6 +39,8 @@ impl ChirpSynthesizer {
         }
         Ok(Self {
             reference: crate::synthesis::execution::reference_dsp(),
+            vector: crate::synthesis::inference::quantized::avx2()
+                && !crate::synthesis::execution::reference_dsp(),
             chirp: buffer(sample_count)?,
             input: buffer(fft_count)?,
             kernel: buffer(fft_count)?,
@@ -106,9 +109,7 @@ impl ChirpSynthesizer {
             self.input[index] = multiply([real[index], imag[index]], conjugate(*chirp));
         }
         fft(&mut self.input, &self.roots, false);
-        for (input, kernel) in self.input.iter_mut().zip(&self.kernel) {
-            *input = multiply(*input, *kernel);
-        }
+        multiply_kernel(&mut self.input, &self.kernel, self.vector);
         fft(&mut self.input, &self.roots, true);
         let scale = 1.0 / fft_count as f32;
         for (index, value) in output.iter_mut().enumerate() {
@@ -120,6 +121,45 @@ impl ChirpSynthesizer {
             }
         }
         Ok(())
+    }
+}
+
+/// Pointwise complex convolution in the Fourier domain. The vector path
+/// uses separate multiply/add/subtract instructions, never FMA.
+fn multiply_kernel(input: &mut [Complex], kernel: &[Complex], vector: bool) {
+    assert_eq!(input.len(), kernel.len());
+    #[cfg(target_arch = "x86_64")]
+    if vector {
+        // SAFETY: the stream captures runtime AVX2 availability at creation.
+        unsafe { multiply_kernel_avx2(input, kernel) };
+        return;
+    }
+    let _ = vector;
+    for (input, kernel) in input.iter_mut().zip(kernel) {
+        *input = multiply(*input, *kernel);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn multiply_kernel_avx2(input: &mut [Complex], kernel: &[Complex]) {
+    use std::arch::x86_64::*;
+    let bulk = input.len() / 4 * 4;
+    let (input, tail) = input.split_at_mut(bulk);
+    let (kernel, tail_kernel) = kernel.split_at(bulk);
+    for (a, b) in input.chunks_exact_mut(4).zip(kernel.chunks_exact(4)) {
+        // SAFETY: each complex block contains exactly eight floats.
+        unsafe {
+            let av = _mm256_loadu_ps(a.as_ptr().cast());
+            let bv = _mm256_loadu_ps(b.as_ptr().cast());
+            let direct = _mm256_mul_ps(_mm256_moveldup_ps(av), bv);
+            let cross = _mm256_mul_ps(_mm256_movehdup_ps(av), _mm256_permute_ps::<0xb1>(bv));
+            let product = _mm256_addsub_ps(direct, cross);
+            _mm256_storeu_ps(a.as_mut_ptr().cast(), product);
+        }
+    }
+    for (a, &b) in tail.iter_mut().zip(tail_kernel) {
+        *a = multiply(*a, b);
     }
 }
 
@@ -139,6 +179,43 @@ fn conjugate([real, imag]: Complex) -> Complex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complex_kernel_preserves_scalar_bits_including_unaligned_tails() {
+        if !crate::synthesis::inference::quantized::avx2() { return; }
+        for count in [0, 1, 3, 4, 5, 7, 17, 480, 1024, 2048] {
+            let mut values: Vec<_> = (0..count+2).map(|i| [
+                (i as f32 * 0.17).sin(), (i as f32 * 0.31).cos(),
+            ]).collect();
+            let kernel: Vec<_> = (0..count+2).map(|i| [
+                (i as f32 * 0.23).cos(), -(i as f32 * 0.7).sin(),
+            ]).collect();
+            let mut scalar = values.clone();
+            multiply_kernel(&mut scalar[1..count+1], &kernel[1..count+1], false);
+            multiply_kernel(&mut values[1..count+1], &kernel[1..count+1], true);
+            assert!(values.iter().zip(&scalar).all(|(a,b)|
+                a.map(f32::to_bits) == b.map(f32::to_bits)), "count={count}");
+        }
+    }
+
+    #[test]
+    fn chirp_vector_kernel_preserves_glide_and_repeated_pitch_samples() {
+        if !crate::synthesis::inference::quantized::avx2() { return; }
+        let mut scalar = ChirpSynthesizer::new(480).unwrap();
+        scalar.vector = false;
+        let mut vector = ChirpSynthesizer::new(480).unwrap();
+        vector.vector = true;
+        let mut a = [0.0; 480];
+        let mut b = [0.0; 480];
+        for (index, f0) in [55.0_f32, 220.0, 220.0, 221.5, 440.0, 880.0, 440.0].into_iter().enumerate() {
+            let angle = -std::f32::consts::TAU * f0 / 48_000.0;
+            let real: Vec<_> = (0..480).map(|i| ((i + index) as f32 * 0.23).sin()).collect();
+            let imag: Vec<_> = (0..480).map(|i| (i as f32 * 0.17).cos()).collect();
+            scalar.synthesize(angle, &real, &imag, &mut a).unwrap();
+            vector.synthesize(angle, &real, &imag, &mut b).unwrap();
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+        }
+    }
 
     #[test]
     fn chirp_matches_direct_fourier_at_native_window_size() {
