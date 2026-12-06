@@ -20,6 +20,7 @@ pub(super) fn execute(
     let mut record_seconds = Vec::with_capacity(records.len());
     let mut cursor = 0_usize;
     let mut carry = 0.0_f64;
+    let mut linked_clock=std::collections::VecDeque::new();
     for (record_index, record) in records.iter().enumerate() {
         let (_, seconds) = frontend::timing(record)?;
         let count = record.phones.len();
@@ -29,6 +30,13 @@ pub(super) fn execute(
             .ok_or_else(|| VoiceError::new("SV1 duration scalar count differs from its records"))?;
         let predictions = &mut values[cursor..end];
         cursor = end;
+        if let Some(tied_seconds)=linked_clock.pop_front(){
+            if !predictions.is_empty()||!record.linked_durations_seconds.is_empty(){
+                return Err(VoiceError::new("Native DDS linked duration has a second phoneme owner"));
+            }
+            record_seconds.push(tied_seconds);
+            continue;
+        }
         if predictions.is_empty() {
             record_seconds.push(borrow_onset(seconds, &[], &[], &mut carry));
             continue;
@@ -45,9 +53,12 @@ pub(super) fn execute(
             ));
         }
         let reciprocal = sum.recip();
+        let sustained=crate::synthesis::stages::duration::frontend::linked_nucleus(tree,record)?;
+        let extra=if sustained.is_some(){record.linked_durations_seconds.iter().sum::<f64>()}else{0.0};
+        let base=seconds-extra;
         let mut seconds_by_phone: Vec<_> = predictions
             .iter()
-            .map(|value| f64::from((f64::from(*value * reciprocal) * seconds) as f32))
+            .map(|value| f64::from((f64::from(*value * reciprocal) * base) as f32))
             .collect();
         let classes = record
             .phones
@@ -58,8 +69,34 @@ pub(super) fn execute(
             })
             .collect::<Result<Vec<_>>>()?;
         let target = borrow_onset(seconds, &seconds_by_phone, &classes, &mut carry);
-        record_seconds.push(target);
-        redistribute(&mut seconds_by_phone, &classes, target)?;
+        if record.linked_durations_seconds.is_empty(){
+            record_seconds.push(target);
+        }else{
+            // Validate every linked record against the actual separate score
+            // row before deriving its F0 clock. Do not count it twice or
+            // consume onset borrowing a second time.
+            let end=record_index.checked_add(1+record.linked_durations_seconds.len())
+                .ok_or_else(||VoiceError::new("Native DDS sustain index overflow"))?;
+            let ties=records.get(record_index+1..end)
+                .ok_or_else(||VoiceError::new("Native DDS sustain extends beyond score"))?;
+            for (tie,&expected) in ties.iter().zip(&record.linked_durations_seconds){
+                if !tie.phones.is_empty()||!tie.linked_durations_seconds.is_empty()
+                    ||(frontend::timing(tie)?.1-expected).abs()>1e-8{
+                    return Err(VoiceError::new("Native DDS linked note clock differs from score"));
+                }
+            }
+            let mut nominal=vec![record.note.duration_seconds/f64::from(record.parts)];
+            nominal.extend_from_slice(&record.linked_durations_seconds);
+            let mut split=split_linked_clock(&nominal,target)?.into_iter();
+            record_seconds.push(split.next().expect("nonempty linked owner"));
+            linked_clock.extend(split);
+        }
+        // Use the base syllable clock for consonants; reserve the linked
+        // time for its nucleus. If earlier onset borrowing shortened the
+        // chain, reduce the reserved time proportionally with its clock.
+        let reserved=if target<seconds{extra*target/seconds}else{extra};
+        redistribute(&mut seconds_by_phone, &classes, target-reserved)?;
+        if let Some(index)=sustained{seconds_by_phone[index]+=reserved;}
         result.extend(seconds_by_phone.into_iter().enumerate().map(
             |(phone_index, duration_seconds)| PhoneDuration {
                 record_index,
@@ -69,7 +106,7 @@ pub(super) fn execute(
             },
         ));
     }
-    if cursor != values.len() {
+    if cursor != values.len() || !linked_clock.is_empty() {
         return Err(VoiceError::new(
             "SV1 duration has surplus scalar predictions",
         ));
@@ -184,4 +221,43 @@ fn redistribute(phones: &mut [f64], classes: &[Option<&str>], target: f64) -> Re
         }
     }
     Ok(())
+}
+
+
+/// Retain each musical pitch boundary. Positive borrowing belongs at the
+/// tail, while negative borrowing scales the chain without negative notes.
+fn split_linked_clock(nominal:&[f64],target:f64)->Result<Vec<f64>>{
+    let total: f64=nominal.iter().sum();
+    if nominal.is_empty()||nominal.iter().any(|v|!v.is_finite()||*v<=0.0)
+        ||!total.is_finite()||!target.is_finite()||target<=0.0{
+        return Err(VoiceError::new("Invalid native DDS linked clock"));
+    }
+    let mut result=nominal.to_vec();
+    if target<total{
+        for value in &mut result{*value*=target/total;}
+    }
+    let prefix:f64=result[..result.len()-1].iter().sum();
+    *result.last_mut().unwrap()=target-prefix;
+    if result.iter().any(|v|!v.is_finite()||*v<=0.0){
+        return Err(VoiceError::new("Native DDS linked clock collapsed a musical note"));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod linked_tests{
+    use super::*;
+    #[test]
+    fn split_linked_clock_preserves_note_boundaries_and_total(){
+        let nominal=[0.137,0.183,0.23];
+        for target in [0.55,0.59,0.44]{
+            let rows=split_linked_clock(&nominal,target).unwrap();
+            assert_eq!(rows.len(),3);
+            assert!((rows.iter().sum::<f64>()-target).abs()<1e-12);
+            assert!(rows.iter().all(|&s|s>0.0));
+            if target>=0.55{assert_eq!(&rows[..2],&nominal[..2]);}
+        }
+        assert!(split_linked_clock(&[],1.0).is_err());
+        assert!(split_linked_clock(&[0.1,0.0],0.1).is_err());
+    }
 }
