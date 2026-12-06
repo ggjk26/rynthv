@@ -97,8 +97,22 @@ impl LyricFrontend {
         // Latin-language defaults must not send Hanzi through an English
         // dictionary/G2P fallback (e.g. ting -> t ih n). Preserve deliberate
         // per-note language overrides and a matching project dictionary.
-        let explicit_language=["languageOverride","phonesetOverride"].iter().any(|key|
-            note.attributes.get(*key).and_then(serde_json::Value::as_str).is_some_and(|v|!v.is_empty()));
+        // A phonetic alphabet tag is not a language selection. In particular,
+        // imported System-alphabet notes still need script-aware language routing.
+        let explicit_language = note.attributes.get("languageOverride")
+            .and_then(serde_json::Value::as_str).is_some_and(|v| !v.is_empty());
+        let project_reading = dictionary.is_some_and(|dict|
+            dict.language == language && dict.entries.contains_key(lyric));
+        // Kana (including mixed kanji/kana words) is unambiguous Japanese
+        // evidence. Do this before the Hanzi fallback on English defaults.
+        // The prolonged sound mark alone is not a language selector.
+        if !explicit_language && !project_reading && !lyric.starts_with('.')
+            && !crate::model::is_sustain_lyric(lyric)
+            && lyric.chars().any(|ch| matches!(ch, '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}'))
+            && self.dictionaries.contains_key(&Language::Japanese)
+        {
+            return Ok(Language::Japanese);
+        }
         if language==Language::English && !explicit_language
             && lyric.chars().any(mandarin::is_han)
             && self.dictionaries.contains_key(&Language::Mandarin)
@@ -110,10 +124,7 @@ impl LyricFrontend {
             || matches!(lyric.to_ascii_lowercase().as_str(), "-" | "+" | "sil" | "pau" | "br")
             || lyric.starts_with('.')
             || (!note.automatic_phonemes && !note.phonemes.trim().is_empty())
-            || ["languageOverride", "phonesetOverride"].iter().any(|key| {
-                note.attributes.get(*key).and_then(serde_json::Value::as_str)
-                    .is_some_and(|value| !value.is_empty())
-            })
+            || explicit_language
             || dictionary.is_some_and(|dict| {
                 dict.language == language && dict.entries.contains_key(lyric)
             })
@@ -277,6 +288,32 @@ impl LyricFrontend {
 #[cfg(test)]
 mod alphabet_integration_tests{
     use super::*;
+    #[test]
+    fn kana_routes_before_hanzi_and_alphabet_is_not_language() {
+        use crate::{model::{Note, QUARTER}, synthesis::plan::NoteInput};
+        let frontend = LyricFrontend::new(None, "english", &[
+            "english".into(), "japanese".into(), "mandarin".into(),
+        ]).unwrap();
+        for (lyric, inherited, expected) in [
+            ("歌う", Language::English, Language::Japanese),
+            ("しょう", Language::Mandarin, Language::Japanese),
+            ("スーパー", Language::English, Language::Japanese),
+            ("亭", Language::English, Language::Mandarin),
+            ("ー", Language::Mandarin, Language::Mandarin),
+        ] {
+            let mut note = Note::new(0, QUARTER, 60);
+            note.lyrics = lyric.into();
+            note.attributes.insert("phonesetOverride".into(), "system".into());
+            assert_eq!(frontend.note_language(&NoteInput::from(&note), inherited, None, false).unwrap(), expected, "{lyric}");
+        }
+        let mut note = Note::new(0, QUARTER, 60);
+        note.lyrics = "歌う".into();
+        note.attributes.insert("languageOverride".into(), "english".into());
+        assert_eq!(frontend.note_language(&NoteInput::from(&note), Language::English, None, false).unwrap(), Language::English);
+        let no_japanese = LyricFrontend::new(None, "english", &["english".into()]).unwrap();
+        note.attributes.clear();
+        assert_eq!(no_japanese.note_language(&NoteInput::from(&note), Language::English, None, false).unwrap(), Language::English);
+    }
     #[test]
     fn tagged_system_reading_uses_model_local_spelling_without_changing_input(){
         let frontend=LyricFrontend::new(None,"japanese",&["japanese".into()]).unwrap();
