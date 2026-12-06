@@ -27,6 +27,8 @@ pub struct DynamicFilter {
     roots: Vec<[f32; 2]>,
     spectrum: Vec<[f32; 2]>,
     response: Vec<[f32; 2]>,
+    cached_response: Vec<[f32; 2]>,
+    cached_response_valid: bool,
     overlap: Vec<f32>,
     output_taper: Vec<f32>,
     excitation: VecDeque<Vec<f32>>,
@@ -90,6 +92,8 @@ impl DynamicFilter {
             roots,
             spectrum: vec![[0.0; 2]; fft_size],
             response: vec![[0.0; 2]; fft_size / 2 + 1],
+            cached_response: Vec::new(),
+            cached_response_valid: false,
             overlap: vec![0.0; fft_size],
             output_taper: (0..fft_size).map(|sample| {
                 if sample < 16 {
@@ -209,6 +213,11 @@ impl DynamicFilter {
         // Pack the real excitation and real cepstrum into one complex FFT.
         self.spectrum.fill([0.0; 2]);
         let has_parameters = if let Some(parameters) = self.parameters.pop_front() {
+            // The independent cepstrum response depends only on these
+            // exact coefficients, never on excitation or automation.
+            if self.cached_response_valid && !same_coefficients(&self.last_parameters, &parameters) {
+                self.cached_response_valid = false;
+            }
             self.last_parameters = parameters;
             true
         } else { false };
@@ -241,7 +250,8 @@ impl DynamicFilter {
                 coefficient.abs() * (10.0 / (order + 1) as f32)
             }).fold(0.0_f32, f32::max);
             let separate_fft = self.reference || separate_spectral_inputs(excitation_peak, cepstrum_peak);
-            if !parameters.is_empty() {
+            let reuse_response = separate_fft && !self.reference && self.cached_response_valid;
+            if !reuse_response && !parameters.is_empty() {
                 let half = parameters.len() / 2;
                 for (sample, &coefficient) in parameters[..=half].iter().enumerate() {
                     if self.reference {
@@ -267,11 +277,23 @@ impl DynamicFilter {
             // the packed FFT when the excitation is small relative to the
             // filter coefficients, as in the independent reference.
             if separate_fft {
-                fft(&mut self.spectrum, &self.roots, false);
-                for (response, &[real, imag]) in self.response.iter_mut().zip(&self.spectrum) {
-                    let (sin, cos) = imag.sin_cos();
-                    let amplitude = real.exp();
-                    *response = [amplitude * cos, amplitude * sin];
+                if reuse_response {
+                    self.response.copy_from_slice(&self.cached_response);
+                } else {
+                    fft(&mut self.spectrum, &self.roots, false);
+                    for (response, &[real, imag]) in self.response.iter_mut().zip(&self.spectrum) {
+                        let (sin, cos) = imag.sin_cos();
+                        let amplitude = real.exp();
+                        *response = [amplitude * cos, amplitude * sin];
+                    }
+                    // Cache only the learned response, before per-frame
+                    // tension, formant or loudness modifies the scratch.
+                    // A packed transform depends on both inputs and must
+                    // never populate this independent-response cache.
+                    if !self.reference && self.response.iter().flatten().all(|x| x.is_finite()) {
+                        self.cached_response.clone_from(&self.response);
+                        self.cached_response_valid = true;
+                    }
                 }
                 self.spectrum.fill([0.0; 2]);
             }
@@ -345,6 +367,10 @@ impl DynamicFilter {
     }
 }
 
+fn same_coefficients(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+}
+
 /// Select by individual analysis window, independently of batch boundaries.
 fn separate_spectral_inputs(excitation_peak: f32, cepstrum_peak: f32) -> bool {
     let largest = excitation_peak.max(cepstrum_peak);
@@ -356,6 +382,41 @@ fn separate_spectral_inputs(excitation_peak: f32, cepstrum_peak: f32) -> bool {
 mod tests {
     use super::*;
     use crate::synthesis::stages::vocoder::VoiceControl;
+
+    #[test]
+    fn independent_response_cache_survives_automation_but_not_coefficient_changes() {
+        let hop = 240;
+        let mut cached = DynamicFilter::new(hop, hop * 2, 1024, 48_000, Component::Primary).unwrap();
+        let mut uncached = DynamicFilter::new(hop, hop * 2, 1024, 48_000, Component::Primary).unwrap();
+        let mut original_response = Vec::new();
+        for (i, gain) in [1.0, 0.5, 0.25, 1.0, 0.8, 0.3].into_iter().enumerate() {
+            let coefficient = if i == 5 { 3.0_f32.ln() } else { 2.0_f32.ln() } / 10.0;
+            let params = Sequence::from_values(2, vec![coefficient, 0.0]).unwrap();
+            let source = Sequence::from_values(hop, vec![1e-9; hop]).unwrap();
+            let controls = [SpectralControl {
+                voice: VoiceControl { primary_gain: gain, ..VoiceControl::default() },
+                f0_hz: 220.0, shape: 1.0,
+            }];
+            uncached.cached_response_valid = false;
+            let a = cached.process(&params, &source, &controls, false).unwrap();
+            let b = uncached.process(&params, &source, &controls, false).unwrap();
+            assert_eq!(a.values, b.values);
+            assert!(cached.cached_response_valid);
+            if i == 0 {
+                original_response = cached.cached_response.clone();
+            } else if i < 5 {
+                assert_eq!(cached.cached_response, original_response);
+            } else {
+                assert_ne!(cached.cached_response, original_response);
+            }
+        }
+        let params = Sequence::zeros(0, 2).unwrap();
+        let source = Sequence::zeros(0, hop).unwrap();
+        uncached.cached_response_valid = false;
+        assert_eq!(cached.process(&params, &source, &[], true).unwrap().values,
+            uncached.process(&params, &source, &[], true).unwrap().values);
+        assert!(!same_coefficients(&[0.0], &[-0.0]));
+    }
 
     #[test]
     fn highly_imbalanced_fft_inputs_use_separate_transforms() {
