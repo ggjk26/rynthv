@@ -214,7 +214,8 @@ impl ExplicitScore {
         let audible_preroll = (family == VoiceFamily::Sv2
             && start_seconds >= self.visible_begin_seconds.max(0.0))
             .then_some(usize::from(has_alignment_prefix));
-        super::records::link_sustains(duration_tree,&mut records,&mut notes,family)?;
+        let retake_seeds:Vec<_>=source.iter().map(|note|note.retake_seeds).collect();
+        super::records::link_sustains(duration_tree,&mut records,&mut notes,family,&retake_seeds)?;
         super::records::redistribute_onsets(
             duration_tree, &mut records, &mut notes, family, audible_preroll,
         )?;
@@ -226,7 +227,7 @@ impl ExplicitScore {
             records,
             notes,
             source_note_ids: source.iter().map(|note| note.source_note_id).collect(),
-            retake_seeds: source.iter().map(|note| note.retake_seeds).collect(),
+            retake_seeds,
             start_seconds,
             visible_begin_seconds: self.visible_begin_seconds,
             visible_end_seconds: self.visible_end_seconds,
