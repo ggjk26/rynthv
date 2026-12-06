@@ -86,6 +86,17 @@ impl SpectralControlFilter {
             return Ok(());
         }
         let count = self.frequencies.len();
+        let reference = crate::synthesis::execution::reference_dsp();
+        // A muted component has no spectral contribution, regardless of
+        // formant or tension controls. Avoid reconstructing its response.
+        let component_gain = match self.component {
+            Component::Primary => voice.primary_gain,
+            Component::Secondary => voice.secondary_gain,
+        };
+        if !reference && component_gain == 0.0 {
+            spectrum.fill([0.0; 2]);
+            return Ok(());
+        }
         // Do not switch the entire formant warp on at a 1% threshold.
         // Smoothly introduce it over a small interval, so slow gender
         // automation cannot produce an abrupt spectral step.
@@ -106,6 +117,21 @@ impl SpectralControlFilter {
                 value[1] *= gain;
                 if !value[0].is_finite() || !value[1].is_finite() {
                     return Err(VoiceError::new("Vocoder voice gain produced a non-finite response"));
+                }
+            }
+            return Ok(());
+        }
+        // Breathiness/voicing alone is a frequency-dependent real gain.
+        // No formant warp means no need to take log magnitude, reconstruct
+        // phase, or introduce a positive floor at exactly silent bins.
+        if !reference && !warp && matches!(self.component, Component::Secondary) {
+            for (i, value) in spectrum.iter_mut().enumerate() {
+                let frequency = self.frequencies.get(i).copied().unwrap_or(self.nyquist_hz);
+                let gain = secondary_spectral_gain(voice.primary_gain, voice.secondary_gain, frequency);
+                value[0] *= gain;
+                value[1] *= gain;
+                if !value[0].is_finite() || !value[1].is_finite() {
+                    return Err(VoiceError::new("Vocoder aspiration gain produced a non-finite response"));
                 }
             }
             return Ok(());
@@ -314,6 +340,36 @@ mod tests {
             f0_hz: 440.0, shape: 1.0,
         }).unwrap();
         assert_eq!(spectrum, [[0.15, -0.35]; 5]);
+    }
+
+    #[test]
+    fn aspiration_gain_preserves_complex_bins_and_exact_spectral_zeros() {
+        let mut filter = SpectralControlFilter::new(Component::Secondary, 48_000, 64);
+        let voice = VoiceControl { primary_gain: 0.8, secondary_gain: 0.3, ..VoiceControl::default() };
+        let mut spectrum = [[0.3, -0.7]; 33];
+        spectrum[0] = [0.0, 0.0];
+        spectrum[12] = [1e-40, -1e-40];
+        let original = spectrum;
+        filter.apply(&mut spectrum, SpectralControl { voice, f0_hz: 220.0, shape: 1.0 }).unwrap();
+        for (i, (actual, before)) in spectrum.iter().zip(original).enumerate() {
+            let gain = secondary_spectral_gain(0.8, 0.3, i as f32 * 750.0);
+            assert_eq!(*actual, [before[0] * gain, before[1] * gain]);
+        }
+        assert_eq!(spectrum[0], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn muted_component_does_not_reconstruct_warped_spectrum() {
+        for component in [Component::Primary, Component::Secondary] {
+            let mut filter = SpectralControlFilter::new(component, 48_000, 64);
+            let mut spectrum = [[f32::MAX, f32::MAX]; 33];
+            filter.apply(&mut spectrum, SpectralControl {
+                voice: VoiceControl { primary_gain: 0.0, secondary_gain: 0.0,
+                    formant_ratio: 1.2, tension: 0.4 },
+                f0_hz: 440.0, shape: 1.0,
+            }).unwrap();
+            assert_eq!(spectrum, [[0.0; 2]; 33]);
+        }
     }
 
     #[test]

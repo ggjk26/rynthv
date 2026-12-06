@@ -1,7 +1,8 @@
 //! Frame-boundary seed events for acoustic noise streams.
 //!
-//! Equal adjacent seeds are distinct reset events. A zero-length segment also
-//! remains an event: the source advances at most one segment per output frame.
+//! Equal adjacent seeds are distinct reset events. The recovered reference
+//! advances at most one segment per frame; aligned playback can consume all
+//! coincident events without delaying a positive-length segment.
 
 use std::fmt;
 
@@ -105,6 +106,21 @@ impl SeedSource {
         let seed = self.seeds[self.next];
         self.next += 1;
         Some(seed)
+    }
+
+    /// Advance one frame and consume every seed event due at its absolute
+    /// position. Zero-length segments cannot delay subsequent audible
+    /// segments. Only the final event is needed when no sample is drawn
+    /// between reseeds. The recovered one-event protocol remains available
+    /// through next_event() for reference comparisons.
+    pub(crate) fn next_aligned_event(&mut self) -> Option<u32> {
+        self.frame = self.frame.wrapping_add(1);
+        let mut event = None;
+        while self.next < self.boundaries.len() && self.boundaries[self.next] <= self.frame {
+            event = Some(self.seeds[self.next]);
+            self.next += 1;
+        }
+        event
     }
 }
 
@@ -220,4 +236,31 @@ fn validate_lengths(count: usize, lengths: &[usize]) -> Result<(), SeedError> {
         return Err(SeedError::FrameCountOverflow);
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod aligned_tests {
+    use super::*;
+
+    #[test]
+    fn coincident_boundaries_select_the_audible_segment_without_delay() {
+        let mut source = SeedSource::new(&[9, 11, 12, 0, 14, 15], &[0, 2, 0, 0, 3, 1]).unwrap();
+        let events: Vec<_> = (0..6).map(|_| source.next_aligned_event()).collect();
+        assert_eq!(events, vec![Some(11), None, Some(14), None, None, Some(15)]);
+        let mut zero = SeedSource::new(&[1, 0], &[0, 1]).unwrap();
+        assert_eq!(zero.next_aligned_event(), Some(0));
+    }
+
+    #[test]
+    fn aligned_events_match_reference_when_all_segments_have_frames() {
+        let mut reference = SeedSource::new(&[4, 4, 0, 9], &[2, 1, 4, 1]).unwrap();
+        let mut aligned = reference.clone();
+        for _ in 0..8 {
+            assert_eq!(aligned.next_aligned_event(), reference.next_event());
+        }
+        let mut reference = SeedSource::new(&[1, 2], &[0, 2]).unwrap();
+        assert_eq!(reference.next_event(), Some(1));
+        assert_eq!(reference.next_event(), Some(2));
+    }
 }

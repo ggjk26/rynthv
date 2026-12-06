@@ -151,6 +151,20 @@ impl ExplicitScore {
                     note.id
                 )));
             }
+            let detune = note
+                .extensions
+                .get("detune")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or_default();
+            let pitch = note
+                .pitch
+                .checked_add(input.pitch_offset)
+                .filter(|pitch| (0..=127).contains(pitch))
+                .map(|pitch| f64::from(pitch) + detune / 100.0)
+                .filter(|pitch| (0.0..=127.0).contains(pitch))
+                .ok_or_else(|| {
+                    VoiceError::new(format!("Note {} pitch is outside MIDI range", note.id))
+                })? as f32;
             let previous_count = score.notes.len();
             if gap_seconds > 0.0 {
                 // SV1 gaps are flagged rest records (kind 1); SV2 gaps
@@ -160,7 +174,9 @@ impl ExplicitScore {
                     retake_seeds: Default::default(),
                     performance: Default::default(),
                     duration_seconds: gap_seconds,
-                    pitch: previous_pitch,
+                    // Match the SV2 reference frontend: the following note owns
+                    // the rest pitch context. Native DDS retains the prior pitch.
+                    pitch: if family == VoiceFamily::Sv1 { previous_pitch } else { pitch },
                     phones: vec![ScorePhone {
                                 duration_seconds: None,
                         language: language.id().to_owned(),
@@ -176,20 +192,6 @@ impl ExplicitScore {
                     part_index: 0,
                 });
             }
-            let detune = note
-                .extensions
-                .get("detune")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or_default();
-            let pitch = note
-                .pitch
-                .checked_add(input.pitch_offset)
-                .filter(|pitch| (0..=127).contains(pitch))
-                .map(|pitch| f64::from(pitch) + detune / 100.0)
-                .filter(|pitch| (0.0..=127.0).contains(pitch))
-                .ok_or_else(|| {
-                    VoiceError::new(format!("Note {} pitch is outside MIDI range", note.id))
-                })? as f32;
             let extension = crate::model::is_sustain_lyric(&note.lyrics);
             // Imported note boundaries can differ by less than the 5 ms model
             // frame. Keep the gap on the score clock and carry only the phone.
@@ -205,13 +207,14 @@ impl ExplicitScore {
             let note_language = if extension {
                 lexicon.note_language(note, inherited_language, dictionary, false)?
             } else { note_language };
+            let alphabet=options::alphabet(input,note);
             let explicit = note.phonemes.trim();
             let placeholder = sustain_placeholder(explicit);
             let syllables = if extension {
                 let override_phones = if placeholder {
                     None
                 } else {
-                    super::pronunciation::split_phones(explicit, note_language, duration_tree)?
+                    super::pronunciation::split_input_phones(explicit,note_language,lexicon,alphabet,duration_tree)?
                 };
                 match override_phones {
                     Some(phones) => phones,
@@ -228,6 +231,7 @@ impl ExplicitScore {
                     dictionary,
                     word_part.as_deref(),
                     input.singing_style.uses_older_initials() && note.musical_type == "singing",
+                    alphabet,
                     duration_tree,
                 )?
             };
@@ -580,6 +584,42 @@ mod sustain_tests {
     }
 
     #[test]
+    fn sustain_chains_preserve_rap_and_accent_boundaries() {
+        let tree = crate::synthesis::voice::test_sustain_phone_tree().unwrap();
+        let frontend = LyricFrontend::new(None, "japanese", &["japanese".into()]).unwrap();
+        let mut project = Project::default();
+        for (index, lyric) in [".a", "-", "-", "-", "-", "-"].into_iter().enumerate() {
+            let mut note = Note::new(index as i64 * QUARTER, QUARTER, 60 + index as i32);
+            note.lyrics = lyric.into();
+            project.tracks[0].main_group.notes.push(note);
+        }
+        let mut planner = Planner::default();
+        let plan = planner.update(&project, 1, |_| None);
+        let input = &plan.requests.values().next().unwrap().input;
+        for family in [VoiceFamily::Sv2Compatible, VoiceFamily::Sv2] {
+            let mut score = ExplicitScore::from_owner(input, &frontend, &tree, family).unwrap();
+            let ids: Vec<_> = score.notes.iter().map(|note| note.source_note_id).collect();
+            score.notes[1].performance.mode = crate::model::NoteMode::Rap;
+            score.notes[2].performance.mode = crate::model::NoteMode::Rap;
+            score.notes[4].tag = Some("2".into());
+            score.notes[5].tag = Some("2".into());
+            let prepared = score.prepare(&tree, family).unwrap();
+            let rows: Vec<_> = ids.iter().map(|id| {
+                prepared.source_note_ids.iter().position(|source| source == id).unwrap()
+            }).collect();
+            for &row in &rows[..5] {
+                assert!(!prepared.records[row].phones.is_empty());
+            }
+            for &row in &rows[..4] {
+                assert!(prepared.records[row].linked_durations_seconds.is_empty());
+            }
+            assert_eq!(prepared.records[rows[4]].linked_durations_seconds.len(), 1);
+            assert!(prepared.records[rows[5]].phones.is_empty());
+            assert_eq!(prepared.notes[rows[5]].pitch, 65.0);
+        }
+    }
+
+    #[test]
     fn sustain_retake_boundary_is_preserved(){
         let tree=crate::synthesis::voice::test_sustain_phone_tree().unwrap();
         let frontend=LyricFrontend::new(None,"japanese",&["japanese".into()]).unwrap();
@@ -628,7 +668,7 @@ mod sustain_tests {
             (6, 60, "br", "", "br", 0),
             (7, 60, "-", "", "sil", 0),
             (8, 62, ".e", "", "e", 0),
-            (10, 62, "-", "", "sil", 0),
+            (10, 74, "-", "", "sil", 0),
         ];
         let mut expected = Vec::new();
         for (beat,pitch,lyric,phonemes,token,kind) in source {
@@ -652,6 +692,11 @@ mod sustain_tests {
                     assert_eq!(record.phones.len(),1);
                 }
             }
+            let gaps: Vec<_> = score.notes.iter().filter(|n| n.source_note_id.is_none()).collect();
+            assert_eq!(gaps.len(), 1);
+            assert_eq!(gaps[0].pitch, if family == VoiceFamily::Sv1 { 62.0 } else { 74.0 });
+            assert_eq!(gaps[0].phones[0].token, "sil");
+            assert_eq!(gaps[0].kind, u32::from(family == VoiceFamily::Sv1));
             // Run the real score preparation, including boundary padding,
             // linked duration ownership and onset redistribution for all families.
             let prepared = score.prepare(&tree, family).unwrap();

@@ -5,7 +5,7 @@ mod parameter;
 mod style;
 
 pub(super) use numeric::ControlResponse;
-pub(super) use parameter::parameter_slider;
+pub(super) use parameter::{parameter_slider,parameter_knob};
 pub(super) use style::style;
 
 use crate::ui::{icons::Icon, theme::*};

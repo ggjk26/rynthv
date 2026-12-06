@@ -8,7 +8,7 @@ use crate::synthesis::{
 };
 
 use super::{
-    excitation::Excitation,
+    excitation::{Excitation, ExcitationFrame},
     gain_filter::GainFilter,
     interpolation::{SpectralFilterConfig, SpectralFilterStream},
     postfilter::Postfilter,
@@ -19,6 +19,7 @@ use super::{
 
 pub(crate) struct SignalStream {
     source: Excitation,
+    modulation_pitch: ModulationPitch,
     gain: GainFilter,
     harmonic_filter: SpectralFilterStream,
     modulated_filter: SpectralFilterStream,
@@ -67,6 +68,7 @@ impl SignalStream {
         };
         Ok(Self {
             source: Excitation::new(hop, period, stage.config.excitation_log_gain.exp())?,
+            modulation_pitch: ModulationPitch::new(crate::synthesis::execution::reference_dsp()),
             gain: GainFilter::prepare(stage.tree, stage.modules.coefficients, hop, period)?,
             harmonic_filter: make_filter(stage.modules.harmonic_filter, Component::Primary)?,
             modulated_filter: make_filter(stage.modules.third_filter, Component::Primary)?,
@@ -104,11 +106,11 @@ impl SignalStream {
             queue.push(spectrum)?;
         }
         let excited = self.source.process(&parameters.excitation, end)?;
-        let fundamental = parameters
-            .excitation
-            .iter()
-            .map(|frame| frame.f0_hz)
-            .collect::<Vec<_>>();
+        // The first unvoiced window still overlaps the preceding audible LF
+        // window. Keep its modulation oscillator on that voiced frequency,
+        // matching Excitation's phase advance, rather than a placeholder F0.
+        // Both streams preserve their own state across input batches.
+        let fundamental = self.modulation_pitch.frequencies(&parameters.excitation);
         let excitation = Sequence::from_values(self.hop, excited.samples)?;
         self.source_harmonic.push(excitation.clone())?;
         self.source_modulated.push(excitation.clone())?;
@@ -197,4 +199,70 @@ fn take_controls(
         ));
     }
     Ok(queue.drain(..frames).collect())
+}
+
+
+/// The raw LF and learned harmonic modulation share a phase clock. Only the
+/// first unvoiced frame carries an audible previous LF half-window; after
+/// that no frequency is held across the unvoiced gap. Reference mode keeps
+/// the serialized program's original physical F0 inputs.
+struct ModulationPitch {
+    reference: bool,
+    previous_voiced_hz: Option<f32>,
+}
+
+impl ModulationPitch {
+    fn new(reference: bool) -> Self {
+        Self { reference, previous_voiced_hz: None }
+    }
+
+    fn frequencies(&mut self, frames: &[ExcitationFrame]) -> Vec<f32> {
+        frames.iter().map(|frame| {
+            if self.reference {
+                return frame.f0_hz;
+            }
+            if frame.voicing > 0.0 {
+                self.previous_voiced_hz = Some(frame.f0_hz);
+                frame.f0_hz
+            } else {
+                self.previous_voiced_hz.take().unwrap_or(frame.f0_hz)
+            }
+        }).collect()
+    }
+}
+
+#[cfg(test)]
+mod modulation_pitch_tests {
+    use super::*;
+
+    fn frame(f0_hz: f32, voicing: f32) -> ExcitationFrame {
+        ExcitationFrame { f0_hz, shape: 1.0, voicing }
+    }
+
+    #[test]
+    fn release_window_does_not_use_unvoiced_placeholder_pitch() {
+        let frames = [
+            frame(220.0, 1.0), frame(235.0, 0.2),
+            frame(100.0, 0.0), frame(90.0, 0.0),
+            frame(330.0, 0.4), frame(340.0, 1.0),
+        ];
+        let expected = vec![220.0, 235.0, 235.0, 90.0, 330.0, 340.0];
+        assert_eq!(ModulationPitch::new(false).frequencies(&frames), expected);
+        let mut split = ModulationPitch::new(false);
+        let mut actual = split.frequencies(&frames[..2]);
+        assert!(split.frequencies(&[]).is_empty());
+        actual.extend(split.frequencies(&frames[2..3]));
+        actual.extend(split.frequencies(&frames[3..]));
+        assert_eq!(actual, expected);
+        assert_eq!(ModulationPitch::new(true).frequencies(&frames),
+            vec![220.0, 235.0, 100.0, 90.0, 330.0, 340.0]);
+    }
+
+    #[test]
+    fn initial_unvoiced_frames_and_restarts_do_not_hold_stale_pitch() {
+        let mut clock = ModulationPitch::new(false);
+        assert_eq!(clock.frequencies(&[frame(100.0, 0.0), frame(200.0, 1.0),
+            frame(100.0, 0.0), frame(100.0, 0.0), frame(400.0, 1.0)]),
+            vec![100.0, 200.0, 200.0, 100.0, 400.0]);
+    }
 }

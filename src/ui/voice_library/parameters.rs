@@ -36,6 +36,9 @@ pub(super) fn styles(app: &mut App, ui: &mut Ui) {
         weak(ui, lang.text("此歌声没有可用的唱法", "No vocal styles available for this voice", "この歌声には使用可能な歌唱スタイルがありません"));
         return;
     }
+    if let Some(current_state)=&current {
+        if presets(app,ui,current_state,&styles,components){current=state(app,ui);}
+    }
     let enabled = current.is_some() && interaction::editable(app, ui);
     let target = target_id(app);
     ui.push_id(target, |ui| {
@@ -63,6 +66,66 @@ pub(super) fn styles(app: &mut App, ui: &mut Ui) {
             );
         }
     });
+}
+
+fn presets(app:&mut App,ui:&mut Ui,state:&VoiceParameterState,styles:&[String],components:[bool;3])->bool{
+    let Some(voice)=app.voice_selection() else{return false;};
+    let lang=app.preferences.language;
+    let editable=interaction::editable(app,ui)&&!app.editor.is_editing();
+    let id=target_id(app).with("preset-name");
+    let mut name=ui.data(|d|d.get_temp::<String>(id).unwrap_or_default());
+    let existing=app.preferences.vocal_mode_presets.iter().enumerate()
+        .filter(|(_,preset)|preset.voice==voice).map(|(i,p)|(i,p.clone())).collect::<Vec<_>>();
+    let mut apply=None;
+    let mut delete=None;
+    let mut save=false;
+    ui.collapsing(lang.text("自定义唱法预设","Custom vocal mode presets","カスタム歌唱スタイル"),|ui|{
+        if !state.values.vocal_mode_preset.is_empty(){
+            weak(ui,format!("{}: {}",lang.text("当前预设","Current preset","現在のプリセット"),state.values.vocal_mode_preset));
+        }
+        ui.add_enabled_ui(editable,|ui|{
+            ui.horizontal(|ui|{
+                ui.add(TextEdit::singleline(&mut name).hint_text(lang.text("预设名称","Preset name","プリセット名")).char_limit(64).desired_width((ui.available_width()-70.0).max(40.0)));
+                save=ui.add_enabled(!name.trim().is_empty()&&name.trim().len()<=128
+                    &&styles.len()<=256&&app.preferences.vocal_mode_presets.len()<128
+                    &&!existing.iter().any(|(_,p)|p.name==name.trim()),
+                    Button::new(lang.text("新建","Save new","新規保存"))).clicked();
+            });
+            for (index,preset) in &existing{
+                ui.horizontal(|ui|{
+                    let valid=preset.valid_for(&voice,styles,components);
+                    let response=ui.add_enabled(valid,Button::new(&preset.name));
+                    if response.clicked(){apply=Some(preset.clone());}
+                    if !valid{response.on_disabled_hover_text(lang.text("声库唱法列表或组件不匹配","Voice mode catalogue or components differ","歌唱スタイルまたは成分が一致しません"));}
+                    if ui.small_button(lang.text("删除","Delete","削除")).clicked(){delete=Some(*index);}
+                });
+            }
+        });
+        weak(ui,lang.text("仅保存此声库版本的唱法数值；不修改音高曲线或其它歌声参数。","Stores only mode values for this voice revision, not pitch curves or other voice controls.","この歌声バージョンのスタイル値のみ保存します。ピッチ曲線や他のパラメーターは変更しません。"));
+    });
+    if save{
+        let modes=styles.iter().map(|style|{
+            let mut values=state.values.style(style,components).as_array();
+            for i in 0..3{if !components[i]{values[i]=0.0;}}
+            (style.clone(),values)
+        }).collect();
+        let preset=crate::ui::settings::VocalModePreset{voice:voice.clone(),name:name.trim().to_owned(),modes,components};
+        if preset.valid_for(&voice,styles,components){
+            app.preferences.vocal_mode_presets.push(preset);
+            name.clear();
+        }
+    }
+    ui.data_mut(|d|d.insert_temp(id,name));
+    if let Some(index)=delete{app.preferences.vocal_mode_presets.remove(index);}
+    if let Some(preset)=apply{
+        if !preset.valid_for(&voice,styles,components){return false;}
+        app.commit_lyric();
+        match app.editor.apply_vocal_mode_preset(&preset.name,&preset.modes,styles,components){
+            Ok(())=>return true,
+            Err(error)=>app.error=Some(error),
+        }
+    }
+    false
 }
 
 fn unsupported_styles(
@@ -143,6 +206,16 @@ fn sliders(app: &mut App, ui: &mut Ui, parameters: &[VoiceParameter]) {
     interaction::prepare(app, ui.ctx());
     let state = state(app, ui);
     let enabled = state.is_some() && interaction::editable(app, ui);
+    // Presentation only: both layouts edit the same project fields and
+    // share the existing gesture/undo transaction. Never switch mid-gesture.
+    let mut rotary=app.preferences.voice_parameter_knobs;
+    ui.add_enabled_ui(!app.editor.is_editing(),|ui|{
+        ui.horizontal(|ui|{
+            ui.selectable_value(&mut rotary,false,lang.text("滑块","Sliders","スライダー"));
+            ui.selectable_value(&mut rotary,true,lang.text("旋钮","Knobs","ノブ"));
+        });
+    });
+    app.preferences.voice_parameter_knobs=rotary;
     let target = target_id(app);
     ui.push_id(target, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -154,7 +227,7 @@ fn sliders(app: &mut App, ui: &mut Ui, parameters: &[VoiceParameter]) {
             let id = ui.make_persistent_id(parameter.key());
             let response = ui
                 .add_enabled_ui(enabled, |ui| {
-                    widgets::parameter_slider(ui, parameter, &mut value, lang)
+                    if rotary {widgets::parameter_knob(ui,parameter,&mut value,lang)}else{widgets::parameter_slider(ui, parameter, &mut value, lang)}
                 })
                 .inner;
             interaction::apply(

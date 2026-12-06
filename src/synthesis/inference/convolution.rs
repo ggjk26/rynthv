@@ -10,9 +10,9 @@ pub use transpose::{
     TRANSPOSED_CONVOLUTION_TYPE_ID, TransposedConvolution, TransposedConvolutionStream,
 };
 
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::{Arc, OnceLock}};
 
-use super::matrix::{DenseMatrix, MatrixError, check_length};
+use super::{affine::{Affine, device}, matrix::{DenseMatrix, MatrixError, check_length}};
 use packing::PackedWeights;
 
 pub const CONVOLUTION_TYPE_ID: [u8; 16] = [
@@ -119,6 +119,9 @@ pub struct Convolution {
     config: ConvolutionConfig,
     weights: PackedWeights,
     bias: Option<Arc<[f32]>>,
+    // Lazily decode only GPU-eligible layers; stream clones share the ID
+    // and the immutable lowered weights used by the device cache.
+    device_affine: Arc<OnceLock<Affine>>,
 }
 
 impl Convolution {
@@ -144,6 +147,7 @@ impl Convolution {
             config,
             weights: PackedWeights::new(&taps)?,
             bias,
+            device_affine: Arc::new(OnceLock::new()),
         })
     }
 
@@ -186,6 +190,116 @@ impl Convolution {
         Ok(input.len() / self.input_channels())
     }
 
+    /// Decode packed taps into output-major [output, tap, input] weights.
+    /// This is a lossless layout conversion, not new quantization.
+    fn lowered_affine(&self) -> Result<&Affine, MatrixError> {
+        if let Some(affine) = self.device_affine.get() {
+            return Ok(affine);
+        }
+        let inputs = self.input_channels();
+        let outputs = self.output_channels();
+        let width = inputs.checked_mul(self.config.kernel).ok_or(MatrixError::InvalidShape)?;
+        let count = width.checked_mul(outputs).ok_or(MatrixError::InvalidShape)?;
+        let mut values = vec![0.0; count];
+        let lanes = packing::OUTPUT_BLOCK;
+        if let Some(blocks) = self.weights.blocks() {
+            for (block, weights) in blocks.enumerate() {
+                for (i, row) in weights.chunks_exact(lanes).enumerate() {
+                    for (lane, &weight) in row.iter().enumerate() {
+                        let output = block * lanes + lane;
+                        if output < outputs { values[output * width + i] = weight; }
+                    }
+                }
+            }
+        } else {
+            for block in 0..outputs.div_ceil(lanes) {
+                for tap in 0..self.config.kernel {
+                    let (weights, scales) = self.weights.compact_tap(block, tap);
+                    for (i, row) in weights.chunks_exact(lanes).enumerate() {
+                        for (lane, &weight) in row.iter().enumerate() {
+                            let output = block * lanes + lane;
+                            if output < outputs {
+                                values[output * width + tap * inputs + i] =
+                                    f32::from(weight) * scales[lane];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let affine = Affine::new(DenseMatrix::from_float(outputs, width, values.into())?, self.bias.clone())?;
+        let _ = self.device_affine.set(affine);
+        Ok(self.device_affine.get().expect("initialized device affine"))
+    }
+
+    /// Materialize just the requested output windows. Padding, stride and
+    /// dilation are owned by the existing stream, not by the device worker.
+    fn lower_windows(&self, pending: &[f32], first: usize, frames: usize, target: &mut Vec<f32>) {
+        let inputs = self.input_channels();
+        let width = self.config.kernel * inputs;
+        target.clear();
+        target.resize(frames * width, 0.0);
+        for (frame, row) in target.chunks_exact_mut(width).enumerate() {
+            let base = (first + frame) * self.config.stride;
+            for (tap, dst) in row.chunks_exact_mut(inputs).enumerate() {
+                let start = (base + tap * self.config.dilation) * inputs;
+                if let Some(src) = pending.get(start..start + inputs) {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+    }
+
+    fn try_device(&self, pending: &[f32], frames: usize, output: &mut [f32]) -> Result<bool, ConvolutionError> {
+        use crate::synthesis::{execution, inference::quantized::Kernel, tuning};
+        if frames < 8 || execution::kernel() != Kernel::Precise
+            || execution::reference_dsp() || tuning::active().backend == tuning::Backend::Cpu {
+            return Ok(false);
+        }
+        let width = self.input_channels().checked_mul(self.config.kernel).ok_or(MatrixError::InvalidShape)?;
+        let outputs = self.output_channels();
+        let macs = width.checked_mul(outputs).ok_or(MatrixError::InvalidShape)?;
+        // Bound additional host weights (32 MiB per eligible operator) and
+        // transfer buffers. Small batches keep the packed CPU SIMD path.
+        if macs > 8 * 1024 * 1024 || frames.saturating_mul(macs) < 16 * 1024 * 1024 {
+            return Ok(false);
+        }
+        let cancellation = execution::current();
+        let check = || {
+            if cancellation.as_ref().is_some_and(execution::Cancellation::is_cancelled) {
+                Err(ConvolutionError::Cancelled)
+            } else { Ok(()) }
+        };
+        check()?;
+        let affine = self.lowered_affine()?;
+        let chunk = (4 * 1024 * 1024 / width.max(outputs)).max(1).min(frames);
+        let mut windows = Vec::new();
+        let mut cpu = vec![0.0; outputs];
+        for first in (0..frames).step_by(chunk) {
+            check()?;
+            let count = chunk.min(frames - first);
+            self.lower_windows(pending, first, count, &mut windows);
+            let target = &mut output[first * outputs..(first + count) * outputs];
+            let success = device::run(affine, &windows, target);
+            check()?;
+            if !success { return Ok(false); }
+            // The worker validates the affine projection. Also compare
+            // representative rows against the original packed convolution,
+            // whose reduction order differs from the flattened matrix.
+            for local in [0, count / 2, count - 1] {
+                let start = (first + local) * self.config.stride * self.input_channels();
+                let source = pending.get(start..).unwrap_or(&[]);
+                self.weights.execute_pending(self.config, source, &mut cpu, self.bias.as_deref())?;
+                if cpu.iter().zip(&target[local * outputs..(local + 1) * outputs])
+                    .any(|(&a, &b)| !a.is_finite() || !b.is_finite()
+                        || (a - b).abs() > 2e-4 + 2e-4 * a.abs()) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Queue already contains the left padding. Missing trailing rows are zero.
     fn execute_pending(
         &self,
@@ -209,6 +323,11 @@ impl Convolution {
                 .ok_or(MatrixError::InvalidShape)?;
         }
         let mut output = vec![0.0; length];
+        if self.try_device(pending, frames, &mut output)? {
+            return Ok(output);
+        }
+        // Any rejected device chunk recomputes the whole batch with the
+        // original convolution kernel, not the lowered affine CPU kernel.
         self.weights
             .execute_pending(self.config, pending, &mut output, self.bias.as_deref())?;
         Ok(output)
@@ -218,6 +337,45 @@ impl Convolution {
 #[cfg(test)]
 mod compact_batch_tests {
     use super::*;
+    #[test]
+    fn lowered_windows_match_packed_convolution_for_float_and_compact_taps() {
+        for compact in [false, true] {
+            for (stride, padding, dilation) in [(1, 2, 2), (2, 2, 1), (1, 0, 1)] {
+                let (inputs, outputs) = (5, 11);
+                let taps = (0..3).map(|tap| {
+                    if compact {
+                        let weights: Vec<u8> = (0..inputs * outputs).map(|i| ((i*37+tap*19)%251) as u8).collect();
+                        DenseMatrix::from_quantized(outputs, inputs, 8, 7, &vec![0.1; outputs], &weights).unwrap()
+                    } else {
+                        let weights: Vec<f32> = (0..inputs * outputs).map(|i| ((i+tap*13) as f32*0.37).sin()*0.1).collect();
+                        DenseMatrix::from_float(outputs, inputs, weights.into()).unwrap()
+                    }
+                }).collect();
+                let op = Convolution::new(ConvolutionConfig { kernel: 3, stride, padding, dilation },
+                    taps, Some(vec![0.012; outputs].into())).unwrap();
+                let data: Vec<f32> = (0..19*inputs).map(|i| (i as f32*0.11).sin()).collect();
+                let mut pending = vec![0.0; padding * inputs];
+                pending.extend(&data);
+                let frames = op.output_frames(19).unwrap();
+                let mut expected = vec![0.0; frames*outputs];
+                op.weights.execute_pending(op.config, &pending, &mut expected, op.bias.as_deref()).unwrap();
+                let affine = op.lowered_affine().unwrap();
+                assert!(std::ptr::eq(affine, op.lowered_affine().unwrap()));
+                let cloned = op.clone();
+                assert!(std::ptr::eq(affine, cloned.lowered_affine().unwrap()));
+                let mut actual = vec![0.0; frames*outputs];
+                let mut windows = Vec::new();
+                for first in (0..frames).step_by(4) {
+                    let count = 4.min(frames-first);
+                    op.lower_windows(&pending, first, count, &mut windows);
+                    affine.execute_batch(&windows, &mut actual[first*outputs..(first+count)*outputs], count).unwrap();
+                }
+                assert!(actual.iter().zip(&expected).all(|(a,b)| (a-b).abs() < 1e-5),
+                    "compact={compact}, stride={stride}, dilation={dilation}");
+            }
+        }
+    }
+
     #[test]
     fn compact_batch_is_bitwise_equal_to_single_frame_streaming() {
         // Odd channel counts, dilation, stride, bias, missing right padding,

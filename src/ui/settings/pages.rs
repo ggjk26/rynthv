@@ -79,6 +79,9 @@ pub(super) fn general(app: &mut App, ui: &mut Ui) {
     section(ui, lang.text("帮助和指导", "Help & guidance", "ヘルプとガイド"));
     toggle(ui, lang.text("显示状态栏", "Show status bar", "ステータスバーを表示"), &mut app.preferences.show_status_bar);
     toggle(ui, lang.text("显示控件操作提示", "Show control hints", "操作ヒントを表示"), &mut app.preferences.control_hints);
+    ui.add_enabled_ui(!app.editor.is_editing(), |ui| {
+        toggle(ui,lang.text("歌声参数使用旋钮","Use rotary voice controls","歌声パラメーターをノブで調整"),&mut app.preferences.voice_parameter_knobs);
+    });
     section(ui, lang.text("工作区", "Workspace", "ワークスペース"));
     row(ui, lang.text("工具列宽度", "Tool panel width", "ツールパネルの幅"), |ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - 55.0).max(40.0);

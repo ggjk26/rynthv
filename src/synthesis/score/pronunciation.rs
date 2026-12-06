@@ -1,4 +1,4 @@
-use super::LyricFrontend;
+use super::{LyricFrontend,lyrics::Alphabet};
 use crate::{
     model::{Language, PronunciationDictionary},
     synthesis::{
@@ -16,6 +16,7 @@ pub(super) fn resolve_note(
     dictionary: Option<&PronunciationDictionary>,
     word_part: Option<&[String]>,
     keep_older_initials: bool,
+    alphabet:Alphabet,
     tree: &PreparedTree,
 ) -> Result<Syllables> {
     let lyric = note.lyrics.trim();
@@ -43,13 +44,15 @@ pub(super) fn resolve_note(
         && dictionary_reading.is_none()
         && super::singing_style::guoyin::has_older_initial(lyric)
     {
-        read_lyric(lyric, language, frontend, true, tree)?
+        read_lyric(lyric, language, frontend, true, alphabet, tree)?
     } else {
         None
     };
     if resolved.is_none() {
-        for reading in std::iter::once(explicit).chain(dictionary_reading) {
-            if let Some(syllables) = split_phones(reading, language, tree)? {
+        // The project dictionary has no per-entry alphabet metadata yet;
+        // do not reinterpret its native tokens using an unrelated note tag.
+        for (reading,source) in std::iter::once((explicit,alphabet)).chain(dictionary_reading.map(|r|(r,Alphabet::Native))) {
+            if let Some(syllables) = split_input_phones(reading, language, frontend, source, tree)? {
                 resolved = Some(syllables);
                 break;
             }
@@ -66,7 +69,7 @@ pub(super) fn resolve_note(
     }
     let syllables = match resolved {
         Some(syllables) => syllables,
-        None => read_lyric(lyric, language, frontend, keep_older_initials, tree)?
+        None => read_lyric(lyric, language, frontend, keep_older_initials, alphabet, tree)?
             .unwrap_or_else(|| vec![vec!["sil".to_owned()]]),
     };
     if note
@@ -86,6 +89,7 @@ fn read_lyric(
     language: Language,
     frontend: &LyricFrontend,
     keep_older_initials: bool,
+    alphabet:Alphabet,
     tree: &PreparedTree,
 ) -> Result<Option<Syllables>> {
     let mut result = Vec::new();
@@ -103,7 +107,7 @@ fn read_lyric(
             } else {
                 (part, "")
             };
-            let Some(syllables) = split_phones(reading, language, tree)? else {
+            let Some(syllables) = split_input_phones(reading, language,frontend,alphabet,tree)? else {
                 return Ok(None);
             };
             result.extend(syllables);
@@ -125,6 +129,13 @@ fn read_lyric(
                 eprintln!("RynthV: unresolved {} lyric {lyric:?}",language.id());
                 return Ok(None);
             };
+            // Existing automatic dictionaries produce legacy tokens. Only
+            // replace missing local spellings through verified aliases.
+            for token in syllables.iter_mut().flatten(){
+                if !supported_phone(&tree.resolve_phone(language.id(),token)?,language,token){
+                    if let Some(mapped)=frontend.input_phone(language,token,Alphabet::Original,tree)?{*token=mapped;}
+                }
+            }
             if !supported_reading(&syllables,language,tree)?{
                 eprintln!("RynthV: {} lyric {lyric:?} contains unsupported local phonemes",language.id());
                 return Ok(None);
@@ -136,6 +147,18 @@ fn read_lyric(
         }
     }
     Ok((!result.is_empty()).then_some(result))
+}
+
+pub(super) fn split_input_phones(reading:&str,language:Language,frontend:&LyricFrontend,alphabet:Alphabet,tree:&PreparedTree)->Result<Option<Syllables>>{
+    if alphabet==Alphabet::Native{return split_phones(reading,language,tree);}
+    let reading=reading.trim();
+    let reading=reading.strip_prefix('.').unwrap_or(reading);
+    let mut native=Vec::new();
+    for token in reading.split_whitespace(){
+        let Some(mapped)=frontend.input_phone(language,token,alphabet,tree)? else{return Ok(None);};
+        native.push(mapped);
+    }
+    split_phones(&native.join(" "),language,tree)
 }
 
 pub(super) fn split_phones(
@@ -194,7 +217,7 @@ pub(super) fn split_phones(
 // as a valid native reading. Common control phones can legitimately live
 // only in the unified table.
 fn supported_phone(phone:&crate::synthesis::voice::ResolvedPhone<'_>,language:Language,token:&str)->bool{
-    !phone.used_silence_fallback && (language!=Language::Mandarin ||
+    !phone.used_silence_fallback && (!matches!(language,Language::Mandarin|Language::Spanish|Language::French|Language::German|Language::Portuguese|Language::Italian|Language::Korean) ||
         phone.selected_phone_set.contains(language.id())&&phone.local_stored_index.is_some()
         || matches!(token,"sil"|"pau"|"br"|"cl"|"vf"))
 }

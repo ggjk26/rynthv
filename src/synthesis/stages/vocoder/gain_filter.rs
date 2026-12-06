@@ -157,6 +157,12 @@ impl GainFilter {
                 let cycles_per_sample = f64::from(frequency_hz[frame]) * f64::from(factor)
                     / f64::from(self.effective_sample_rate);
                 let gain = nyquist_gain((2.0 * cycles_per_sample.abs()) as f32);
+                // A fully retired partial cannot contribute audio. Skip it
+                // before exp(), which would otherwise permit infinity * zero
+                // for a large but finite model log amplitude.
+                if gain == 0.0 {
+                    continue;
+                }
                 let amplitude = controls[band].exp() * gain;
                 let phase = phase_cycles[frame] * f64::from(factor) * std::f64::consts::TAU
                     + f64::from(controls[self.factors.len() + band]);
@@ -236,6 +242,20 @@ mod tests {
             first: true,
             finished: false,
         }
+    }
+
+    #[test]
+    fn retired_harmonics_do_not_overflow_at_nyquist() {
+        let mut filter = fixture();
+        // At 10 kHz the 3.5x band is above Nyquist. Its finite
+        // log-amplitude would overflow exp() if evaluated before gating.
+        let ordinary = Sequence::from_values(6, vec![-2.0, -3.0, 0.0, 0.1, 0.2, 0.3]).unwrap();
+        let extreme = Sequence::from_values(6, vec![-2.0, -3.0, 1000.0, 0.1, 0.2, 0.3]).unwrap();
+        let expected = filter.render(&[10_000.0], &[50.0], &ordinary, true).unwrap();
+        filter.reset();
+        let actual = filter.render(&[10_000.0], &[50.0], &extreme, true).unwrap();
+        assert_eq!(actual.values, expected.values);
+        assert!(actual.values.iter().any(|&v| v != 0.0));
     }
 
     #[test]

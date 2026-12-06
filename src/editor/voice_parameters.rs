@@ -89,6 +89,15 @@ impl Editor {
         .is_ok()
     }
 
+    pub fn apply_vocal_mode_preset(&mut self,name:&str,modes:&BTreeMap<String,[f64;3]>,styles:&[String],components:[bool;3])->Result<(),String>{
+        if self.is_editing(){return Err("请先完成当前编辑".into());}
+        if self.current_track().is_instrumental(){return Err("伴奏轨不能设置唱法".into());}
+        self.begin("应用唱法预设");
+        let result=VoiceSettings::apply_vocal_mode_preset(&mut self.voice_target_mut().extra,name,modes,styles,components);
+        if result.is_ok(){self.finish();}else{self.cancel();}
+        result
+    }
+
     pub fn reset_unsupported_vocal_modes(
         &mut self,
         supported_names: &[String],

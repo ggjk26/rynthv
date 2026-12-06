@@ -16,9 +16,38 @@ struct Request {
     result: mpsc::Sender<io::Result<Vec<f32>>>,
 }
 
+type Response = mpsc::Receiver<io::Result<Vec<f32>>>;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+
 struct Worker {
     child: Child,
     requests: mpsc::Sender<Request>,
+    // An obsolete render can stop waiting without interrupting the pipe
+    // protocol. Until this response arrives, new layers use CPU.
+    abandoned: Option<(Response, Instant)>,
+}
+
+enum Awaited {
+    Finished(io::Result<Vec<f32>>),
+    Cancelled,
+}
+
+fn wait_response(response: &Response, deadline: Instant, cancelled: impl Fn() -> bool) -> Awaited {
+    loop {
+        if cancelled() {
+            return Awaited::Cancelled;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Awaited::Finished(Err(io::Error::new(io::ErrorKind::TimedOut, "GPU request timed out")));
+        }
+        match response.recv_timeout(remaining.min(CANCEL_POLL)) {
+            Ok(result) => return Awaited::Finished(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(error) => return Awaited::Finished(Err(io::Error::other(error))),
+        }
+    }
 }
 
 fn message(output: &mut impl Read) -> io::Result<String> {
@@ -127,6 +156,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancelled_wait_does_not_consume_or_publish_late_response() {
+        let (sender, response) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(matches!(wait_response(&response, deadline, || true), Awaited::Cancelled));
+        sender.send(Ok(vec![3.0, 4.0])).unwrap();
+        assert_eq!(response.try_recv().unwrap().unwrap(), vec![3.0, 4.0]);
+    }
+
+    #[test]
+    fn wait_handles_completed_failed_and_expired_requests() {
+        let (sender, response) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        sender.send(Ok(vec![2.0])).unwrap();
+        match wait_response(&response, deadline, || false) {
+            Awaited::Finished(Ok(values)) => assert_eq!(values, vec![2.0]),
+            _ => panic!("expected completed GPU response"),
+        }
+        sender.send(Err(io::Error::other("test failure"))).unwrap();
+        assert!(matches!(wait_response(&response, deadline, || false), Awaited::Finished(Err(_))));
+        match wait_response(&response, Instant::now(), || false) {
+            Awaited::Finished(Err(error)) => assert_eq!(error.kind(), io::ErrorKind::TimedOut),
+            _ => panic!("expected GPU deadline error"),
+        }
+    }
+
+    #[test]
     fn parity_check_accepts_rounding_but_rejects_corruption() {
         assert!(within_tolerance(0.0, 0.00001));
         assert!(within_tolerance(4.0, 4.0001));
@@ -138,6 +193,21 @@ mod tests {
 }
 
 impl Worker {
+    /// Discard an obsolete result without copying any of its rows into a
+    /// later render. Never enqueue another job behind an outstanding one.
+    fn available(&mut self) -> io::Result<bool> {
+        let Some((response, deadline)) = &self.abandoned else { return Ok(true); };
+        match response.try_recv() {
+            Ok(result) => {
+                self.abandoned = None;
+                result.map(|_| true)
+            }
+            Err(mpsc::TryRecvError::Empty) if Instant::now() < *deadline => Ok(false),
+            Err(mpsc::TryRecvError::Empty) => Err(io::Error::new(io::ErrorKind::TimedOut, "Abandoned GPU request timed out")),
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+
     fn start(python: &Path, mode: &str) -> io::Result<(Self, String)> {
         let candidates = python::candidates_for(python, mode);
         if candidates.is_empty() {
@@ -183,7 +253,7 @@ impl Worker {
         let mut input = child.stdin.take().unwrap();
         let mut output = child.stdout.take().unwrap();
         let (requests, jobs) = mpsc::channel::<Request>();
-        let worker = Self { child, requests };
+        let worker = Self { child, requests, abandoned: None };
         let (ready, handshake) = mpsc::channel();
         std::thread::Builder::new().spawn(move || {
             let name = tag(&mut output).and_then(|code| {
@@ -275,8 +345,12 @@ pub fn probe() {
     }
 }
 
-pub(super) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
-    if tuning::active().backend == Backend::Cpu {
+/// Shared device entry for eligible affine and lowered convolution batches.
+/// The caller owns whole-operator CPU fallback and cancellation checks.
+pub(in crate::synthesis::inference) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
+    let cancellation = crate::synthesis::execution::current();
+    let cancelled = || cancellation.as_ref().is_some_and(crate::synthesis::execution::Cancellation::is_cancelled);
+    if tuning::active().backend == Backend::Cpu || cancelled() {
         return false;
     }
     // A preview layer must not wait for a different owner's device job
@@ -289,21 +363,40 @@ pub(super) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
             _ => initialize(&mut slot), // explicit CLI/offline first use
         }
     }
-    let Some(worker) = slot.as_ref() else {
+    let Some(worker) = slot.as_mut() else {
         return false;
     };
+    match worker.available() {
+        Ok(true) => (),
+        Ok(false) => return false,
+        Err(error) => {
+            *slot = None;
+            failed(error);
+            return false;
+        }
+    }
+    if cancelled() {
+        return false;
+    }
     let (result, response) = mpsc::channel();
     let _ = worker.requests.send(Request {
         op: op.clone(),
         input: input.to_vec(),
         result,
     });
-    match response
-        .recv_timeout(Duration::from_secs(30))
-        .map_err(io::Error::other)
-        .and_then(|r| r)
-    {
-        Ok(values) => {
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    match wait_response(&response, deadline, cancelled) {
+        Awaited::Cancelled => {
+            // The Python request may already be on the device. Keep its
+            // receiver attached to the worker until it completes, so stale
+            // renders release the Rust lock without losing cached weights.
+            worker.abandoned = Some((response, deadline));
+            false
+        }
+        Awaited::Finished(Ok(values)) => {
+            if cancelled() {
+                return false;
+            }
             output.copy_from_slice(&values);
             if let Status::Ready { batches, .. } = &mut *STATUS.lock().unwrap() {
                 if *batches == 0 {
@@ -313,7 +406,7 @@ pub(super) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
             }
             true
         }
-        Err(error) => {
+        Awaited::Finished(Err(error)) => {
             *slot = None;
             failed(error);
             false

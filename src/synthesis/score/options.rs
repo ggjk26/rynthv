@@ -140,7 +140,7 @@ pub(super) fn validate_note(note: &NoteInput, family: VoiceFamily) -> Result<()>
                 .as_str()
                 .is_some_and(|id| id.is_empty() || Language::parse(id).is_some()),
             // The alphabet is checked after resolving the note's language.
-            "phonesetOverride" => value.is_string(),
+            "phonesetOverride" | "phoneset" => value.as_str().is_some_and(|id| super::lyrics::Alphabet::parse(id).is_some()),
             "instantMode" => value.is_boolean(),
             // The typed performance parser above validates these values.
             "expValueX" | "expValueY" | "dF0VbrMod" | "rTone" | "rIntonation" => true,
@@ -229,13 +229,27 @@ pub(super) fn note_language(note: &NoteInput, inherited: Language) -> Result<Lan
         Some(_) => return unsupported(format!("note {} non-string language override", note.id)),
     };
     validate_phone_set(note.attributes.get("phonesetOverride"), language)?;
+    validate_phone_set(note.attributes.get("phoneset"), language)?;
     Ok(language)
+}
+
+/// Explicit note settings override group/track settings. No alphabet tag
+/// keeps the existing native-input behavior for old projects.
+pub(super) fn alphabet(input:&OwnerInput,note:&NoteInput)->super::lyrics::Alphabet{
+    use super::lyrics::Alphabet;
+    for value in [note.attributes.get("phoneset"),note.attributes.get("phonesetOverride"),
+        input.voice.database.get("phonesetOverride"),input.voice.track_default_database.get("phonesetOverride")]{
+        if let Some(id)=value.and_then(Value::as_str).filter(|id|!id.is_empty()){
+            if let Some(alphabet)=Alphabet::parse(id){return alphabet;}
+        }
+    }
+    Alphabet::Native
 }
 
 fn validate_phone_set(value: Option<&Value>, language: Language) -> Result<()> {
     match value {
         None => Ok(()),
-        Some(Value::String(id)) if id.is_empty() || id == language.phoneme_alphabet() => Ok(()),
+        Some(Value::String(id)) if id.is_empty() || id == "system" || id == "xsampa" || id == language.phoneme_alphabet() => Ok(()),
         Some(value) => Err(VoiceError::new(format!(
             "{}的音素集应为 {}，当前为 {value}",
             language.label(),
