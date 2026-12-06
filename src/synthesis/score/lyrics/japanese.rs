@@ -7,6 +7,7 @@ pub(super) struct Japanese {
     kana: HashMap<String, String>,
     max_kana_bytes: usize,
     words: WordReadings,
+    fricatives: std::collections::HashSet<String>,
 }
 
 impl Japanese {
@@ -20,7 +21,7 @@ impl Japanese {
         }
         let phone_path = directory.join("japanese-romaji-phones.txt");
         if phone_path.try_exists()? {
-            add_literal_consonants(&mut dictionary.phones, &phone_path)?;
+            add_literal_consonants(&mut dictionary.phones, &mut dictionary.fricatives, &phone_path)?;
         }
         for name in [
             "japanese-hira2romaji-dict.txt",
@@ -224,7 +225,9 @@ impl Japanese {
             ("明日", "あした"), ("愛", "あい"), ("生きる", "いきる"), ("心", "こころ")] {
             words.insert_preferred(word, reading);
         }
-        Self { phones, kana, max_kana_bytes: 'あ'.len_utf8(), words }
+        // Bundled native symbols; installed class tables override these when available.
+        let fricatives = ["s", "sh", "f", "h", "hy", "z"].into_iter().map(str::to_owned).collect();
+        Self { phones, kana, max_kana_bytes: 'あ'.len_utf8(), words, fricatives }
     }
 
     pub(super) fn resolve(&self, lyrics: &str) -> Result<Vec<Phones>> {
@@ -328,6 +331,15 @@ impl Japanese {
             };
             let mut syllables = self.phones.segment(romanized)?.into_iter();
             if let Some(first) = syllables.next() {
+                // Geminated fricatives sustain the following consonant instead
+                // of inserting a silent stop closure (e.g. まっしろ).
+                if let Some(onset) = first.first().filter(|p| self.fricatives.contains(*p)) {
+                    for closure in &mut pending {
+                        if closure == "cl" {
+                            closure.clone_from(onset);
+                        }
+                    }
+                }
                 pending.extend(first);
                 result.push(std::mem::take(&mut pending));
                 result.extend(syllables);
@@ -344,8 +356,13 @@ impl Japanese {
     }
 }
 
-fn add_literal_consonants(table: &mut PhoneTable, path: &Path) -> Result<()> {
-    for line in read(path)?.lines() {
+fn add_literal_consonants(
+    table: &mut PhoneTable,
+    fricatives: &mut std::collections::HashSet<String>,
+    path: &Path,
+) -> Result<()> {
+    let source = read(path)?;
+    for line in source.lines() {
         let mut fields = line.trim_start_matches('\u{feff}').split_whitespace();
         if let (Some(phone), Some(class)) = (fields.next(), fields.next())
             && matches!(
@@ -355,6 +372,11 @@ fn add_literal_consonants(table: &mut PhoneTable, path: &Path) -> Result<()> {
         {
             // Syllable readings such as n -> N keep priority over literal consonants.
             table.include_literal(phone);
+            if class == "fricative" {
+                fricatives.insert(phone.to_owned());
+            } else {
+                fricatives.remove(phone);
+            }
         }
     }
     Ok(())
@@ -381,6 +403,23 @@ fn small_kana(ch: char) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sokuon_uses_fricative_onset_but_preserves_stop_closure() {
+        let dictionary = Japanese::builtin();
+        for (word, expected) in [
+            ("まっしろ", vec!["sh", "sh", "i"]),
+            ("きっさてん", vec!["s", "s", "a"]),
+            ("きって", vec!["cl", "t", "e"]),
+            ("がっこう", vec!["cl", "k", "o"]),
+            ("マッシロ", vec!["sh", "sh", "i"]),
+            ("いっち", vec!["cl", "ch", "i"]),
+        ] {
+            assert_eq!(dictionary.resolve(word).unwrap()[1], expected, "{word}");
+        }
+        assert_eq!(dictionary.resolve("っ").unwrap(), vec![vec!["cl".to_owned()]]);
+        assert_eq!(dictionary.resolve("まっ").unwrap(), vec![vec!["m".to_owned(), "a".to_owned(), "cl".to_owned()]]);
+    }
 
     #[test]
     fn offline_kanji_and_mixed_kana() {
