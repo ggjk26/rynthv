@@ -38,7 +38,15 @@ pub(super) fn link_sustains(
                 let inherited=nucleus.or(consonant).is_some_and(|p|p.language==candidate.language&&p.token==candidate.token);
                 // Explicit per-phone edits cannot be merged without losing
                 // their source-note identity; keep those records independent.
-                if inherited && (family==VoiceFamily::Sv2 || seeds[anchor].unwrap_or_default().timbre==seeds[index].unwrap_or_default().timbre)
+                // Duration sampling is owned by the anchor, and DDS
+                // timbre sampling uses per-phone seeds. Never discard an
+                // explicitly different retake while linking a sustain.
+                let anchor_seed=seeds[anchor].unwrap_or_default();
+                let candidate_seed=seeds[index].unwrap_or_default();
+                let compatible_seed=if family==VoiceFamily::Sv2 {
+                    anchor_seed.duration==candidate_seed.duration
+                }else{anchor_seed.timbre==candidate_seed.timbre};
+                if inherited && compatible_seed
                     && candidate.duration_seconds.is_none()
                     && candidate.attributes==Default::default(){
                     let seconds=if family==VoiceFamily::Sv1{
