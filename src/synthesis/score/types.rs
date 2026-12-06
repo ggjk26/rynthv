@@ -214,6 +214,7 @@ impl ExplicitScore {
         let audible_preroll = (family == VoiceFamily::Sv2
             && start_seconds >= self.visible_begin_seconds.max(0.0))
             .then_some(usize::from(has_alignment_prefix));
+        super::records::link_sustains(duration_tree,&mut records,&mut notes,family)?;
         super::records::redistribute_onsets(
             duration_tree, &mut records, &mut notes, family, audible_preroll,
         )?;
