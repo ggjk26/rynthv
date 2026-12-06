@@ -54,7 +54,14 @@ pub(super) fn link_sustains(
                 // Explicit durations on the anchor refer to its original
                 // syllable clock, not to an arbitrarily expanded tie chain.
                 // Keep both owners when either has independent timing edits.
-                if inherited && compatible_seed && !has_timing(candidate)
+                // A rap syllable has its own tone/accent and articulation.
+                // Sharing its phoneme allocation with a sung vowel removes
+                // that syllable from the duration model's input altogether.
+                // Keep ordinary singing ties linked, including pitch changes.
+                let compatible_mode = notes[anchor].performance.mode == crate::model::NoteMode::Singing
+                    && notes[index].performance.mode == crate::model::NoteMode::Singing
+                    && notes[anchor].tag == notes[index].tag;
+                if inherited && compatible_seed && compatible_mode && !has_timing(candidate)
                     && !records[anchor].phones.iter().any(has_timing){
                     let seconds=if family==VoiceFamily::Sv1{
                         notes[index].duration_seconds/f64::from(notes[index].parts)
