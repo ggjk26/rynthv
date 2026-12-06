@@ -484,6 +484,48 @@ mod sustain_tests {
     use crate::{model::{Note, Project}, synthesis::plan::Planner};
 
     #[test]
+    fn mandarin_hanzi_native_mapping_and_explicit_override(){
+        use crate::synthesis::voice::{PHONE_SET_TYPE_ID,embedded::Record,test_prepared_tree};
+        fn string(out:&mut Vec<u8>,v:&str){out.extend((v.len() as u32).to_le_bytes());out.extend(v.as_bytes());}
+        fn strings(out:&mut Vec<u8>,v:&[&str]){out.extend((v.len() as u32).to_le_bytes());for s in v{string(out,s);}}
+        fn table(name:&str,symbols:&[&str],classes:&[&str])->Record{
+            let mut bytes=PHONE_SET_TYPE_ID.to_vec();
+            string(&mut bytes,name);strings(&mut bytes,symbols);strings(&mut bytes,classes);
+            strings(&mut bytes,symbols);strings(&mut bytes,&["silence","breath","stop","vowel","nasal","coda"]);
+            Record{bytes,children:vec![]}
+        }
+        let tree=test_prepared_tree(vec![
+            table("english-arpabet",&["sil","pau","br","t","ih","n"],&["silence","silence","breath","stop","vowel","nasal"]),
+            table("mandarin-xsampa",&["sil","pau","br","t","th","i","n",":n","N"],&["silence","silence","breath","stop","stop","vowel","nasal","coda","coda"]),
+            table("multiphone",&["sil","pau","br","t","th","i","ih","n",":n","N"],&["silence","silence","breath","stop","stop","vowel","vowel","nasal","coda","coda"]),
+            Record{bytes:vec![0;16],children:vec![0,1,2]}
+        ]).unwrap();
+        let frontend=LyricFrontend::new(None,"english",&["english".into(),"mandarin".into()]).unwrap();
+        let mut project=Project::default();
+        let group=&mut project.tracks[0].main_group;
+        let mut ids=Vec::new();
+        for (index,(lyric,phones,force_mandarin)) in [
+            ("亭","",false),("亭","t ih n",false),("亭","th i N",false),
+            ("ting","",true),(".th i :n","",true)
+        ].into_iter().enumerate(){
+            let mut note=Note::new(index as i64*QUARTER,QUARTER,60);
+            note.lyrics=lyric.into();note.phonemes=phones.into();
+            if force_mandarin{note.attributes.insert("languageOverride".into(),"mandarin".into());}
+            ids.push(note.id);group.notes.push(note);
+        }
+        let mut planner=Planner::default();
+        let plan=planner.update(&project,1, |_|None);
+        let input=&plan.requests.values().next().unwrap().input;
+        let score=ExplicitScore::from_owner(input,&frontend,&tree,VoiceFamily::Sv2).unwrap();
+        for (index,id) in ids.into_iter().enumerate(){
+            let row=score.notes.iter().find(|n|n.source_note_id==Some(id)).unwrap();
+            assert!(row.phones.iter().all(|p|p.language=="mandarin"));
+            let actual=row.phones.iter().map(|p|p.token.as_str()).collect::<Vec<_>>();
+            assert_eq!(actual,if index==2{vec!["th","i","N"]}else{vec!["th","i",":n"]});
+        }
+    }
+
+    #[test]
     fn sustain_placeholder_formats_do_not_hide_audible_overrides() {
         for text in ["", "-", "  － ", "ー", "sil", "pau", ".sil", "sil pau", ". sil sil", "- sil"] {
             assert!(sustain_placeholder(text), "{text:?}");
