@@ -145,15 +145,14 @@ fn sliders(app: &mut App, ui: &mut Ui, parameters: &[VoiceParameter]) {
     let enabled = state.is_some() && interaction::editable(app, ui);
     // Presentation only: both layouts edit the same project fields and
     // share the existing gesture/undo transaction. Never switch mid-gesture.
-    let layout_id=Id::new("voice-scalar-knob-layout");
-    let mut rotary=ui.ctx().data(|data|data.get_temp::<bool>(layout_id).unwrap_or(false));
+    let mut rotary=app.preferences.voice_parameter_knobs;
     ui.add_enabled_ui(!app.editor.is_editing(),|ui|{
         ui.horizontal(|ui|{
             ui.selectable_value(&mut rotary,false,lang.text("滑块","Sliders","スライダー"));
             ui.selectable_value(&mut rotary,true,lang.text("旋钮","Knobs","ノブ"));
         });
     });
-    ui.ctx().data_mut(|data|data.insert_temp(layout_id,rotary));
+    app.preferences.voice_parameter_knobs=rotary;
     let target = target_id(app);
     ui.push_id(target, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
