@@ -272,3 +272,22 @@ impl LyricFrontend {
         Ok(result)
     }
 }
+
+
+#[cfg(test)]
+mod alphabet_integration_tests{
+    use super::*;
+    #[test]
+    fn tagged_system_reading_uses_model_local_spelling_without_changing_input(){
+        let frontend=LyricFrontend::new(None,"japanese",&["japanese".into()]).unwrap();
+        let catalogue=alphabet::Catalog::parse("Language\tPhoneme (System)\tPhoneme (XSAMPA)\tSys. Category\nJapanese\tA\ta\tvowel\n").unwrap();
+        assert!(frontend.phoneme_catalog.set(Ok(Some(catalogue))).is_ok());
+        let tree=crate::synthesis::voice::test_sustain_phone_tree().unwrap();
+        let input=".A";
+        let rows=super::super::pronunciation::split_input_phones(input,Language::Japanese,&frontend,Alphabet::System,&tree).unwrap();
+        assert_eq!(rows,Some(vec![vec!["a".to_owned()]]));
+        assert_eq!(input,".A");
+        assert!(super::super::pronunciation::split_input_phones(".unknown",Language::Japanese,&frontend,Alphabet::System,&tree).unwrap().is_none());
+        assert_eq!(super::super::pronunciation::split_input_phones(".a",Language::Japanese,&frontend,Alphabet::Original,&tree).unwrap(),Some(vec![vec!["a".to_owned()]]));
+    }
+}
