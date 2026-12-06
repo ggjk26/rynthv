@@ -419,3 +419,18 @@ mod extended_language_tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod spanish_builtin_tests{
+    use super::*;
+    #[test]
+    fn builtin_spanish_and_installed_word_override(){
+        let mut dict=Dictionary::builtin_spanish();
+        assert_eq!(dict.resolve("hola").unwrap(),vec![vec!["o"],vec!["l","a"]]);
+        assert_eq!(dict.resolve("queso").unwrap(),vec![vec!["k","e"],vec!["s","o"]]);
+        dict.phones.insert_reading("hola","o l o");
+        assert_eq!(dict.resolve("hola").unwrap(),vec![vec!["o"],vec!["l","o"]]);
+        assert!(dict.resolve("hola123").is_err());
+    }
+}
