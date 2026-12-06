@@ -13,6 +13,7 @@ pub struct PreparedVoice {
     pub f0_enhancement: Option<f32>,
     pub style_names: Vec<String>,
     flat_profile: Option<Arc<FlatRenderProfile>>,
+    retained_noise_only: bool,
     summary: OnceLock<PreparationSummary>,
 }
 
@@ -61,11 +62,23 @@ impl PreparedVoice {
             f0_enhancement,
             style_names,
             flat_profile,
+            retained_noise_only:false,
             summary: OnceLock::new(),
         };
         // Metadata is prepared with weights on the loader thread, not per UI frame.
         model.summary();
         model
+    }
+
+    pub(super) fn with_noise_cadence(mut self,version:&str)->Self{
+        self.retained_noise_only=self.family==VoiceFamily::Sv2 && super::noise_cadence::retained_only(version);
+        self
+    }
+    pub(crate) fn acoustic_records_config(&self)->crate::synthesis::stages::timbre::records::RecordsConfig{
+        crate::synthesis::stages::timbre::records::RecordsConfig{
+            retained_noise_only:self.retained_noise_only,
+            ..Default::default()
+        }
     }
 
     pub fn summary(&self) -> &PreparationSummary {

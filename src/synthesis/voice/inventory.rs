@@ -156,7 +156,7 @@ impl VoiceInventory {
                     configuration.f0_enhancement,
                     configuration.styles.clone(),
                     self.flat_profile.clone(),
-                )))
+                ).with_noise_cadence(&configuration.version)))
             })
             .clone()
     }
@@ -301,6 +301,11 @@ impl VoiceInventory {
                 .values()
                 .map(|tensor| tensor.resources)
                 .sum::<usize>();
+        }
+        // Sidecar metadata may not be included in the DNNI file digests.
+        // A cadence change must invalidate old PCM/model cache identities.
+        if inventory.configuration.as_ref().is_some_and(|c|c.family==super::VoiceFamily::Sv2 && super::noise_cadence::retained_only(&c.version)){
+            identity.update(b"RynthV retained acoustic noise cadence v1\0");
         }
         inventory.content_hash = super::hex(&identity.finalize());
         inventory.display_name = inventory.configuration.as_ref().map_or_else(

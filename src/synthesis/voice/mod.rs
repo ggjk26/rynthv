@@ -15,6 +15,7 @@ mod family;
 pub mod flat;
 mod format;
 mod inventory;
+mod noise_cadence;
 mod nofs;
 mod phones;
 mod phonetic;
@@ -25,6 +26,7 @@ mod shared_duration;
 pub mod session_identity;
 mod stream;
 mod tensor;
+mod vocoder_override;
 mod tree;
 
 pub use catalog::{VoiceAvailability, VoiceCatalog, VoiceCatalogEntry};
@@ -38,6 +40,7 @@ pub use phonetic::{PHONETIC_MAP_TYPE_ID, PhoneticMap};
 pub use preparation::{PreparationSummary, PreparedVoice};
 pub use prepared::{PreparedModule, PreparedNode, PreparedTree, PreparedTreeSummary};
 pub use tensor::{TensorLayout, TensorStorage};
+pub use vocoder_override::VocoderCandidate;
 
 use std::{fmt, ops::Range};
 
