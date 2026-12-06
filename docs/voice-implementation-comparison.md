@@ -55,3 +55,21 @@ The explicitly identified phonetic note frontend and ten-child feature program n
 Full and bounded frame projections use the same model-owned frame head and checked convolution support. For changed descriptor owners, disable approximate local feature/pitch/PCM reuse until a context invalidation contract is established; exact completed-owner cache hits remain separate. The existing score and duration frontend is unchanged. The 16-child newer acoustic root, distinct gap/phoneme ownership semantics, additional speaker conditioning, and actual voicebank validation are not implemented in this change. This is feature-stage integration, not a claim of full AI 2 bank compatibility.
 
 A synthetic typed graph exercises actual descriptor projection, both transformer contexts, expansion, conditional frame output, ownership rejection and full versus bounded frame parity. The test is not a real voicebank audio benchmark. No new artwork work.
+
+
+## Follow-up: per-revision external vocoder selection
+
+Inspired by the pinned reference's `voice/vocoder_override.rs`. The editor's voice details now allow choosing/pasting a local standalone DNNI and restoring the original. This is an experimental per-revision setting, stored in synthesis.json; multiple revisions can have different selections. Existing settings omit the field by default. The same revision used by several tracks shares the selection. Saving/reapplying/restoring rescans voices, clears old workers and live PCM, and forces new cache identities. No project/voicebank files or source archives are rewritten.
+
+DNNI v1/v2 use the existing inline model reader; v3 uses the existing signature, index and resource verification path unchanged. v3 must be a standalone archive containing exactly one registered vocoder graph without a voice configuration. Files are bounded to 512 MiB and hashed from the immutable snapshot used for execution. Both original and alternate must prepare as vocoders with identical root identity, condition descriptor, sample clock, band count, positional-sampler presence and voicing/normalizer contract. The replacement must also initialize its complete stream. Models with differing structural contracts are rejected rather than adapted or silently substituted. Structural agreement is necessary but insufficient for timbre quality: training-domain/normalizer and spectral-distribution differences can still sound wrong. No automatic replacement occurs, nor any changes to access control or model authorization.
+
+The original Duration, F0 and Timbre graphs are shared unchanged. The active inventory reports the selected vocoder path and SHA-256; original source file inventory remains available, while prepared-tree summaries reflect the actual replacement graph. The combined original voice identity and replacement content digest key synthesis caching. Changes on disk require voice reload/reapplication; the current worker uses its immutable snapshot. Full validation occurs on the worker, so a saved but incompatible override can fail loading that voice until restored.
+
+For controlled dry-render comparisons, use the existing offline renderer with explicit voice paths (each output must not yet exist):
+
+```sh
+rynthv-daw-render --project sample.svp --wav original.wav --voice /path/to/voice
+rynthv-daw-render --project sample.svp --wav alternate.wav --voice /path/to/voice --vocoder /path/to/vocoder.dnni
+```
+
+Explicit dry rendering without --vocoder deliberately uses the original, regardless of local editor override settings; the editor/normal mix render uses per-revision settings. This allows A/B testing without changing local preferences. The CLI flag requires --voice. Tests cover malformed standalone formats, rejection without changing inventory identity, and revision-scoped settings serialization. No real compatible replacement audio or speed/quality benchmark has been run. The newer 16-child acoustic architecture, descriptor score/duration ownership, multi-speaker and STD engines remain separate work.
