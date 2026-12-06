@@ -61,7 +61,7 @@ impl App {
                     (note.automatic_phonemes && !note.attributes.contains_key("phonemes"))))
             // A native snapshot is not necessarily written in the project's
             // explicitly selected alphabet. Preserve the original input.
-            .filter(|note| !crate::model::language::has_phoneme_alphabet(
+            .filter(|note| !crate::model::has_phoneme_alphabet(
                 &note.attributes,&reference.database,&self.editor.current_track().main_ref.database))
             // Literal lyric spans already fix the pronunciation and may mark
             // syllable boundaries that a flat phone label cannot retain.
