@@ -73,19 +73,23 @@ fn unsupported_styles(
     components: [bool; 3],
 ) -> bool {
     let lang = app.preferences.language;
-    let unsupported = state.values.vocal_modes.iter().any(|(name, weight)| {
-        let known = styles.contains(name);
-        weight
-            .values(components)
-            .as_array()
-            .into_iter()
-            .zip(components)
-            .any(|(value, enabled)| value != 0.0 && (!known || !enabled))
+    let unsupported=state.values.vocal_modes.iter().filter_map(|(name,weight)|{
+        let known=styles.contains(name);
+        let values=weight.values([true;3]);
+        (!known || values.as_array().into_iter().zip(components).any(|(value,enabled)|value!=0.0&&!enabled))
+            .then_some((name,values,known))
+    }).collect::<Vec<_>>();
+    if unsupported.is_empty(){return false;}
+    weak(ui,lang.text("不支持的唱法仅在合成时忽略，原始参数仍保存在工程中。", "Unsupported styles are ignored during synthesis; their values remain in the project.", "未対応のスタイルは合成時のみ無視され、設定値はプロジェクトに保持されます。"));
+    ui.collapsing(lang.text("已保留的不支持唱法","Preserved unsupported styles","保持された未対応スタイル"),|ui|{
+        for (name,values,known) in &unsupported{
+            ui.label(format!("{name} — {}",if *known{lang.text("部分不支持","Partially unsupported","一部未対応")}else{lang.text("已忽略","Ignored","無視")}));
+            let [pitch,timbre,pronunciation]=values.as_array();
+            weak(ui,format!("{} {:.1}% · {} {:.1}% · {} {:.1}%",
+                lang.text("音高","Pitch","ピッチ"),pitch,lang.text("音色","Timbre","声色"),timbre,
+                lang.text("发音","Pronunciation","発音"),pronunciation));
+        }
     });
-    if !unsupported {
-        return false;
-    }
-    weak(ui, lang.text("当前设置包含此歌声不支持的唱法参数。", "Current settings contain styles unsupported by this voice.", "この歌声で使用できないスタイル設定が含まれています。"));
     let enabled = interaction::editable(app, ui) && !app.editor.is_editing();
     let clicked = ui
         .add_enabled(enabled, Button::new(lang.text("重置不支持的唱法", "Reset unsupported styles", "未対応スタイルをリセット")))
