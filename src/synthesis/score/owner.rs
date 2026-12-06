@@ -205,13 +205,14 @@ impl ExplicitScore {
             let note_language = if extension {
                 lexicon.note_language(note, inherited_language, dictionary, false)?
             } else { note_language };
+            let alphabet=options::alphabet(input,note);
             let explicit = note.phonemes.trim();
             let placeholder = sustain_placeholder(explicit);
             let syllables = if extension {
                 let override_phones = if placeholder {
                     None
                 } else {
-                    super::pronunciation::split_phones(explicit, note_language, duration_tree)?
+                    super::pronunciation::split_input_phones(explicit,note_language,lexicon,alphabet,duration_tree)?
                 };
                 match override_phones {
                     Some(phones) => phones,
@@ -228,6 +229,7 @@ impl ExplicitScore {
                     dictionary,
                     word_part.as_deref(),
                     input.singing_style.uses_older_initials() && note.musical_type == "singing",
+                    alphabet,
                     duration_tree,
                 )?
             };
