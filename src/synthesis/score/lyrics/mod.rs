@@ -1,5 +1,6 @@
 mod dictionary;
 mod alphabet;
+mod cache;
 pub(super) use alphabet::Alphabet;
 pub(in crate::synthesis) mod english;
 mod japanese;
@@ -30,6 +31,7 @@ pub struct LyricFrontend {
     directory: Option<PathBuf>,
     default_language: Language,
     phoneme_catalog: OnceLock<Result<Option<alphabet::Catalog>>>,
+    lexical_cache:std::sync::Mutex<cache::LexicalCache>,
     dictionaries: HashMap<Language, OnceLock<Result<Lexicon>>>,
 }
 
@@ -64,6 +66,7 @@ impl LyricFrontend {
             directory: directory.map(Path::to_owned),
             default_language,
             phoneme_catalog:OnceLock::new(),
+            lexical_cache:Default::default(),
             dictionaries,
         })
     }
@@ -251,6 +254,7 @@ impl LyricFrontend {
     }
 
     pub(crate) fn resolve(&self, language: Language, lyrics: &str) -> Result<Vec<Vec<String>>> {
+        if let Some(reading)=self.lexical_cache.lock().ok().and_then(|cache|cache.get(language,lyrics)){return Ok(reading);}
         let result = match self.lexicon(language)? {
             Lexicon::Mandarin(dictionary) => dictionary.resolve(lyrics),
             Lexicon::Japanese(dictionary) => dictionary.resolve(lyrics),
@@ -262,6 +266,9 @@ impl LyricFrontend {
                 language.label()
             )));
         }
+        // Only successful raw dictionary/G2P output; validation, aliases,
+        // source timing and per-note overrides remain outside this cache.
+        if let Ok(mut cache)=self.lexical_cache.lock(){cache.insert(language,lyrics,&result);}
         Ok(result)
     }
 }
