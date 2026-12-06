@@ -137,3 +137,10 @@ pub(crate) fn test_sustain_phone_tree() -> Result<PreparedTree> {
         embedded::Record { bytes: vec![0;16], children: vec![0,1] },
     ].into())
 }
+
+/// Synthetic graph fixtures for stage-level tests, without exposing the
+/// production inline-record constructor outside the voice module.
+#[cfg(test)]
+pub(crate) fn test_prepared_tree(records:Vec<embedded::Record>)->Result<PreparedTree>{
+    PreparedTree::prepare_embedded_records(records.into())
+}
