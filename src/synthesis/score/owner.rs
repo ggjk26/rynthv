@@ -538,6 +538,37 @@ mod sustain_tests {
     }
 
     #[test]
+    fn sustain_retake_boundary_is_preserved(){
+        let tree=crate::synthesis::voice::test_sustain_phone_tree().unwrap();
+        let frontend=LyricFrontend::new(None,"japanese",&["japanese".into()]).unwrap();
+        let mut project=Project::default();
+        for (beat,lyric) in [(0,".a"),(1,"-"),(2,"-")]{
+            let mut note=Note::new(beat*QUARTER,QUARTER,60);
+            note.lyrics=lyric.into();
+            project.tracks[0].main_group.notes.push(note);
+        }
+        let mut planner=Planner::default();
+        let plan=planner.update(&project,1, |_|None);
+        let input=&plan.requests.values().next().unwrap().input;
+        for family in [VoiceFamily::Sv1,VoiceFamily::Sv2Compatible,VoiceFamily::Sv2]{
+            let mut score=ExplicitScore::from_owner(input,&frontend,&tree,family).unwrap();
+            let first=score.notes[0].source_note_id;
+            let second=score.notes[1].source_note_id;
+            let third=score.notes[2].source_note_id;
+            let mut seed=crate::model::RetakeSeeds::default();
+            if family==VoiceFamily::Sv2{seed.duration=1;}else{seed.timbre=1;}
+            score.notes[1].retake_seeds=Some(seed);
+            score.notes[2].retake_seeds=Some(seed);
+            let prepared=score.prepare(&tree,family).unwrap();
+            let find=|id|prepared.source_note_ids.iter().position(|source|*source==id).unwrap();
+            assert!(prepared.records[find(first)].linked_durations_seconds.is_empty());
+            assert_eq!(prepared.records[find(second)].linked_durations_seconds.len(),1);
+            assert!(prepared.records[find(third)].phones.is_empty());
+            assert_eq!(prepared.notes[find(third)].pitch,60.);
+        }
+    }
+
+    #[test]
     fn continuation_chain_is_resolved_before_lexicon_for_all_voice_families() {
         let tree = crate::synthesis::voice::test_sustain_phone_tree().unwrap();
         let frontend = LyricFrontend::new(None, "japanese", &["japanese".to_owned()]).unwrap();
@@ -580,7 +611,7 @@ mod sustain_tests {
                 }
             }
             // Run the real score preparation, including boundary padding,
-            // native SV2 linked duration ownership, and onset redistribution.
+            // linked duration ownership and onset redistribution for all families.
             let prepared = score.prepare(&tree, family).unwrap();
             {
                 let anchor=prepared.source_note_ids.iter().position(|id|*id==Some(expected[1].0)).unwrap();
@@ -597,7 +628,7 @@ mod sustain_tests {
                     let inherited = prepared.records.iter().flat_map(|r| &r.phones)
                         .filter(|p| p.source.is_some_and(|s| s.note_id == id))
                         .map(|p| p.token.as_str()).collect::<Vec<_>>();
-                    // Native SV2 uses an empty phone row for inherited ties;
+                    // All three families use an empty phone row for linked ties;
                     // the source note ID and its own pitch row still exist.
                     let row=prepared.source_note_ids.iter().position(|source|*source==Some(id)).unwrap();
                     if token=="a" || (token=="m" && prepared.records[row].phones.is_empty()){
