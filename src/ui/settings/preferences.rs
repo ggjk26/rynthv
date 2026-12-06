@@ -330,3 +330,25 @@ mod rotary_preference_tests{
         assert!(restored.voice_parameter_knobs);
     }
 }
+
+
+#[cfg(test)]
+mod preset_scope_tests{
+    use super::*;
+    use crate::synthesis::settings::VoiceSelection;
+    #[test]
+    fn scoped_presets_roundtrip_and_reject_wrong_catalogue(){
+        let voice=VoiceSelection{database_id:"example".into(),revision:106};
+        let preset=VocalModePreset{voice:voice.clone(),name:"Soft mix".into(),components:[true;3],
+            modes:std::collections::BTreeMap::from([("Soft".into(),[20.0,40.0,60.0])])};
+        let names=vec!["Soft".to_owned()];
+        assert!(preset.valid_for(&voice,&names,[true;3]));
+        assert!(!preset.valid_for(&VoiceSelection{revision:107,..voice.clone()},&names,[true;3]));
+        assert!(!preset.valid_for(&voice,&["Other".into()],[true;3]));
+        assert!(!preset.valid_for(&voice,&names,[false,true,false]));
+        let mut preferences=Preferences::default();
+        preferences.vocal_mode_presets.push(preset.clone());
+        let decoded:Preferences=serde_json::from_value(serde_json::to_value(preferences).unwrap()).unwrap();
+        assert_eq!(decoded.vocal_mode_presets,vec![preset]);
+    }
+}
