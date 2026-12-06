@@ -57,6 +57,36 @@ Full and bounded frame projections use the same model-owned frame head and check
 A synthetic typed graph exercises actual descriptor projection, both transformer contexts, expansion, conditional frame output, ownership rejection and full versus bounded frame parity. The test is not a real voicebank audio benchmark. No new artwork work.
 
 
+## Follow-up: full-rate 16-child timbre program
+
+Adapted from the pinned upstream `timbre/config.rs`, `sampling.rs`, `refinement/sixteen.rs` and `stream/sixteen.rs`. Typed root identity and child count select the separate 16- or 19-child architecture. The new layout has stride 1, a seven-child sampler and a distinct three-child refinement program. Root, sampler and refinement must agree. The streaming DAG retains independent queues for PPG, optional unsummed pointwise mean, pitch/impulse, refinement, spectral and auxiliary outputs. It inserts F0 into the existing 72-channel vocoder contract; the former 19-child downsampling/upsampling path remains separate. Log-pitch conditioning uses the model's normalizer and existing frame records.
+
+The optional PPG mean requires an independent pointwise feature head; dense diagnostic input lacking that head is rejected. The current descriptor feature schema has no pointwise head, so that combination cannot be guessed or substituted. The 16-child program follows the upstream secondary-style conditioning path; independent primary timbre mode control, multi-speaker selection and revised stochastic cadence are not established by this port. Changed owners bypass approximate local edit splicing for the new architecture, preserving exact cache hits. Tests cover root selection, stride and malformed layouts and queue alignment, including absent/missing mean features. No actual bank or end-to-end numerical parity validation has been performed. This is stacked on PR #18 and requires combined CI before merging. No embedded artwork changes.
+
+
+## Follow-up: version-selected stochastic cadence and vocoder preflight
+
+Reference sources at the pinned MIT upstream commit: `voice/noise_cadence.rs`, `stages/timbre/records/noise.rs`, `voice/vocoder_override.rs` and `voice/vocoder_override/source.rs`.
+
+Native SV2 revisions with numeric base revision above 203 draw acoustic Gaussian noise only on retained stride-end frames. All note and phoneme seed events still advance on every source frame, including skipped frames; absolute prefix replay preserves crop identity. Older and unrecognized revisions retain the previous full-rate draw policy. Unlike the upstream digit-concatenation heuristic, alpha/beta/update suffix digits are not included in the base revision (e.g. 106b10 remains 106). This is a conservative compatibility choice, not a claim of official revision semantics. For stride 1 both policies are identical. Full and progressive rendering share the same configuration; the DNNI content identity includes a cadence marker when enabled, preventing stale output reuse after a sidecar-driven switch. Existing synthetic TrainSV2 fixtures remain on the legacy policy. Tests exercise both salts, non-stride seed events, cropped output, and stride-one equivalence.
+
+`VocoderCandidate::inspect` is an independent preflight for explicitly chosen, standalone local model graph files: bounded read, SHA-256 of the actual bytes, existing embedded model parser, same root identity, sample clock, band count and positional-conditioning presence, and successful stream preparation. No new model extraction or automatic substitution. This API returns the immutable candidate and its fingerprint, but is not yet connected to the user's settings or the voice's render cache identity. It does not establish perceptual compatibility even when the structural contract matches. No arbitrary cross-family substitution.
+
+The upstream gap partition cache requires coordinated changes to score ownership, duration and feature expansion. It has been inspected but is not ported in this change. Tests are synthetic; no actual voicebank timbre or throughput comparison has been measured.
+
+
+## Follow-up: explicit multi-member conditioning
+
+Adapted from the pinned reference's `voice/speakers.rs` and `voice/member_modes.rs`.
+The `subspeaker_config` grammar declares ordered member IDs, names, parts and dB gain. Parsing checks bounds, finite gains, missing/duplicate fields and contiguous IDs. Model-version 1 is unchanged and rejects explicit member metadata. Sidecar and embedded declarations must agree.
+
+F0 and both legacy Acoustic A and Acoustic B (19- and 16-child programs) now have explicit `prepare_member(tree, Option<usize>)` entry points. The member ID owns the fixed identity matrix row and the corresponding named style basis; all acoustic identity consumers use the selected row, including full-rate and downsampled streaming paths. The normal single-voice preparation path still uses the original vector contract. No implicit speaker-zero fallback.
+
+`VoiceInventory::member_vocal_modes` validates exact matrix/list cardinality and reports the intersection of declared public names with each member's pitch/acoustic modes. `validate_member_stages` additionally initializes the F0 and acoustic stage programs for every declared member. Regression fixtures exercise matrix row selection, independent basis ownership and public-name filtering. These APIs are stage-level support: editor track/project selection, member-specific render/cache identity, per-member gain application, duration conditioning and true multi-member audio rendering are not enabled by this change. The gain is parsed and exposed, not yet applied to PCM. No claim of full bank compatibility or audio verification.
+
+This branch is stacked on the 16-child acoustic and noise-cadence work so the new conditioning is implemented for both architectures. Do not merge until the parent branches and this branch have passed CI. External vocoder UI replacement is independently developed in PR #21.
+
+
 ## Follow-up: per-revision external vocoder selection
 
 Inspired by the pinned reference's `voice/vocoder_override.rs`. The editor's voice details now allow choosing/pasting a local standalone DNNI and restoring the original. This is an experimental per-revision setting, stored in synthesis.json; multiple revisions can have different selections. Existing settings omit the field by default. The same revision used by several tracks shares the selection. Saving/reapplying/restoring rescans voices, clears old workers and live PCM, and forces new cache identities. No project/voicebank files or source archives are rewritten.
@@ -73,3 +103,6 @@ rynthv-daw-render --project sample.svp --wav alternate.wav --voice /path/to/voic
 ```
 
 Explicit dry rendering without --vocoder deliberately uses the original, regardless of local editor override settings; the editor/normal mix render uses per-revision settings. This allows A/B testing without changing local preferences. The CLI flag requires --voice. Tests cover malformed standalone formats, rejection without changing inventory identity, and revision-scoped settings serialization. No real compatible replacement audio or speed/quality benchmark has been run. The newer 16-child acoustic architecture, descriptor score/duration ownership, multi-speaker and STD engines remain separate work.
+
+
+Integration note: the 16-child acoustic, retained-noise cadence, member conditioning and external vocoder branches are combined. The replacement preserves the source voice's noise-cadence setting; multi-member project routing is still not enabled.

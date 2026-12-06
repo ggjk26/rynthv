@@ -15,8 +15,11 @@ mod family;
 pub mod flat;
 mod format;
 mod inventory;
+mod noise_cadence;
 mod nofs;
 mod phones;
+pub(crate) mod speakers;
+pub use speakers::{Speaker,MemberVocalModes};
 mod phonetic;
 mod preparation;
 mod prepared;
@@ -25,6 +28,7 @@ mod shared_duration;
 pub mod session_identity;
 mod stream;
 mod tensor;
+mod vocoder_override;
 mod tree;
 
 pub use catalog::{VoiceAvailability, VoiceCatalog, VoiceCatalogEntry};
@@ -38,6 +42,7 @@ pub use phonetic::{PHONETIC_MAP_TYPE_ID, PhoneticMap};
 pub use preparation::{PreparationSummary, PreparedVoice};
 pub use prepared::{PreparedModule, PreparedNode, PreparedTree, PreparedTreeSummary};
 pub use tensor::{TensorLayout, TensorStorage};
+pub use vocoder_override::VocoderCandidate;
 
 use std::{fmt, ops::Range};
 
@@ -133,4 +138,11 @@ pub(crate) fn test_sustain_phone_tree() -> Result<PreparedTree> {
         table("multiphone"),
         embedded::Record { bytes: vec![0;16], children: vec![0,1] },
     ].into())
+}
+
+/// Synthetic graph fixtures for stage-level tests, without exposing the
+/// production inline-record constructor outside the voice module.
+#[cfg(test)]
+pub(crate) fn test_prepared_tree(records:Vec<embedded::Record>)->Result<PreparedTree>{
+    PreparedTree::prepare_embedded_records(records.into())
 }

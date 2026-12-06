@@ -164,9 +164,39 @@ impl VoiceInventory {
                     configuration.f0_enhancement,
                     configuration.styles.clone(),
                     self.flat_profile.clone(),
-                )))
+                ).with_noise_cadence(&configuration.version)))
             })
             .clone()
+    }
+
+    /// Validate the declared member count and stage-owned vocal-mode bases.
+    /// A valid catalogue does not mean project routing has selected a member.
+    pub fn member_vocal_modes(&self)->Result<Vec<super::MemberVocalModes>>{
+        let config=self.configuration.as_ref().ok_or_else(||VoiceError::new("Voice configuration is missing"))?;
+        if config.speakers.is_empty(){return Ok(Vec::new());}
+        let voice=self.prepare()?;
+        super::speakers::catalogue(voice.model("f0")?,voice.model("timbre")?,&config.speakers,&config.styles)
+    }
+
+    /// Preflight all explicit member stage programs without silently choosing
+    /// a first member. The project renderer still requires member routing.
+    pub fn validate_member_stages(&self)->Result<Vec<super::MemberVocalModes>>{
+        use crate::synthesis::stages::{f0::F0Stage,timbre::{LegacyTimbreNetwork,TimbreNetwork}};
+        let modes=self.member_vocal_modes()?;
+        if modes.is_empty(){return Ok(modes);}
+        let voice=self.prepare()?;
+        let pitch=voice.model("f0")?;
+        let timbre=voice.model("timbre")?;
+        for member in &modes{
+            let id=Some(member.speaker_id);
+            F0Stage::prepare_member(pitch,id)?;
+            if LegacyTimbreNetwork::matches(timbre)?{
+                LegacyTimbreNetwork::prepare_member(timbre,id)?;
+            }else{
+                TimbreNetwork::prepare_member(timbre,id)?;
+            }
+        }
+        Ok(modes)
     }
 
     /// Load a user-selected standalone DNNI vocoder. The exact bytes
@@ -193,7 +223,7 @@ impl VoiceInventory {
         let original=self.prepare()?;
         let replacement=original.with_vocoder(tree,path.file_name().unwrap_or_default().to_string_lossy().into_owned())?;
         let mut identity=Sha256::new();
-        identity.update(b"RynthV explicit vocoder override\\0");
+        identity.update(b"RynthV explicit vocoder override\0");
         identity.update(self.content_hash.as_bytes());
         identity.update(&digest);
         self.content_hash=super::hex(&identity.finalize());
@@ -343,6 +373,11 @@ impl VoiceInventory {
                 .values()
                 .map(|tensor| tensor.resources)
                 .sum::<usize>();
+        }
+        // Sidecar metadata may not be included in the DNNI file digests.
+        // A cadence change must invalidate old PCM/model cache identities.
+        if inventory.configuration.as_ref().is_some_and(|c|c.family==super::VoiceFamily::Sv2 && super::noise_cadence::retained_only(&c.version)){
+            identity.update(b"RynthV retained acoustic noise cadence v1\0");
         }
         inventory.content_hash = super::hex(&identity.finalize());
         inventory.display_name = inventory.configuration.as_ref().map_or_else(

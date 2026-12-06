@@ -24,6 +24,7 @@ pub(super) enum PreparedFrames {
     Sv2 {
         features: Arc<PreparedTimbreFrames>,
         controls: AcousticControls,
+        records_config: RecordsConfig,
     },
 }
 
@@ -111,6 +112,7 @@ impl<'tree> Network<'tree> {
                 Ok(PreparedFrames::Sv2 {
                     features: Arc::new(features),
                     controls,
+                    records_config:voice.acoustic_records_config(),
                 })
             }
         }
@@ -141,7 +143,7 @@ impl<'tree> Network<'tree> {
             (Self::Dds(network), PreparedFrames::Dds(frames)) => network
                 .start_prepared(request, Arc::clone(frames))
                 .map(|stream| Stream::Dds(Box::new(stream))),
-            (Self::Sv2(network), PreparedFrames::Sv2 { features, controls }) => network
+            (Self::Sv2(network), PreparedFrames::Sv2 { features, controls, records_config }) => network
                 .start_prepared(
                     &TimbreRequest {
                         phone_impulses: Some(&impulses),
@@ -150,7 +152,7 @@ impl<'tree> Network<'tree> {
                         secondary_style_weights: controls.pronunciation.as_ref(),
                         ..request
                     },
-                    &RecordsConfig::default(),
+                    records_config,
                     Arc::clone(features),
                 )
                 .map(|stream| Stream::Sv2(Box::new(stream))),

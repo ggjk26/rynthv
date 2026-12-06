@@ -19,6 +19,8 @@ pub struct VoiceConfiguration {
     pub default_language: String,
     pub supported_languages: Vec<String>,
     pub styles: Vec<String>,
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    pub speakers:Vec<super::Speaker>,
     pub additional_fields: usize,
     pub parser_scope: &'static str,
     #[serde(skip)]
@@ -37,6 +39,7 @@ impl VoiceConfiguration {
             default_language: voice.language.clone(),
             supported_languages: voice.supported_languages.clone(),
             styles,
+            speakers:Vec::new(),
             additional_fields: 0,
             parser_scope: "Flat NOFS-JSON with external DDS stages",
             _uninterpreted: BTreeMap::new(),
@@ -48,6 +51,7 @@ impl VoiceConfiguration {
             && self.vendor == other.vendor
             && self.version == other.version
             && self.model_version == other.model_version
+            && self.speakers == other.speakers
     }
 
     pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
@@ -98,6 +102,8 @@ impl VoiceConfiguration {
         if model_version==2 && styles.iter().enumerate().any(|(i,name)|styles[..i].contains(name)){
             return Err(VoiceError::new("Duplicate declared vocal-mode name"));
         }
+        let speakers=fields.remove("subspeaker_config").map(|text|super::Speaker::parse(&text)).transpose()?.unwrap_or_default();
+        if model_version!=2&&!speakers.is_empty(){return Err(VoiceError::new("Member conditioning requires model-version 2"));}
         Ok(Self {
             family: if model_version == 1 {
                 VoiceFamily::Sv2Compatible
@@ -112,6 +118,7 @@ impl VoiceConfiguration {
             default_language,
             supported_languages,
             styles,
+            speakers,
             additional_fields: fields.len(),
             parser_scope: "observed model-version 1/2 key-space-value grammar; extended style grammar and duplicate policy not recovered",
             _uninterpreted: fields,
@@ -171,6 +178,7 @@ impl VoiceConfiguration {
             default_language,
             supported_languages,
             styles,
+            speakers:Vec::new(),
             additional_fields: fields.len(),
             parser_scope: "SV1 AI NOFS public metadata; DDS model family",
             _uninterpreted: fields,

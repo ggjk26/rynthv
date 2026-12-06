@@ -12,7 +12,7 @@ use crate::synthesis::{
     stages::{
         duration::DurationResult,
         f0::PitchResult,
-        timbre::{LegacyTimbreNetwork, TimbreNetwork, TimbreOutput, TimbreRequest, records::RecordsConfig},
+        timbre::{LegacyTimbreNetwork, TimbreNetwork, TimbreOutput, TimbreRequest},
     },
     voice::{PreparedVoice, Result, VoiceError, VoiceFamily},
 };
@@ -115,7 +115,7 @@ pub fn synthesize_acoustics(
             if LegacyTimbreNetwork::matches(tree)? {
                 LegacyTimbreNetwork::prepare(tree)?.render_prepared(&request, timbre)?
             } else {
-                TimbreNetwork::prepare(tree)?.render_prepared(&request, &RecordsConfig::default(), timbre)?
+                TimbreNetwork::prepare(tree)?.render_prepared(&request, &voice.acoustic_records_config(), timbre)?
             }
         }
     };

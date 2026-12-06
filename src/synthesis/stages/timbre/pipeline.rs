@@ -7,12 +7,13 @@ use crate::synthesis::{
 };
 
 use super::{
-    config::TimbreLayout, records::AcousticRecords, refinement::Refinement,
-    sampling::AcousticSampler, styles::TimbreStyles,
+    config::{TimbreArchitecture,TimbreLayout}, records::AcousticRecords, refinement::Refinement,
+    sampling::{AcousticSampler,SamplerChildren}, styles::TimbreStyles,
 };
 
 pub struct TimbreNetwork<'a> {
     pub(super) tree: &'a PreparedTree,
+    pub(super) speaker:Option<usize>,
     pub layout: TimbreLayout,
     pub(super) sampler: AcousticSampler,
     pub(super) refinement: Refinement,
@@ -52,13 +53,14 @@ pub struct TimbreOutput {
 }
 
 impl<'a> TimbreNetwork<'a> {
-    pub fn prepare(tree: &'a PreparedTree) -> Result<Self> {
+    pub fn prepare(tree: &'a PreparedTree) -> Result<Self> {Self::prepare_member(tree,None)}
+    pub fn prepare_member(tree:&'a PreparedTree,speaker:Option<usize>)->Result<Self>{
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("timbre.prepare");
-        let layout = TimbreLayout::prepare(tree)?;
+        let layout = TimbreLayout::prepare_member(tree,speaker)?;
         let sampler = AcousticSampler::prepare(tree, layout.sampler)?;
         let refinement = Refinement::prepare(tree, layout.refinement)?;
-        let styles = TimbreStyles::prepare(tree, layout.styles)?;
+        let styles = TimbreStyles::prepare(tree,crate::synthesis::voice::speakers::style(tree,layout.styles,speaker)?)?;
         let feature_network = FeatureNetwork::prepare(tree, layout.feature_network)?;
         if sampler.config.ppg_noise != layout.ppg_noise_channels
             || sampler.config.timbre_noise != layout.timbre_noise_channels
@@ -67,8 +69,25 @@ impl<'a> TimbreNetwork<'a> {
                 "Timbre sampler and session noise widths disagree",
             ));
         }
-        if refinement.input_channels() != layout.ppg_noise_channels + 2 * styles.neutral.len()
-            || refinement.latent_channels() != sampler.config.timbre_prior
+        if !matches!((&layout.architecture,&sampler.children,&refinement),
+            (TimbreArchitecture::Sixteen,SamplerChildren::Sixteen(_),Refinement::Sixteen(_))|
+            (TimbreArchitecture::Nineteen{..},SamplerChildren::Nineteen(_),Refinement::Nineteen(_))){
+            return Err(VoiceError::new("Timbre root, sampler and refinement architectures disagree"));
+        }
+        if matches!(layout.architecture,TimbreArchitecture::Sixteen){
+            if feature_network.configuration().frame_channels!=128 || sampler.config.ppg_prior!=128{
+                return Err(VoiceError::new("16-child acoustic feature and PPG prior width must be 128"));
+            }
+            if sampler.ppg_mean.is_some() && !feature_network.has_pointwise_head()?{
+                return Err(VoiceError::new("16-child PPG mean requires an independent pointwise feature head"));
+            }
+            let normalizer=tree.range_normalizer(layout.log_pitch_normalizer)?;
+            if normalizer.channels()==0{
+                return Err(VoiceError::new("16-child log-pitch normalizer lacks channel zero"));
+            }
+        }
+        if refinement.input_channels() != layout.ppg_noise_channels + 2 * styles.neutral.len() + refinement.pitch_channels()
+            || (matches!(layout.architecture,TimbreArchitecture::Nineteen{..}) && refinement.latent_channels() != sampler.config.timbre_prior)
             || refinement.output_channels() != 256
         {
             return Err(VoiceError::new(
@@ -77,6 +96,7 @@ impl<'a> TimbreNetwork<'a> {
         }
         Ok(Self {
             tree,
+            speaker,
             layout,
             sampler,
             refinement,
