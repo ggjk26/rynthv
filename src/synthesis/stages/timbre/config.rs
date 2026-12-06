@@ -44,7 +44,8 @@ pub struct TimbreLayout {
 }
 
 impl TimbreLayout {
-    pub fn prepare(tree: &PreparedTree) -> Result<Self> {
+    pub fn prepare(tree: &PreparedTree) -> Result<Self> {Self::prepare_member(tree,None)}
+    pub fn prepare_member(tree:&PreparedTree,speaker:Option<usize>)->Result<Self>{
         let root = tree.node(tree.root_index())?;
         let sixteen = match (root.type_id, root.children.len()) {
             (TIMBRE16_ROOT_TYPE_ID, 16) => true,
@@ -75,9 +76,7 @@ impl TimbreLayout {
         }
         let c = &root.children;
         for &index in &[c[4], c[5]] {
-            if tree.tensor(index)?.vector().is_none(){
-                return Err(VoiceError::new("Timbre default style must be a float vector"));
-            }
+            crate::synthesis::voice::speakers::vector(tree,index,speaker)?;
         }
         let architecture = if sixteen {
             let reserved = tree.node(c[6])?;

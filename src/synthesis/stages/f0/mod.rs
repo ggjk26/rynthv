@@ -87,6 +87,11 @@ impl<'a> F0Stage<'a> {
     }
 
     pub fn prepare(tree: &'a PreparedTree) -> Result<Self> {
+        Self::prepare_member(tree,None)
+    }
+
+    /// Explicit member selection uses the model's own identity row and style basis.
+    pub fn prepare_member(tree: &'a PreparedTree, speaker:Option<usize>) -> Result<Self> {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("f0.prepare");
         let root = tree.node(tree.root_index())?;
@@ -105,11 +110,7 @@ impl<'a> F0Stage<'a> {
         let pitch_normalizer = tree
             .range_normalizer(frontend.pitch_normalizer_node)?
             .clone();
-        let fixed_style = tree
-            .tensor(children[2])?
-            .vector()
-            .ok_or_else(|| VoiceError::new("F0 fixed style is not a float vector"))?
-            .to_vec();
+        let fixed_style=crate::synthesis::voice::speakers::vector(tree,children[2],speaker)?.to_vec();
         let features = FeatureNetwork::prepare(tree, children[3])?;
         if fixed_style.len() != features.configuration().style_channels
             || pitch_normalizer.channels() < 2
@@ -122,7 +123,7 @@ impl<'a> F0Stage<'a> {
             tree,
             frontend,
             features,
-            style: StyleBasis::prepare(tree, children[1])?,
+            style: StyleBasis::prepare(tree,crate::synthesis::voice::speakers::style(tree,children[1],speaker)?)?,
             sampler: F0Sampler::prepare(tree, children[4])?,
             note_normalizer,
             pitch_normalizer,

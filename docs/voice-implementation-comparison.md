@@ -73,3 +73,15 @@ Native SV2 revisions with numeric base revision above 203 draw acoustic Gaussian
 `VocoderCandidate::inspect` is an independent preflight for explicitly chosen, standalone local model graph files: bounded read, SHA-256 of the actual bytes, existing embedded model parser, same root identity, sample clock, band count and positional-conditioning presence, and successful stream preparation. No new model extraction or automatic substitution. This API returns the immutable candidate and its fingerprint, but is not yet connected to the user's settings or the voice's render cache identity. It does not establish perceptual compatibility even when the structural contract matches. No arbitrary cross-family substitution.
 
 The upstream gap partition cache requires coordinated changes to score ownership, duration and feature expansion. It has been inspected but is not ported in this change. Tests are synthetic; no actual voicebank timbre or throughput comparison has been measured.
+
+
+## Follow-up: explicit multi-member conditioning
+
+Adapted from the pinned reference's `voice/speakers.rs` and `voice/member_modes.rs`.
+The `subspeaker_config` grammar declares ordered member IDs, names, parts and dB gain. Parsing checks bounds, finite gains, missing/duplicate fields and contiguous IDs. Model-version 1 is unchanged and rejects explicit member metadata. Sidecar and embedded declarations must agree.
+
+F0 and both legacy Acoustic A and Acoustic B (19- and 16-child programs) now have explicit `prepare_member(tree, Option<usize>)` entry points. The member ID owns the fixed identity matrix row and the corresponding named style basis; all acoustic identity consumers use the selected row, including full-rate and downsampled streaming paths. The normal single-voice preparation path still uses the original vector contract. No implicit speaker-zero fallback.
+
+`VoiceInventory::member_vocal_modes` validates exact matrix/list cardinality and reports the intersection of declared public names with each member's pitch/acoustic modes. `validate_member_stages` additionally initializes the F0 and acoustic stage programs for every declared member. Regression fixtures exercise matrix row selection, independent basis ownership and public-name filtering. These APIs are stage-level support: editor track/project selection, member-specific render/cache identity, per-member gain application, duration conditioning and true multi-member audio rendering are not enabled by this change. The gain is parsed and exposed, not yet applied to PCM. No claim of full bank compatibility or audio verification.
+
+This branch is stacked on the 16-child acoustic and noise-cadence work so the new conditioning is implemented for both architectures. Do not merge until the parent branches and this branch have passed CI. External vocoder UI replacement is independently developed in PR #21.
