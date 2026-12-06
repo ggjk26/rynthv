@@ -154,7 +154,7 @@ mod architecture_tests{
         for d in dimensions{bytes.extend(d.to_le_bytes());}
         if !valid_dims{bytes.push(0);}
         records.push(Record{bytes,children:(0..n).collect()});
-        PreparedTree::prepare_embedded_records(records.into()).unwrap()
+        crate::synthesis::voice::test_prepared_tree(records).unwrap()
     }
     #[test]
     fn roots_select_distinct_layouts_and_stride(){
