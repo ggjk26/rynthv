@@ -88,6 +88,7 @@ pub(super) fn load(path: &Path, resources: &VoiceResources) -> Result<VoiceInven
         directory: path.to_owned(),
         display_name: voice.name,
         content_hash: hex(&digest.finalize()),
+        vocoder_override:None,
         resource_count: files.len(),
         graph_count: files.len(),
         tensor_count,
