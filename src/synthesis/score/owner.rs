@@ -17,7 +17,8 @@ pub fn prepare_owner(
     family: VoiceFamily,
 ) -> Result<PreparedPhrase> {
     let score = ExplicitScore::from_owner(input, lexicon, duration_tree, family)?;
-    let mut phrase = score.prepare(duration_tree, family)?;
+    let performance_controls=super::PreparedPerformanceControls::new(input)?;
+    let mut phrase = score.prepare_with_timing_controls(duration_tree, family,performance_controls.as_ref())?;
     let style = super::singing_style::PreparedSingingStyle::new(input.singing_style, &score);
     drop(score);
     phrase.automations = super::PreparedAutomations::new(input)?.map(std::sync::Arc::new);
@@ -36,7 +37,7 @@ pub fn prepare_owner(
         }
     }
     phrase.pitch_controls = super::PreparedPitchControls::new(input, tuning);
-    phrase.performance_controls = super::PreparedPerformanceControls::new(input)?;
+    phrase.performance_controls = performance_controls;
     Ok(phrase)
 }
 
@@ -500,6 +501,8 @@ mod sustain_tests {
             table("multiphone",&["sil","pau","br","t","th","i","ih","n",":n","N"],&["silence","silence","breath","stop","stop","vowel","vowel","nasal","coda","coda"]),
             Record{bytes:vec![0;16],children:vec![0,1,2]}
         ]).unwrap();
+        let parts=super::super::pronunciation::split_phones(".th i :n n i N",Language::Mandarin,&tree).unwrap().unwrap();
+        assert_eq!(parts,vec![vec!["th","i",":n"],vec!["n","i","N"]]);
         let frontend=LyricFrontend::new(None,"english",&["english".into(),"mandarin".into()]).unwrap();
         let mut project=Project::default();
         let group=&mut project.tracks[0].main_group;
@@ -535,6 +538,45 @@ mod sustain_tests {
         }
         assert!(!crate::model::is_sustain_lyric("スーパー"));
         assert!(!crate::model::is_sustain_lyric("しょう"));
+    }
+
+    #[test]
+    fn legacy_timing_and_explicit_anchor_durations_prevent_linking(){
+        use serde_json::json;
+        let tree=crate::synthesis::voice::test_sustain_phone_tree().unwrap();
+        let frontend=LyricFrontend::new(None,"japanese",&["japanese".into()]).unwrap();
+        for edited in [0,1]{
+            let mut project=Project::default();
+            let mut ids=Vec::new();
+            for (index,lyric) in [".a","-","-"].into_iter().enumerate(){
+                let mut note=Note::new(index as i64*QUARTER,QUARTER,60);
+                note.lyrics=lyric.into();
+                if index==edited{
+                    note.attributes.insert("dur".into(),json!([1.5]));
+                    note.attributes.insert("tNoteOffset".into(),json!(-0.02));
+                }
+                ids.push(note.id);
+                project.tracks[0].main_group.notes.push(note);
+            }
+            let mut planner=Planner::default();
+            let plan=planner.update(&project,1, |_|None);
+            let input=&plan.requests.values().next().unwrap().input;
+            for family in [VoiceFamily::Sv1,VoiceFamily::Sv2Compatible,VoiceFamily::Sv2]{
+                let phrase=prepare_owner(input,&frontend,&tree,family).unwrap();
+                let row=phrase.source_note_ids.iter().position(|source|*source==Some(ids[edited])).unwrap();
+                assert_eq!(phrase.records[row].phones.len(),1);
+                assert!(phrase.records[row].linked_durations_seconds.is_empty());
+                assert_eq!(phrase.performance_controls.as_ref().unwrap().legacy_duration(crate::model::SourcePhone{note_id:ids[edited],phone_index:0}),Some(1.5));
+                assert_eq!(phrase.performance_controls.as_ref().unwrap().legacy_offset(crate::model::SourcePhone{note_id:ids[edited],phone_index:0}),Some(-0.02));
+                let mut score=ExplicitScore::from_owner(input,&frontend,&tree,family).unwrap();
+                let explicit_seconds=score.notes[0].duration_seconds;
+                score.notes[0].phones[0].duration_seconds=Some(explicit_seconds);
+                let prepared=score.prepare(&tree,family).unwrap();
+                let first=prepared.source_note_ids.iter().position(|source|*source==Some(ids[0])).unwrap();
+                assert!(prepared.records[first].linked_durations_seconds.is_empty());
+                assert!(prepared.records[first].phones[0].duration_seconds.is_some());
+            }
+        }
     }
 
     #[test]

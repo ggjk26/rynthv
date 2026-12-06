@@ -126,6 +126,15 @@ In all three duration paths, the model receives the full linked duration, but th
 Regression tests cover all-family score ownership, per-note retake barriers, non-integer DDS duration splitting and nucleus selection after onset redistribution. Real voicebank output, long melisma listening comparisons, and legacy relative phoneme-duration edits on linked continuation notes have not been independently validated.
 
 
+## Follow-up: sustain phoneme controls and bounded timing
+
+Prepare legacy performance controls before building linked duration records. A source note with non-neutral legacy `dur` or `tNoteOffset`, explicit seconds or newer phoneme attributes is a separate duration owner rather than silently losing its controls in a linked tie. This applies to both the original syllable and its continuation. Unedited ties retain the continuous path. Project values are not rewritten. This deliberately favors an independently articulated note when timing edits conflict with a shared phoneme; a fully continuous edited-tie parameter representation is still future work.
+
+Explicit phoneme syllabification attaches contiguous model-classified coda phones to the preceding vowel, including Mandarin `:n`, `N`, and `:\\i` when valid in the voice vocabulary. It does not guess the syllable boundary of an arbitrary consonant or replace an explicitly authored phone. Frame-based duration boundary allocation now retains the original total phrase frame count even with extreme onset edits or more phones than available frames; it reserves subsequent phone frames when possible and otherwise permits zero-frame phones. This avoids a late F0/timbre mismatch caused by extending the timeline. Native SV1's independent acoustic clock is unchanged.
+
+Tests cover old per-note timing controls on both anchors and continuations, absolute explicit anchor durations, Mandarin coda partitioning, large positive/negative onset offsets and sub-frame phone sequences. These are synthetic regression tests; no audio-quality comparison or proprietary algorithm equivalence is claimed.
+
+
 ## Follow-up: extended language catalogues and rotary controls
 
 Reference: aosumi-rena/rynthv at b8d7c6f1460259750a15294e6aaf1068572d7ac6, MIT, copyright 2026 rynthv. Adapted `model/language.rs`, `score/lyrics/korean/phonology.rs`, `score/lyrics/european/onset.rs`, and the master-knob design in `ui/voice_library/mode_knob.rs`.

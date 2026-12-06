@@ -15,6 +15,7 @@ use crate::synthesis::{
 pub(super) fn link_sustains(
     tree:&PreparedTree,records:&mut [DurationRecord],notes:&mut [FrontendNote],
     family:VoiceFamily,seeds:&[Option<crate::model::RetakeSeeds>],
+    controls:Option<&super::PreparedPerformanceControls>,
 )->Result<()>{
     if records.len()!=notes.len()||records.len()!=seeds.len(){return Err(VoiceError::new("Sustain record count mismatch"));}
     let mut owner:Option<usize>=None;
@@ -46,9 +47,15 @@ pub(super) fn link_sustains(
                 let compatible_seed=if family==VoiceFamily::Sv2 {
                     anchor_seed.duration==candidate_seed.duration
                 }else{anchor_seed.timbre==candidate_seed.timbre};
-                if inherited && compatible_seed
-                    && candidate.duration_seconds.is_none()
-                    && candidate.attributes==Default::default(){
+                let has_timing=|phone:&crate::synthesis::stages::duration::ExplicitPhone| {
+                    phone.duration_seconds.is_some()||phone.attributes!=Default::default()
+                        ||phone.source.is_some_and(|source|controls.is_some_and(|c|c.has_legacy_phone_timing(source.note_id)))
+                };
+                // Explicit durations on the anchor refer to its original
+                // syllable clock, not to an arbitrarily expanded tie chain.
+                // Keep both owners when either has independent timing edits.
+                if inherited && compatible_seed && !has_timing(candidate)
+                    && !records[anchor].phones.iter().any(has_timing){
                     let seconds=if family==VoiceFamily::Sv1{
                         notes[index].duration_seconds/f64::from(notes[index].parts)
                     }else{

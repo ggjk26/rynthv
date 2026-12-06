@@ -98,6 +98,10 @@ impl LegacyControls {
             + self.offsets.len() * std::mem::size_of::<(u64, f64)>()
     }
 
+    pub(super) fn has_phone_timing(&self,note_id:u64)->bool{
+        self.durations.contains_key(&note_id)||self.offsets.contains_key(&note_id)
+    }
+
     pub(super) fn duration(&self, source: SourcePhone) -> Option<f64> {
         self.durations.get(&source.note_id)?.get(source.phone_index).copied().flatten()
     }
