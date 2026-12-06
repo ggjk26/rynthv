@@ -130,6 +130,40 @@ mod tests{
     fn record(id:[u8;16],payload:Vec<u8>,children:Vec<usize>)->Record{
         let mut bytes=id.to_vec();bytes.extend(payload);Record{bytes,children}
     }
+    fn tensor_vector(values:&[f32])->Record{
+        let mut payload=(values.len() as u32).to_le_bytes().to_vec();
+        for x in values{payload.extend(x.to_le_bytes());}
+        record([0x19,0xd7,0x8b,0x4c,0x9d,0x82,0x95,0xbe,0x5d,0x83,0x3b,0x1e,0x99,0x97,0x82,0x44],payload,vec![])
+    }
+    fn member_tree(acoustic:bool,names:[&str;2])->PreparedTree{
+        let mut records=vec![tensor_vector(&[0.,1.]),tensor_vector(&[1.,2.]),tensor_vector(&[0.])];
+        for name in names{
+            let vectors=records.len();
+            records.push(record(LIST_TYPE,vec![],vec![0,1]));
+            let mut label=1u32.to_le_bytes().to_vec();
+            label.extend((name.len() as u32).to_le_bytes());label.extend(name.as_bytes());
+            records.push(record(STYLE_TYPE,label,vec![vectors,2]));
+        }
+        records.push(record(LIST_TYPE,vec![],vec![4,6]));
+        let mut data=2u32.to_le_bytes().to_vec();data.extend(2u32.to_le_bytes());
+        for x in [1.0f32,2.0,3.0,4.0]{data.extend(x.to_le_bytes());}
+        records.push(record([0x16,0xff,0x49,0x6e,0xfa,0x84,0x6a,0x4f,0xd8,0xf6,0xcb,0xce,0x85,0x85,0x6b,0x3d],data,vec![]));
+        records.push(record([0;16],vec![],if acoustic{vec![0,7,0,0,8,8]}else{vec![0,7,8]}));
+        PreparedTree::prepare_embedded_records(records.into()).unwrap()
+    }
+    #[test]
+    fn public_mode_intersection_respects_each_member_and_stage(){
+        let p=member_tree(false,["Soft","Powerful"]);
+        let a=member_tree(true,["Breathy","Soft"]);
+        let speakers=Speaker::parse("A:id=0:part=S:gain=0,B:id=1:part=A:gain=-3").unwrap();
+        let public=vec!["Soft".into(),"Powerful".into(),"Breathy".into(),"Unavailable".into()];
+        let modes=catalogue(&p,&a,&speakers,&public).unwrap();
+        assert_eq!(modes[0].public_names,["Soft","Breathy"]);
+        assert_eq!(modes[0].pitch_names,["Soft"]);
+        assert_eq!(modes[1].public_names,["Soft","Powerful"]);
+        assert_eq!(modes[1].acoustic_names,["Soft"]);
+        assert!(catalogue(&p,&a,&speakers[..1],&public).is_err());
+    }
     #[test]
     fn exact_member_rows_and_owned_styles(){
         let mut data=2u32.to_le_bytes().to_vec();data.extend(2u32.to_le_bytes());
