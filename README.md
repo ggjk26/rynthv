@@ -133,9 +133,9 @@ Linux 示例：
 RYNTHV_DURATION_DNNI=/home/me/models/duration.dnni cargo build --release --locked --bins
 ```
 
-运行时只会在所选 SV2 声库**没有自己的 Duration 阶段**时考虑使用内嵌模型。
+运行时只会在所选 SV2 声库**没有自己的 Duration 阶段**时考虑使用内嵌模型（即Flat Timing Duration）。
 它必须通过现有 DNNI v3 格式校验、资源完整性校验，并包含 **SV2 Duration**
-资源标识；否则会报告不兼容，绝不会用其他类型的模型冒充时长模型。
+资源标识；否则会报告不兼容。
 有声库自带的 Duration 时优先使用声库自己的模型。
 
 ### SV Flat 命令行诊断
@@ -177,7 +177,6 @@ cargo run --release --locked --bin rynthv-flat-inspect -- "D:\FlatDatabases"
 | 一代声库 | 支持 | 支持 |
 | 二代声库 | 需要导入模型上下文 | 需要导入模型上下文 |
 | SV Flat（NOFS-JSON + DDS） | 支持合成 | 支持合成 |
-| SV Flat（二进制 info.nofs / 安装清单） | 依赖诊断 | 依赖诊断 |
 
 配置目录：Windows 为 `%LOCALAPPDATA%/RynthV`，Linux 为 `$XDG_CONFIG_HOME/RynthV`（未设置时为 `$HOME/.config/RynthV`）。模型上下文在 Windows 保存在 `%APPDATA%/RynthV/context.json`，Linux 保存在上述配置目录的 `context.json`。
 
