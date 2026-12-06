@@ -237,7 +237,7 @@ impl Japanese {
             .filter(|s| !s.is_empty())
         {
             if token.is_ascii() {
-                result.extend(self.phones.segment(&token.to_lowercase())?);
+                result.extend(self.resolve_romaji(&token.to_ascii_lowercase())?);
             } else if token.chars().all(is_kana) {
                 result.extend(self.resolve_kana(token)?);
             } else {
@@ -248,6 +248,59 @@ impl Japanese {
             return Err(unknown(lyrics));
         }
         Ok(result)
+    }
+
+    /// Hepburn doubled consonants denote the same mora as small っ.
+    /// Exact installed whole-token readings always win.
+    fn resolve_romaji(&self, token: &str) -> Result<Vec<Phones>> {
+        if self.phones.contains(token) {
+            return self.phones.segment(token);
+        }
+        let bytes = token.as_bytes();
+        let mut result: Vec<Phones> = Vec::new();
+        let mut start = 0;
+        let mut geminate = false;
+        let mut index = 0;
+        while index + 2 < bytes.len() {
+            let doubled = bytes[index] == bytes[index + 1]
+                && matches!(bytes[index], b'k' | b's' | b't' | b'p' | b'f');
+            let tch = bytes[index..].starts_with(b"tch");
+            if !doubled && !tch {
+                index += 1;
+                continue;
+            }
+            // Resolve the preceding complete syllable(s). If an installed
+            // spelling uses the same letters differently, retain its parser.
+            let Ok(mut rows) = self.phones.segment(&token[start..index]) else {
+                return self.phones.segment(token);
+            };
+            if geminate && !self.prepend_gemination(&mut rows) {
+                return self.phones.segment(token);
+            }
+            result.extend(rows);
+            geminate = true;
+            start = index + 1;
+            index = start + 1;
+        }
+        let mut rows = self.phones.segment(&token[start..])?;
+        if geminate && !self.prepend_gemination(&mut rows) {
+            return self.phones.segment(token);
+        }
+        result.extend(rows);
+        Ok(result)
+    }
+
+    fn prepend_gemination(&self, rows: &mut [Phones]) -> bool {
+        let Some(first) = rows.first_mut() else { return false; };
+        let Some(onset) = first.first() else { return false; };
+        if !matches!(onset.as_str(), "k" | "ky" | "t" | "p" | "py" | "ch" | "ts")
+            && !self.fricatives.contains(onset)
+        {
+            return false;
+        }
+        let closure = if self.fricatives.contains(onset) { onset.clone() } else { "cl".to_owned() };
+        first.insert(0, closure);
+        true
     }
 
     fn overlay_words(&mut self, source: &str) {
@@ -403,6 +456,24 @@ fn small_kana(ch: char) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn romaji_sokuon_matches_kana() {
+        let dictionary = Japanese::builtin();
+        for (romaji, kana) in [
+            ("gakkou", "がっこう"),
+            ("kitte", "きって"),
+            ("masshiro", "まっしろ"),
+            ("kissaten", "きっさてん"),
+            ("matcha", "まっちゃ"),
+            ("kippu", "きっぷ"),
+            ("sshi", "っし"),
+            ("kakkokki", "かっこっき"),
+        ] {
+            assert_eq!(dictionary.resolve(romaji).unwrap(), dictionary.resolve(kana).unwrap(), "{romaji}");
+        }
+        assert_eq!(dictionary.resolve("konnichi").unwrap(), dictionary.resolve("こんにち").unwrap());
+    }
 
     #[test]
     fn sokuon_uses_fricative_onset_but_preserves_stop_closure() {
