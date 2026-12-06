@@ -21,6 +21,19 @@ def message(tag, value):
     sink.flush()
 
 
+MIB = 1024 * 1024
+DEFAULT_CACHE = 256 * MIB
+MAX_CUDA_CACHE = 2048 * MIB
+
+
+def cuda_cache_budget(free_bytes, total_bytes, cached_bytes):
+    # Existing live cache entries already occupy memory. Estimate the
+    # available pool with them included, but leave at least half of it and
+    # a substantial fraction of the device for other render work.
+    pool = max(0, free_bytes) + max(0, cached_bytes)
+    return min(MAX_CUDA_CACHE, max(0, total_bytes) // 4, pool // 2)
+
+
 def run():
     # Unactivated Conda environments on Windows need their own DLL directory.
     dll_dirs = []
@@ -93,15 +106,40 @@ def run():
 
     cache = OrderedDict()
     used = 0
+    cuda = sys.argv[1] == "cuda"
+
+    def budget():
+        if cuda:
+            try:
+                free, total = torch.cuda.mem_get_info(device)
+                return cuda_cache_budget(free, total, used)
+            except (AttributeError, RuntimeError, TypeError):
+                pass
+        # DirectML does not expose a portable free-memory query here.
+        return DEFAULT_CACHE
+
+    def evict(limit):
+        nonlocal used
+        while cache and used > limit:
+            key = next(iter(cache))
+            old = cache.pop(key)
+            used -= old.numel() * old.element_size()
+            del old
+
     with torch.inference_mode():
         probe = torch.tensor([[1., 2.], [3., 4.]], device=device)
         if (probe @ probe.T).cpu().tolist() != [[5., 11.], [11., 25.]]:
             raise RuntimeError("Device matrix check failed")
-        message(0, name)
+        message(0, f"{name} | weight cache budget: {budget() // MIB} MiB")
+        del probe
         while header := source.read(32):
             key, rows, cols, frames = struct.unpack("<4Q", header)
             if min(rows, cols, frames) == 0:
                 raise ValueError("Empty affine tensor")
+            # Refresh pressure before the hit/miss handshake; never announce
+            # a hit and subsequently evict that matrix before computation.
+            limit = budget()
+            evict(limit)
             hit = key in cache
             if hit and tuple(cache[key].shape) != (rows, cols):
                 raise RuntimeError("Device cache shape mismatch")
@@ -109,22 +147,25 @@ def run():
             sink.flush()
             weights = None if hit else tensor(rows, cols)
             inputs = tensor(frames, cols)
-            if not hit:
+            if hit:
+                cache.move_to_end(key)
+                weight = cache[key]
+            else:
                 size = rows * cols * 4
-                while cache and used + size > 256 * 1024 * 1024:
-                    _, old = cache.popitem(last=False)
-                    used -= old.numel() * 4
-                    del old
-                cache[key] = weights.to(device)
-                used += size
-            cache.move_to_end(key)
-            result = (inputs.to(device) @ cache[key].T).cpu().contiguous()
+                evict(max(0, limit - size))
+                weight = weights.to(device)
+                # A single oversized matrix may be used transiently, but
+                # must not violate the persistent cache budget.
+                if size <= limit:
+                    cache[key] = weight
+                    used += size
+            result = (inputs.to(device) @ weight.T).cpu().contiguous()
             sink.write(b"\x00")
             # The CPU tensor owns this contiguous buffer through the write.
             raw = (ctypes.c_ubyte * (result.numel() * result.element_size())).from_address(result.data_ptr())
             sink.write(memoryview(raw).cast("B"))
             sink.flush()
-            del weights, inputs, result
+            del weight, weights, inputs, result
 
 
 try:
