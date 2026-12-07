@@ -1,5 +1,5 @@
 use super::super::Contract;
-use super::{Frontend, PhoneInput, error};
+use super::{Frontend, PhoneInput};
 use crate::synthesis::{
     inference::Sequence,
     stages::f0::TimedPhone,
@@ -47,9 +47,7 @@ impl Frontend<'_> {
             noise_ids.push(noise_id);
         }
         let mut normalized = Sequence::zeros(phones.len(), self.width)?;
-        self.linguistic
-            .normalize(&raw.values, &mut normalized.values, true)
-            .map_err(error)?;
+        self.normalize_input(self.linguistic, &raw.values, &mut normalized.values)?;
         if self.contract == Contract::Native {
             // Hash the first positive argmax among the normalized unified
             // categories, excluding the duration channel.
