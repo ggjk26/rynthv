@@ -10,6 +10,8 @@ pub fn show(app: &mut App, ui: &mut Ui, body: Rect, track: &Track) {
     let lang = app.preferences.language;
     let row = ui.interact(body.intersect(ui.clip_rect()), Id::new(("audio-row", track.id)), Sense::click());
     row.context_menu(|ui| {
+        super::vocal_midi_menu(app,ui,track);
+        ui.separator();
         if ui.button(lang.text("导入 / 替换音频…", "Import / replace audio…", "音声をインポート／置換…")).clicked() {
             ui.close();
             app.import_audio(Some(track.id), ui.ctx());
@@ -38,6 +40,8 @@ pub fn show(app: &mut App, ui: &mut Ui, body: Rect, track: &Track) {
             app.import_audio(Some(track.id), ui.ctx());
         }
         response.context_menu(|ui| {
+            super::vocal_midi_menu(app,ui,track);
+            ui.separator();
             if ui.button(lang.text("导入音频…", "Import audio…", "音声をインポート…")).clicked() {
                 ui.close();
                 app.import_audio(Some(track.id), ui.ctx());
@@ -151,6 +155,8 @@ pub fn show(app: &mut App, ui: &mut Ui, body: Rect, track: &Track) {
         });
     }
     response.context_menu(|ui| {
+        super::vocal_midi_menu(app,ui,track);
+        ui.separator();
         if ui.button(lang.text("替换音频…", "Replace audio…", "音声を置換…")).clicked() {
             ui.close();
             app.import_audio(Some(track.id), ui.ctx());
