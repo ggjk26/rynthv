@@ -82,13 +82,10 @@ pub(super) fn entry(
                 };
                 entry.revision = revision(&voice.version);
                 entry.version_label = Some(voice.version.clone());
+                entry.styles = voice.vocal_modes().map(|style| style.name.clone()).collect();
                 entry.display_name = voice.name;
                 entry.vendor = voice.vendor;
                 entry.languages = voice.supported_languages;
-                let base_name = voice.styles.iter().find(|style| style.name == "(base)")
-                    .or_else(|| voice.styles.first()).map(|style| &style.name);
-                entry.styles = voice.styles.iter().filter(|style| Some(&style.name) != base_name)
-                    .map(|style| style.name.clone()).collect();
                 entry.model_dependencies = voice.models.iter()
                     .map(|model| {
                         let status = if model.resolved_path(timing_override).is_some() {
