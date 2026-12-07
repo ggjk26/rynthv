@@ -85,6 +85,7 @@ pub struct FlatConditioning {
     pub language: crate::model::Language,
     pub phoneset: String,
     pub style_name: String,
+    pub acoustic_speaker: Option<Vec<f32>>,
     pub acoustic_style: Vec<f32>,
     pub style_extra: Option<f32>,
     pub f0_style: Option<Vec<f32>>,
@@ -92,21 +93,28 @@ pub struct FlatConditioning {
 }
 
 impl FlatVoice {
-    /// Select a single existing Flat vocal style. Do not invent interpolation
-    /// or copy a 32D embedding into a 128D Duration input; both operations
-    /// require verified model-specific input contracts.
+    fn neutral_style(&self) -> Option<&FlatStyle> {
+        self.styles.iter().find(|s| s.name == "(default)")
+            .or_else(|| self.styles.iter().find(|s| s.name == "(base)"))
+            .or_else(|| self.styles.first())
+    }
+
+    pub(super) fn vocal_modes(&self) -> impl Iterator<Item = &FlatStyle> {
+        let neutral = self.neutral_style().map(|s| s.name.as_str());
+        self.styles.iter().filter(move |s| s.name != "(base)" && Some(s.name.as_str()) != neutral)
+    }
+
     pub fn conditioning(&self, style_name: Option<&str>) -> Result<FlatConditioning> {
         let language = crate::model::Language::parse(&self.language)
             .ok_or_else(|| VoiceError::new(format!(
                 "Flat 默认语言暂不支持：{}", self.language
             )))?;
+        let speaker = self.styles.iter().find(|s| s.name == "(base)");
         let style = match style_name {
             Some(name) => self.styles.iter()
                 .find(|style| style.name == name)
                 .ok_or_else(|| VoiceError::new(format!("未找到 Flat 唱法：{name}")))?,
-            None => self.styles.iter()
-                .find(|style| style.name == "(base)")
-                .or_else(|| self.styles.first())
+            None => self.neutral_style()
                 .ok_or_else(|| VoiceError::new("Flat 声库不包含可使用的唱法向量"))?,
         };
         let phoneset = self.phoneset.clone()
@@ -121,6 +129,7 @@ impl FlatVoice {
             language,
             phoneset,
             style_name: style.name.clone(),
+            acoustic_speaker: speaker.map(|s| s.vector.clone()),
             acoustic_style: style.vector.clone(),
             style_extra: style.extra,
             f0_style: self.f0_style.clone(),
