@@ -61,6 +61,7 @@ pub struct App {
     pub audio_import: Option<instrumental::AudioImport>,
     pub midi_import: Option<MidiImport>,
     pub vocal_midi: ui::settings::VocalMidiTool,
+    pub vocal_midi_clip: Option<ui::settings::ClipVocalMidi>,
     pub rename: Option<ui::rename::Rename>,
     pub time_edit: Option<ui::time_edit::TimeEdit>,
     pub bpm_edit: Option<ui::tempo_input::BpmEdit>,
@@ -160,6 +161,7 @@ impl App {
             audio_import: None,
             midi_import: None,
             vocal_midi: Default::default(),
+            vocal_midi_clip: None,
             rename: None,
             time_edit: None,
             bpm_edit: None,
@@ -185,6 +187,7 @@ impl App {
         self.midi_import = None;
         match storage::load(&path) {
             Ok(project) => {
+                self.vocal_midi_clip = None;
                 self.editor = Editor::new(project);
                 self.synthesis.reset_project();
                 self.path = Some(path);
@@ -356,6 +359,7 @@ impl App {
         self.bpm_edit = None;
         match action {
             FileAction::New => {
+                self.vocal_midi_clip = None;
                 self.editor = Editor::new(Self::blank_project(self.preferences.language));
                 self.synthesis.reset_project();
                 self.path = None;
@@ -471,6 +475,7 @@ impl App {
         if self.settings {
             ui::settings::show(self, ctx);
         }else{self.vocal_midi.stop_review_audio();}
+        ui::settings::show_clip_vocal_midi(self,ctx);
         ui::voice_library::dialogs(self, ctx);
     }
 }
@@ -511,6 +516,7 @@ impl eframe::App for App {
         if self.pending.is_none()
             && self.error.is_none()
             && !self.settings
+            && self.vocal_midi_clip.is_none()
             && !self.voice_manager
             && self.synthesis.context_import.dialog.is_none()
             && !self.about
