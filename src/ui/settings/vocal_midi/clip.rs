@@ -110,7 +110,7 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
         ui.heading(t("人声转 MIDI","Vocal to MIDI","歌声 MIDI 変換"));
         ui.label(tool.path.display().to_string());
         ui.weak(format!("{}: {:.3} s",t("片段起点","Clip start","クリップ開始"),origin));
-        ui.strong("Demucs → Qwen3-ASR + ForcedAligner → RMVPE → MIDI");
+        ui.strong("Demucs → RMVPE + Qwen3-ASR / ForcedAligner → MIDI");
         ScrollArea::vertical().max_height((ctx.content_rect().height()-190.0).max(140.0)).show(ui,|ui|{
             ui.add_enabled_ui(!busy,|ui|{
                 ui.horizontal(|ui|{
@@ -127,7 +127,7 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
                             ("Spanish",t("西班牙语","Spanish","スペイン語")),
                             ("French",t("法语","French","フランス語")),
                             ("German",t("德语","German","ドイツ語")),
-                            ("Russian",t("俄语","Russian","ロシア語")),
+                            ("Russian",t("俄语（仅歌词识别）","Russian (lyrics only)","ロシア語（歌詞認識のみ）")),
                             ("Italian",t("意大利语","Italian","イタリア語")),
                             ("Portuguese",t("葡萄牙语","Portuguese","ポルトガル語")),
                         ]{ui.selectable_value(&mut tool.language,id.into(),label);}
@@ -139,6 +139,7 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
                 ui.checkbox(&mut tool.preserve_pitch,t("保留原唱音高曲线","Retain original pitch contour","原歌唱の音高曲線を保持"));
                 ui.checkbox(&mut tool.round,t("将音符中心舍入至最近半音","Round note centres to nearest semitone","ノート中心を最寄りの半音に丸める"));
                 ui.weak(t("关闭舍入时，在整数 MIDI 音符上保留音分偏移；音高曲线独立控制。","Without rounding, retain cents offsets on integer MIDI notes. Pitch curves are independent.","丸めない場合は整数 MIDI ノートにセント偏差を保持。音高曲線は独立です。"));
+                if tool.language=="Russian"{ui.weak(t("俄语可用于识别歌词，但当前歌声引擎没有俄语音素集。","Russian lyrics can be recognized, but the singing engine has no Russian phoneme set.","ロシア語歌詞は認識できますが、歌声エンジンにはロシア語音素セットがありません。"));}
             });
             let bpm=app.editor.project.time.bpm_at(app.editor.project.time.position_at(origin));
             let (config,options)=pipeline(&app.preferences.vocal_midi_qwen,&tool.language,tool.sensitivity,bpm);
@@ -199,7 +200,7 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
         super::super::open_vocal_midi_settings(app,ctx);
         close=true;
     }
-    if !close&&!modal.should_close(){app.vocal_midi_clip=Some(tool);}
+    if !close&&(!modal.should_close()||tool.job.is_some()){app.vocal_midi_clip=Some(tool);}
 }
 
 #[cfg(test)]
