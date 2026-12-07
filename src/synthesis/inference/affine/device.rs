@@ -10,9 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+enum Operation {
+    Affine { op: Affine, transient: bool },
+    Special { opcode: u64, metadata: [u64;8], output_len: usize },
+}
 struct Request {
-    op: Affine,
-    transient: bool,
+    operation: Operation,
     input: Vec<f32>,
     result: mpsc::Sender<io::Result<Vec<f32>>>,
 }
@@ -78,13 +81,17 @@ fn write_tensor(pipe: &mut impl Write, values: &[f32]) -> io::Result<()> {
 }
 
 fn transfer(input: &mut impl Write, output: &mut impl Read, job: &Request) -> io::Result<Vec<f32>> {
-    let op = &job.op;
+    let (op, transient) = match &job.operation {
+        Operation::Affine { op, transient } => (op, *transient),
+        Operation::Special { opcode, metadata, output_len } =>
+            return transfer_special(input, output, *opcode, metadata, &job.input, *output_len),
+    };
     let rows = op.output_channels();
     let cols = op.input_channels();
     let frames = job.input.len() / cols;
     // One pipe write instead of four tiny system calls per affine batch.
     let mut header = [0_u8;32];
-    let key = if job.transient { 0 } else { op.id };
+    let key = if transient { 0 } else { op.id };
     for (target,value) in header.chunks_exact_mut(8).zip([key, rows as u64, cols as u64, frames as u64]) {
         target.copy_from_slice(&value.to_le_bytes());
     }
@@ -124,6 +131,30 @@ fn transfer(input: &mut impl Write, output: &mut impl Read, job: &Request) -> io
     // Sample both axes (including the tail) in every transfer. A mismatch
     // disables the device and the caller recomputes the entire affine layer.
     validate_samples(op, &job.input, &values)?;
+    Ok(values)
+}
+
+fn transfer_special(input: &mut impl Write, output: &mut impl Read, opcode: u64,
+    metadata: &[u64;8], payload: &[f32], length: usize) -> io::Result<Vec<f32>> {
+    let mut header = [0_u8;96];
+    for (target,value) in header.chunks_exact_mut(8).zip(
+        [u64::MAX,opcode,payload.len() as u64,length as u64].into_iter().chain(metadata.iter().copied())) {
+        target.copy_from_slice(&value.to_le_bytes());
+    }
+    input.write_all(&header)?;
+    write_tensor(input,payload)?;
+    match tag(output)? {
+        0 => (),
+        3 => return Err(io::Error::new(io::ErrorKind::Unsupported,message(output)?)),
+        _ => return Err(io::Error::other("invalid GPU operation reply")),
+    }
+    let mut values = vec![0.0_f32;length];
+    // All bit patterns are valid f32 and the buffer is exclusively borrowed.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(),length*4) };
+    output.read_exact(bytes)?;
+    if values.iter().any(|x| !x.is_finite()) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,"non-finite GPU operation result"));
+    }
     Ok(values)
 }
 
@@ -184,6 +215,20 @@ mod tests {
     }
 
     #[test]
+    fn special_protocol_uses_reserved_id_and_recovers_unsupported_reply() {
+        let mut request = Vec::new();
+        let mut reply = io::Cursor::new([3_u8,3,0,b'b',b'a',b'd']);
+        let error = transfer_special(&mut request,&mut reply,2,&[4,2,1,0,0,0,0,0],&[1.0;8],2).unwrap_err();
+        assert_eq!(error.kind(),io::ErrorKind::Unsupported);
+        assert_eq!(&request[..8],&u64::MAX.to_le_bytes());
+        assert_eq!(&request[8..16],&2_u64.to_le_bytes());
+        assert_eq!(request.len(),96+8*4);
+        let mut request = Vec::new();
+        let mut reply = io::Cursor::new([vec![0_u8],1.25_f32.to_le_bytes().to_vec(),(-0.5_f32).to_le_bytes().to_vec()].concat());
+        assert_eq!(transfer_special(&mut request,&mut reply,1,&[0;8],&[0.0;2],2).unwrap(),vec![1.25,-0.5]);
+    }
+
+    #[test]
     fn parity_check_accepts_rounding_but_rejects_corruption() {
         assert!(within_tolerance(0.0, 0.00001));
         assert!(within_tolerance(4.0, 4.0001));
@@ -202,7 +247,10 @@ impl Worker {
         match response.try_recv() {
             Ok(result) => {
                 self.abandoned = None;
-                result.map(|_| true)
+                match result {
+                    Err(error) if error.kind()==io::ErrorKind::Unsupported => Ok(true),
+                    other => other.map(|_| true),
+                }
             }
             Err(mpsc::TryRecvError::Empty) if Instant::now() < *deadline => Ok(false),
             Err(mpsc::TryRecvError::Empty) => Err(io::Error::new(io::ErrorKind::TimedOut, "Abandoned GPU request timed out")),
@@ -350,15 +398,24 @@ pub fn probe() {
 /// Shared device entry for eligible affine and lowered convolution batches.
 /// The caller owns whole-operator CPU fallback and cancellation checks.
 pub(in crate::synthesis::inference) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
-    run_request(op, input, output, false)
+    run_request(Operation::Affine { op: op.clone(), transient: false }, input, output)
 }
 
 /// Dynamic activation matrices must never consume persistent weight cache space.
 pub(in crate::synthesis::inference) fn run_transient(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
-    run_request(op, input, output, true)
+    run_request(Operation::Affine { op: op.clone(), transient: true }, input, output)
 }
 
-fn run_request(op: &Affine, input: &[f32], output: &mut [f32], transient: bool) -> bool {
+/// One bounded, device-resident operation group. Caller checks numeric
+/// parity with its original operator before publishing any result.
+pub(crate) fn run_special(opcode: u64, metadata: [u64;8], input: &[f32], output: &mut [f32]) -> bool {
+    if input.is_empty() || input.len()>8*1024*1024 || output.is_empty() || output.len()>4*1024*1024 {
+        return false;
+    }
+    run_request(Operation::Special {opcode,metadata,output_len:output.len()},input,output)
+}
+
+fn run_request(operation: Operation, input: &[f32], output: &mut [f32]) -> bool {
     let cancellation = crate::synthesis::execution::current();
     let cancelled = || cancellation.as_ref().is_some_and(crate::synthesis::execution::Cancellation::is_cancelled);
     if tuning::active().backend == Backend::Cpu || cancelled() {
@@ -391,8 +448,7 @@ fn run_request(op: &Affine, input: &[f32], output: &mut [f32], transient: bool) 
     }
     let (result, response) = mpsc::channel();
     let _ = worker.requests.send(Request {
-        op: op.clone(),
-        transient,
+        operation,
         input: input.to_vec(),
         result,
     });
@@ -412,11 +468,17 @@ fn run_request(op: &Affine, input: &[f32], output: &mut [f32], transient: bool) 
             output.copy_from_slice(&values);
             if let Status::Ready { batches, .. } = &mut *STATUS.lock().unwrap() {
                 if *batches == 0 {
-                    eprintln!("RynthV GPU affine inference active");
+                    eprintln!("RynthV GPU inference active");
                 }
                 *batches += 1;
             }
             true
+        }
+        Awaited::Finished(Err(error)) if error.kind() == io::ErrorKind::Unsupported => {
+            // A synchronized special-operation failure is not a transport
+            // error. Keep the worker and its resident model weights alive.
+            eprintln!("RynthV GPU operation rejected, using CPU: {error}");
+            false
         }
         Awaited::Finished(Err(error)) => {
             *slot = None;
