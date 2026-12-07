@@ -30,6 +30,7 @@ pub struct ExcitationBatch {
 pub struct Excitation {
     hop: usize,
     reference: bool,
+    legacy_clock: bool,
     frame_period: f32,
     sample_rate: f32,
     window: Vec<f32>,
@@ -80,6 +81,7 @@ impl Excitation {
         Ok(Self {
             hop,
             reference: crate::synthesis::execution::reference_dsp(),
+            legacy_clock: false,
             frame_period,
             sample_rate,
             window,
@@ -99,6 +101,15 @@ impl Excitation {
             priming: true,
             finished: false,
         })
+    }
+
+    /// The 13-child NHV graph was conditioned on the serialized source
+    /// clock (f32 increments, f64 cumulative sum). Select this independently
+    /// of reference arithmetic so FFT acceleration and precise chirps remain
+    /// available in ordinary legacy rendering.
+    pub(super) fn with_legacy_clock(mut self, enabled: bool) -> Self {
+        self.legacy_clock = enabled;
+        self
     }
 
     /// Reset is an explicit stream boundary, not an unvoiced-frame action.
@@ -164,7 +175,7 @@ impl Excitation {
             // Unvoiced acoustic frames can carry a placeholder F0. Do not
             // interpolate that value into the first audible voiced window.
             // Keep the phase clock running for the learned modulation path.
-            phase = if self.reference {
+            phase = if self.reference || self.legacy_clock {
                 // Float32 hop increment, float64 cumulative sum; unvoiced
                 // frames still advance with their supplied physical F0.
                 phase + f64::from(self.frame_period * frame.f0_hz)
@@ -265,7 +276,7 @@ impl Excitation {
         // An out-of-range harmonic count skips excitation. A saturating cast
         // would instead create the maximum allowed set of harmonics.
         let width = self.hop * 2;
-        let count = if self.reference {
+        let count = if self.reference || self.legacy_clock {
             // The reference normalizes by min(floor(Nyquist/F0), width),
             // even though bin zero is DC and the final bin is not generated.
             (limit as usize).min(width)
@@ -299,7 +310,11 @@ impl Excitation {
         }
         let phase_reference = -self.phases[0];
         let fraction = phase.fract() as f32;
-        let normalization = limit.min((width - 1) as f32);
+        let normalization = if self.legacy_clock {
+            normalization_count as f32
+        } else {
+            limit.min((width - 1) as f32)
+        };
         for harmonic in 1..=count {
             let (amplitude, angle) = if self.reference {
                 let magnitude = (((self.amplitudes[harmonic - 1] * (1.0 / normalization_count as f32))
@@ -399,6 +414,35 @@ mod phase_tests {
 #[cfg(test)]
 mod native_clock_tests {
     use super::*;
+    #[test]
+    fn legacy_model_clock_preserves_serialized_phase_without_reference_fft() {
+        let frames: Vec<_> = (0..37).map(|i| ExcitationFrame {
+            f0_hz: 180.0 + 6.7 * i as f32,
+            shape: 1.2,
+            voicing: if (11..16).contains(&i) {0.0} else {1.0},
+        }).collect();
+        let mut source = crate::synthesis::execution::with_reference_dsp(false, ||
+            Excitation::new(240, 0.005, 1.0)).unwrap().with_legacy_clock(true);
+        assert!(!source.reference);
+        let whole = source.process(&frames, true).unwrap();
+        let mut phase = 0.0;
+        for (frame, actual) in frames.iter().zip(&whole.phase_cycles) {
+            phase += f64::from(0.005_f32 * frame.f0_hz);
+            assert_eq!(*actual, phase);
+        }
+        source.reset();
+        let mut samples = Vec::new();
+        let mut phases = Vec::new();
+        for chunk in frames.chunks(7) {
+            let batch = source.process(chunk, false).unwrap();
+            samples.extend(batch.samples);
+            phases.extend(batch.phase_cycles);
+        }
+        samples.extend(source.process(&[], true).unwrap().samples);
+        assert_eq!(samples, whole.samples);
+        assert_eq!(phases, whole.phase_cycles);
+    }
+
     #[test]
     fn native_clock_consumes_unvoiced_pitch_and_is_chunk_invariant() {
         let frames = [ExcitationFrame { f0_hz: 220.0, shape: 1.2, voicing: 1.0 },
