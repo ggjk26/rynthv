@@ -63,6 +63,8 @@ pub(super) struct SpectralControlFilter {
     frequencies: Vec<f32>,
     magnitudes: Vec<f32>,
     warped: Vec<f32>,
+    noise_gains: Vec<f32>,
+    noise_gain_inputs: Option<(f32, f32)>,
 }
 
 impl SpectralControlFilter {
@@ -77,6 +79,8 @@ impl SpectralControlFilter {
                 .collect(),
             magnitudes: vec![0.0; count],
             warped: vec![0.0; count],
+            noise_gains: Vec::new(),
+            noise_gain_inputs: None,
         }
     }
 
@@ -109,6 +113,24 @@ impl SpectralControlFilter {
                 }
             }
             return Ok(());
+        }
+        if matches!(self.component, Component::Secondary) {
+            let gains = (voice.primary_gain, voice.secondary_gain);
+            if self.noise_gain_inputs != Some(gains) {
+                self.noise_gains.clear();
+                self.noise_gains.extend(self.frequencies.iter().map(|&frequency| {
+                    secondary_spectral_gain(voice.primary_gain, voice.secondary_gain, frequency)
+                }));
+                self.noise_gains.push(voice.secondary_gain);
+                self.noise_gain_inputs = Some(gains);
+            }
+            if !warp {
+                for (value, &gain) in spectrum.iter_mut().zip(&self.noise_gains) {
+                    value[0] *= gain;
+                    value[1] *= gain;
+                }
+                return validate_response(spectrum);
+            }
         }
         for (target, value) in self.magnitudes.iter_mut().zip(&spectrum[..count]) {
             *target = value[0].hypot(value[1]).max(f32::MIN_POSITIVE).ln();
@@ -163,9 +185,7 @@ impl SpectralControlFilter {
             }
             Component::Secondary => {
                 for (i, value) in spectrum.iter_mut().take(count).enumerate() {
-                    let gain = secondary_spectral_gain(
-                        voice.primary_gain, voice.secondary_gain, self.frequencies[i]);
-                    let magnitude = self.warped[i].exp() * gain;
+                    let magnitude = self.warped[i].exp() * self.noise_gains[i];
                     replace_magnitude(value, magnitude);
                 }
                 // At Nyquist the ramp is fully active on the native 48 kHz
@@ -174,24 +194,22 @@ impl SpectralControlFilter {
                 spectrum[count][1] *= voice.secondary_gain;
             }
         }
-        if spectrum[..=count]
-            .iter()
-            .flatten()
-            .any(|value| !value.is_finite())
-        {
-            return Err(VoiceError::new(
-                "Vocoder voice controls produced a non-finite response",
-            ));
-        }
-        Ok(())
+        validate_response(spectrum)
     }
+}
+
+fn validate_response(spectrum: &[Complex]) -> Result<()> {
+    if spectrum.iter().flatten().any(|value| !value.is_finite()) {
+        return Err(VoiceError::new("Vocoder voice controls produced a non-finite response"));
+    }
+    Ok(())
 }
 
 // Work in relative gain so a track's Loudness cannot alter the noise
 // coloration when Breathiness and Voicing are held constant. Preserve
 // exact muting and the fully active high-frequency endpoint.
 fn secondary_spectral_gain(primary: f32, secondary: f32, frequency: f32) -> f32 {
-    if secondary == 0.0 || primary == secondary {
+    if secondary == 0.0 || primary == 0.0 || primary == secondary {
         return secondary;
     }
     // Fade out the coloration as the primary source disappears; a
@@ -200,12 +218,15 @@ fn secondary_spectral_gain(primary: f32, secondary: f32, frequency: f32) -> f32 
     let secondary = f64::from(secondary);
     let reference = primary.max(secondary * 0.25);
     let ratio = secondary / reference;
-    let amount = ratio.log2().abs().min(1.0);
     let ramp = if ratio >= 1.0 {
         ((frequency - 500.0) / 1500.0).clamp(0.0, 1.0)
     } else {
         ((frequency - 3000.0) / 4000.0).clamp(0.0, 1.0)
     };
+    if ramp == 1.0 {
+        return secondary as f32;
+    }
+    let amount = ratio.log2().abs().min(1.0);
     let presence = (primary / (secondary * 0.25)).min(1.0);
     let weight = 1.0 - (1.0 - f64::from(ramp)) * 0.3 * amount * presence;
     (reference * ratio.powf(weight)) as f32
