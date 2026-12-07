@@ -49,6 +49,47 @@ impl ChirpSynthesizer {
         })
     }
 
+    /// Batch Bluestein transforms for independent harmonic windows.
+    /// The CPU still computes the exact f64 quadratic phases, and verifies
+    /// representative complete windows before overlap/add can consume them.
+    pub(super) fn try_batch(&mut self, angles:&[f32], coefficients:&[f32]) -> Result<Option<Vec<f32>>> {
+        let width=self.chirp.len();
+        let frames=angles.len();
+        if self.reference || frames<16 || frames>128
+            || crate::synthesis::execution::reference_dsp()
+            || crate::synthesis::tuning::active().backend!=crate::synthesis::tuning::Backend::Cuda
+            || frames.checked_mul(width).and_then(|n|n.checked_mul(2))!=Some(coefficients.len())
+            || coefficients.len().saturating_mul(2)>8*1024*1024 {
+            return Ok(None);
+        }
+        let mut payload=Vec::with_capacity(coefficients.len()*2);
+        for (row,&angle) in coefficients.chunks_exact(width*2).zip(angles) {
+            if !angle.is_finite()||row.iter().any(|x|!x.is_finite()){return Ok(None);}
+            payload.extend_from_slice(row);
+            append_chirp(&mut payload,width,angle);
+        }
+        let mut output=vec![0.0;frames*width];
+        let success=crate::synthesis::inference::affine::device::run_special(2,
+            [self.input.len() as u64,width as u64,frames as u64,0,0,0,0,0],&payload,&mut output);
+        crate::synthesis::execution::checkpoint()?;
+        if !success {return Ok(None);}
+        let mut real=vec![0.0;width];
+        let mut imag=vec![0.0;width];
+        let mut expected=vec![0.0;width];
+        for frame in [0,frames/2,frames-1]{
+            for (i,pair) in coefficients[frame*width*2..(frame+1)*width*2].chunks_exact(2).enumerate(){
+                real[i]=pair[0];imag[i]=pair[1];
+            }
+            self.synthesize(angles[frame],&real,&imag,&mut expected)?;
+            let actual=&output[frame*width..(frame+1)*width];
+            let peak=expected.iter().map(|x|x.abs()).fold(0.0_f32,f32::max);
+            if expected.iter().zip(actual).any(|(&a,&b)| !b.is_finite()||(a-b).abs()>5e-5*peak+1e-9){
+                return Ok(None);
+            }
+        }
+        Ok(Some(output))
+    }
+
     /// Writes exactly `sample_count` real output samples. The coefficient
     /// arrays may include the caller's spare element at index `sample_count`;
     /// the transform does not read that element.
@@ -163,6 +204,14 @@ unsafe fn multiply_kernel_avx2(input: &mut [Complex], kernel: &[Complex]) {
     }
 }
 
+fn append_chirp(payload:&mut Vec<f32>,width:usize,angle:f32){
+    for index in 0..width{
+        let phase=index as f64*index as f64*(angle as f64*-0.5);
+        let (sin,cos)=phase.sin_cos();
+        payload.extend([cos as f32,-(sin as f32)]);
+    }
+}
+
 fn buffer(count: usize) -> Result<Vec<Complex>> {
     let mut values = Vec::new();
     values
@@ -179,6 +228,21 @@ fn conjugate([real, imag]: Complex) -> Complex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_chirp_payload_matches_scalar_kernel_phase(){
+        let mut op=ChirpSynthesizer::new(480).unwrap();
+        op.reference=false;
+        let real=vec![0.0;480];let imag=real.clone();
+        let mut output=real.clone();
+        for angle in [-0.01_f32,-0.021,-0.0001]{
+            op.synthesize(angle,&real,&imag,&mut output).unwrap();
+            let mut payload=Vec::new();
+            append_chirp(&mut payload,480,angle);
+            assert!(payload.chunks_exact(2).zip(&op.chirp).all(|(a,b)|
+                a[0].to_bits()==b[0].to_bits()&&a[1].to_bits()==b[1].to_bits()));
+        }
+    }
 
     #[test]
     fn complex_kernel_preserves_scalar_bits_including_unaligned_tails() {
