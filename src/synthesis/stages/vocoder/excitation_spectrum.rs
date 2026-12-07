@@ -1,200 +1,94 @@
-//! Shape-dependent complex excitation spectrum.
-//!
-//! This is the source excitation supplied to the learned vocoder, not PCM.
+//! TrainSV NHV glottal spectrum in cycles of one fundamental period.
 
 use crate::synthesis::voice::{Result, VoiceError};
+use num_complex::Complex64;
+use std::f64::consts::{PI, TAU};
 
 #[path = "excitation_spectrum_data.rs"]
 mod data;
 
-const PERIOD: f32 = 0.005;
+const REFERENCE_PERIOD: f64 = 0.005;
 
-/// Evaluate the amplitude/phase envelope at the supplied frequencies.
-///
-/// The caller passes 100 Hz reference and a `100, 200, ...` frequency table.
-/// Amplitudes are divided by the magnitude evaluated at 200 Hz; phases retain
-/// their absolute values. Phase alignment and harmonic-count gain follow in
-/// the streaming excitation generator.
-pub fn spectrum(
+/// Fill consecutive partials, normalized to the second harmonic as in the NHV source.
+pub(super) fn spectrum(
     shape: f32,
-    reference_hz: f32,
-    frequencies: &[f32],
+    first_harmonic: usize,
     amplitudes: &mut [f32],
     phases: &mut [f32],
 ) -> Result<()> {
-    if frequencies.len() != amplitudes.len() || frequencies.len() != phases.len() {
-        return Err(VoiceError::new("Excitation spectrum buffer lengths differ"));
+    if amplitudes.len() != phases.len() || first_harmonic == 0 || !shape.is_finite() {
+        return Err(VoiceError::new("Invalid excitation spectrum input"));
     }
-    if !shape.is_finite()
-        || !reference_hz.is_finite()
-        || reference_hz <= 0.0
-        || frequencies.iter().any(|value| !value.is_finite())
-    {
-        return Err(VoiceError::new(
-            "Excitation spectrum parameters are not finite",
-        ));
-    }
-    let pulse = Pulse::new(shape, reference_hz);
-    let reference = pulse.at(200.0).magnitude();
+    let pulse = Pulse::new(shape);
+    let reference = pulse.harmonic(2).norm();
     if !reference.is_finite() || reference <= 0.0 {
         return Err(VoiceError::new("Excitation reference magnitude is invalid"));
     }
-    for ((&frequency, amplitude), phase) in frequencies.iter().zip(amplitudes).zip(phases) {
-        let value = pulse.at(frequency);
-        *amplitude = value.magnitude() / reference;
-        *phase = value.im.atan2(value.re);
+    for (index, (amplitude, phase)) in amplitudes.iter_mut().zip(phases).enumerate() {
+        let value = pulse.harmonic(first_harmonic + index);
+        *amplitude = (value.norm() / reference) as f32;
+        *phase = value.arg() as f32;
         if !amplitude.is_finite() || !phase.is_finite() {
-            return Err(VoiceError::new(
-                "Excitation spectrum produced a non-finite value",
-            ));
+            return Err(VoiceError::new("Excitation harmonic is not finite"));
         }
     }
     Ok(())
 }
 
-struct Pulse {
-    te: f32,
-    ta: f32,
-    alpha: f32,
-    epsilon: f32,
-    frequency_scale: f32,
-    wp: f32,
-    sin_te_wp: f32,
-    wp_cos_te_wp: f32,
-    e0: f32,
-    open_magnitude: f32,
-    ta_epsilon: f32,
-    return_coefficient: f32,
+pub(super) struct Pulse {
+    closing: f64,
+    return_time: f64,
+    decay: f64,
+    growth: f64,
+    source_omega: f64,
+    sin_closing: f64,
+    omega_cos_closing: f64,
+    onset: f64,
 }
 
 impl Pulse {
-    fn new(shape: f32, reference_hz: f32) -> Self {
-        let coefficients = interpolate(shape);
-        let te = coefficients[0] * PERIOD;
-        let tp = coefficients[1] * PERIOD;
-        let ta = coefficients[2] * PERIOD;
-        let epsilon = coefficients[3].exp();
-        let alpha = coefficients[4].exp();
-        let wp = std::f32::consts::PI / tp;
-        let (sin_te_wp, cos_te_wp) = (te * wp).sin_cos();
-        let open_magnitude = (te * alpha).exp();
-        let ta_epsilon = ta * epsilon;
-        Self {
-            te,
-            ta,
-            alpha,
-            epsilon,
-            frequency_scale: reference_hz * PERIOD,
-            wp,
-            sin_te_wp,
-            wp_cos_te_wp: cos_te_wp * wp,
-            e0: -1.0 / (open_magnitude * sin_te_wp),
-            open_magnitude,
-            ta_epsilon,
-            // This expression alone is evaluated in double precision after
-            // the float32 Ta * epsilon product.
-            return_coefficient: ((1.0 - f64::from(ta_epsilon)) * f64::from(epsilon)) as f32,
-        }
-    }
-
-    fn at(&self, frequency: f32) -> Complex {
-        let omega = (frequency.max(0.1) * std::f32::consts::TAU) / self.frequency_scale;
-        let z = Complex::new(self.alpha, -omega);
-        let square = z.mul(z);
-        // Integral of exp(z*t) * sin(wp*t) on the open interval.
-        let open_scale =
-            Complex::new(self.e0, 0.0).div(Complex::new(square.re + self.wp * self.wp, square.im));
-        let open_shape = Complex::new(
-            z.re * self.sin_te_wp - self.wp_cos_te_wp,
-            z.im * self.sin_te_wp,
-        );
-        let (sin, cos) = (self.te * -omega).sin_cos();
-        let open_exp = Complex::new(self.open_magnitude * cos, self.open_magnitude * sin);
-        let open_product = open_exp.mul(open_shape);
-        let open = open_scale.mul(Complex::new(self.wp + open_product.re, open_product.im));
-
-        let return_exp = Complex::new(cos, sin);
-        let return_denominator =
-            Complex::new(0.0, self.ta_epsilon * omega).mul(Complex::new(self.epsilon, omega));
-        let return_scale = return_exp.div(return_denominator);
-        let return_shape = if self.return_coefficient < 1.0 {
-            Complex::new(0.0, omega * (-self.epsilon * self.ta))
+    pub(super) fn new(shape: f32) -> Self {
+        let table = &data::SHAPE_TABLE;
+        let right = table.partition_point(|row| f32::from_bits(row[0]) <= shape);
+        let lower = table[right.saturating_sub(1)].map(|bits| f64::from(f32::from_bits(bits)));
+        let upper = table[right.min(table.len() - 1)].map(|bits| f64::from(f32::from_bits(bits)));
+        let weight = if lower[0] == upper[0] {
+            0.0
         } else {
-            let angle = -omega * (PERIOD - self.te);
-            let (sin, cos) = angle.sin_cos();
-            Complex::new(
-                self.return_coefficient - cos * self.return_coefficient,
-                sin * -self.return_coefficient - self.ta_epsilon * omega,
-            )
+            (f64::from(shape) - lower[0]) / (upper[0] - lower[0])
         };
-        let returning = return_scale.mul(return_shape);
-        Complex::new(open.re + returning.re, open.im + returning.im)
-    }
-}
-
-fn interpolate(shape: f32) -> [f32; 5] {
-    let table = &data::SHAPE_TABLE;
-    let upper = table.partition_point(|row| f32::from_bits(row[0]) <= shape);
-    let index = upper.saturating_sub(1);
-    let lower = table[index].map(f32::from_bits);
-    if upper == 0 || upper == table.len() {
-        return lower[1..].try_into().expect("five shape coefficients");
-    }
-    let next = table[upper].map(f32::from_bits);
-    let weight = (shape - lower[0]) / (next[0] - lower[0]);
-    std::array::from_fn(|index| weight * (next[index + 1] - lower[index + 1]) + lower[index + 1])
-}
-
-#[derive(Clone, Copy)]
-struct Complex {
-    re: f32,
-    im: f32,
-}
-
-impl Complex {
-    fn new(re: f32, im: f32) -> Self {
-        Self { re, im }
-    }
-
-    fn mul(self, other: Self) -> Self {
-        Self::new(
-            self.re * other.re - self.im * other.im,
-            self.im * other.re + self.re * other.im,
-        )
-    }
-
-    fn div(self, other: Self) -> Self {
-        // Complex division rescales the denominator by its
-        // binary exponent, then uses float32 products/division and scalbn.
-        let maximum = other.re.abs().max(other.im.abs());
-        let exponent = binary_exponent(maximum);
-        let scale = 2.0_f64.powi(-exponent);
-        let real = (f64::from(other.re) * scale) as f32;
-        let imaginary = (f64::from(other.im) * scale) as f32;
-        let norm = real * real + imaginary * imaginary;
-        Self::new(
-            (f64::from((self.re * real + self.im * imaginary) / norm) * scale) as f32,
-            (f64::from((self.im * real - self.re * imaginary) / norm) * scale) as f32,
-        )
-    }
-
-    fn magnitude(self) -> f32 {
-        self.re.hypot(self.im)
-    }
-}
-
-fn binary_exponent(value: f32) -> i32 {
-    let bits = value.to_bits() & 0x7fff_ffff;
-    let exponent = (bits >> 23) as i32;
-    if exponent == 0 {
-        if bits == 0 {
-            0
-        } else {
-            31 - bits.leading_zeros() as i32 - 149
+        let parameter = |i: usize| lower[i] + (upper[i] - lower[i]) * weight;
+        let closing = parameter(1);
+        let source_omega = PI / parameter(2);
+        let growth = parameter(5).exp() * REFERENCE_PERIOD;
+        let (sin_closing, cos_closing) = (source_omega * closing).sin_cos();
+        Self {
+            closing,
+            return_time: parameter(3),
+            decay: parameter(4).exp() * REFERENCE_PERIOD,
+            growth,
+            source_omega,
+            sin_closing,
+            omega_cos_closing: source_omega * cos_closing,
+            onset: source_omega * (-growth * closing).exp(),
         }
-    } else if exponent == 255 {
-        0
-    } else {
-        exponent - 127
+    }
+
+    pub(super) fn harmonic(&self, number: usize) -> Complex64 {
+        let omega = TAU * number as f64;
+        let s = Complex64::new(self.growth, -omega);
+        let rotation = Complex64::cis(-omega * self.closing);
+        // TrainSV 1.3.1 and TrainSV2 2.1 both subtract the squared source frequency.
+        let opening = -(rotation * (s * self.sin_closing - self.omega_cos_closing) + self.onset)
+            / (self.sin_closing * (s * s - self.source_omega * self.source_omega));
+        let rate = Complex64::new(self.decay, omega);
+        let mut returning = -rotation / rate;
+        let endpoint = 1.0 - self.decay * self.return_time;
+        if self.decay * endpoint >= REFERENCE_PERIOD {
+            let tail = 1.0 - self.closing;
+            returning += rotation * endpoint * (1.0 - Complex64::cis(-omega * tail))
+                / (Complex64::new(0.0, omega) * self.return_time * rate);
+        }
+        opening + returning
     }
 }
