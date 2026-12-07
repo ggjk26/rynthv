@@ -12,6 +12,7 @@ use std::{
 
 struct Request {
     op: Affine,
+    transient: bool,
     input: Vec<f32>,
     result: mpsc::Sender<io::Result<Vec<f32>>>,
 }
@@ -83,7 +84,8 @@ fn transfer(input: &mut impl Write, output: &mut impl Read, job: &Request) -> io
     let frames = job.input.len() / cols;
     // One pipe write instead of four tiny system calls per affine batch.
     let mut header = [0_u8;32];
-    for (target,value) in header.chunks_exact_mut(8).zip([op.id, rows as u64, cols as u64, frames as u64]) {
+    let key = if job.transient { 0 } else { op.id };
+    for (target,value) in header.chunks_exact_mut(8).zip([key, rows as u64, cols as u64, frames as u64]) {
         target.copy_from_slice(&value.to_le_bytes());
     }
     input.write_all(&header)?;
@@ -348,6 +350,15 @@ pub fn probe() {
 /// Shared device entry for eligible affine and lowered convolution batches.
 /// The caller owns whole-operator CPU fallback and cancellation checks.
 pub(in crate::synthesis::inference) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
+    run_request(op, input, output, false)
+}
+
+/// Dynamic activation matrices must never consume persistent weight cache space.
+pub(in crate::synthesis::inference) fn run_transient(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
+    run_request(op, input, output, true)
+}
+
+fn run_request(op: &Affine, input: &[f32], output: &mut [f32], transient: bool) -> bool {
     let cancellation = crate::synthesis::execution::current();
     let cancelled = || cancellation.as_ref().is_some_and(crate::synthesis::execution::Cancellation::is_cancelled);
     if tuning::active().backend == Backend::Cpu || cancelled() {
@@ -381,6 +392,7 @@ pub(in crate::synthesis::inference) fn run(op: &Affine, input: &[f32], output: &
     let (result, response) = mpsc::channel();
     let _ = worker.requests.send(Request {
         op: op.clone(),
+        transient,
         input: input.to_vec(),
         result,
     });
