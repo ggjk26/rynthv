@@ -1,6 +1,9 @@
 mod models;
 mod review;
 mod audition;
+mod clip;
+pub use clip::ClipTool;
+pub(crate) use clip::show as show_clip;
 use crate::app::{App, MidiImport, MidiImportMode, MidiImportPhase};
 use crate::synthesis::vocal_midi::{self, Options,VocalTranscription,CalibrationReport,SegmentationSettings};
 use eframe::egui::*;
@@ -32,6 +35,8 @@ pub struct Tool {
 
 impl Tool{
     pub(crate) fn stop_review_audio(&mut self){self.review.stop_audio();}
+    pub(crate) fn busy(&self)->bool{self.job.is_some()||self.calibration_job.is_some()||self.models.busy()}
+
 }
 
 impl Drop for Tool {
