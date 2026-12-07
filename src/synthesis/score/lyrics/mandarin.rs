@@ -150,19 +150,10 @@ impl MandarinLexicon {
     }
 
     fn resolve_word(&self, word: &str) -> Result<Vec<Vec<String>>> {
-        let alternatives = self.words.get(word).ok_or_else(|| unknown(word))?;
-        let mut phoneme_readings = Vec::new();
-        for alternative in alternatives {
-            let phones = alternative
-                .iter()
-                .map(|syllable| self.pinyin.syllable(syllable))
-                .collect::<Result<Vec<_>>>()?;
-            if !phoneme_readings.contains(&phones) {
-                phoneme_readings.push(phones);
-            }
-        }
-        // Prefer a valid lexical reading over silence. Explicit phones win.
-        phoneme_readings.into_iter().next().ok_or_else(|| unknown(word))
+        let reading = self.words.get(word)
+            .and_then(|alternatives| alternatives.first())
+            .ok_or_else(|| unknown(word))?;
+        reading.iter().map(|syllable| self.pinyin.syllable(syllable)).collect()
     }
 
     fn resolve_phrase(&self, phrase: &str) -> Result<Vec<Vec<String>>> {
