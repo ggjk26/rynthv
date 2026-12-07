@@ -33,6 +33,10 @@ impl VocalTranscription {
             "Japanese"=>Some(Language::Japanese),
             "Korean"=>Some(Language::Korean),
             "Spanish"=>Some(Language::Spanish),
+            "French"=>Some(Language::French),
+            "German"=>Some(Language::German),
+            "Portuguese"=>Some(Language::Portuguese),
+            "Italian"=>Some(Language::Italian),
             _=>None
         };
         self.allocate_east_asian();
