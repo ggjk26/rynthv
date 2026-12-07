@@ -54,6 +54,10 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, track: &Track) {
         targets.retain(|id| app.editor.project.tracks.iter()
             .any(|candidate| candidate.id == *id && !candidate.is_instrumental()));
         let bulk = targets.len() > 1;
+        if track.is_instrumental(){
+            super::instrumental::vocal_midi_menu(app,ui,track);
+            ui.separator();
+        }
         if !track.is_instrumental() {
             ui.menu_button(if bulk {
                 lang.text("设定所选轨道声库…", "Set selected tracks' voices…", "選択トラックの歌声を設定…")
