@@ -83,10 +83,31 @@ impl RangeNormalizer {
     /// the final value, rather than clipping a signed ratio before mapping.
     pub(crate) fn normalize_minmax_scalar(&self, channel: usize, value: f32) -> Result<f32, RangeError> {
         self.check_channel(channel)?;
+        Ok(self.minmax_value(channel, value))
+    }
+
+    pub(crate) fn normalize_minmax(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), RangeError> {
+        self.check_buffers(input, output)?;
+        for (source, target) in input
+            .chunks_exact(self.channels())
+            .zip(output.chunks_exact_mut(self.channels()))
+        {
+            for (channel, (&value, dest)) in source.iter().zip(target).enumerate() {
+                *dest = self.minmax_value(channel, value);
+            }
+        }
+        Ok(())
+    }
+
+    fn minmax_value(&self, channel: usize, value: f32) -> f32 {
         let low = self.minimum[channel];
         let span = (self.maximum[channel] - low).max(1.0e-5);
         let mapped = self.output_minimum + (self.output_maximum - self.output_minimum) * (value - low) / span;
-        Ok(mapped.max(self.output_minimum).min(self.output_maximum))
+        mapped.max(self.output_minimum).min(self.output_maximum)
     }
 
     pub fn denormalize_scalar(&self, channel: usize, value: f32) -> Result<f32, RangeError> {
