@@ -209,7 +209,7 @@ impl Gru {
         Ok(())
     }
 
-    fn gate_projection(&self) -> Result<&Affine, MatrixError> {
+    pub(super) fn gate_projection(&self) -> Result<&Affine, MatrixError> {
         if let Some(op) = self.input_gates.get() { return Ok(op); }
         let inputs = self.input_channels();
         let hidden = self.output_channels();
@@ -230,7 +230,8 @@ impl Gru {
         Ok(self.input_gates.get().expect("initialized GRU gate projection"))
     }
 
-    fn try_device_gates(&self, input: &[f32], frames: usize) -> Result<Option<Vec<f32>>, MatrixError> {
+    /// Caller validates the complete input shape before requesting a batch.
+    pub(super) fn try_device_gates(&self, input: &[f32], frames: usize) -> Result<Option<Vec<f32>>, MatrixError> {
         if frames < 8 || execution::kernel() != Kernel::Precise || execution::reference_dsp()
             || tuning::active().backend == tuning::Backend::Cpu {
             return Ok(None);
@@ -276,6 +277,18 @@ impl Gru {
             }
         }
         Ok(Some(result))
+    }
+
+    /// Advance with one chronological row of a validated device projection.
+    /// The absent projection follows the existing diagnostic/CPU dispatch.
+    pub(super) fn step_projected(&self, input: &[f32], state: &mut GruState, gates: Option<&[f32]>) -> Result<(), RecurrentError> {
+        if let Some(gates) = gates {
+            check_length("GRU input", self.input_channels(), input.len())?;
+            self.check_state(state)?;
+            self.step_with_gates(input, state, Some(gates))
+        } else {
+            self.step(input, state)
+        }
     }
 
     fn check_state(&self, state: &GruState) -> Result<(), MatrixError> {
