@@ -37,16 +37,7 @@ impl GainFilter {
     ) -> Result<Self> {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("vocoder.gain_filter.prepare");
-        let TensorStorage::FloatVector { values: factors } = tree.tensor(factors_node)? else {
-            return Err(VoiceError::new(
-                "Vocoder harmonic factors must be a float vector",
-            ));
-        };
-        if factors.is_empty() || factors.iter().any(|value| !value.is_finite()) {
-            return Err(VoiceError::new(
-                "Vocoder harmonic factors are empty or non-finite",
-            ));
-        }
+        let factors = Self::factors(tree, factors_node)?;
         if hop == 0
             || hop > i32::MAX as usize / 2
             || !frame_period.is_finite()
@@ -77,6 +68,20 @@ impl GainFilter {
             first: true,
             finished: false,
         })
+    }
+
+    pub(super) fn factors(tree: &PreparedTree, node: usize) -> Result<&Arc<[f32]>> {
+        let TensorStorage::FloatVector { values: factors } = tree.tensor(node)? else {
+            return Err(VoiceError::new(
+                "Vocoder harmonic factors must be a float vector",
+            ));
+        };
+        if factors.is_empty() || factors.iter().any(|value| !value.is_finite()) {
+            return Err(VoiceError::new(
+                "Vocoder harmonic factors are empty or non-finite",
+            ));
+        }
+        Ok(factors)
     }
 
     pub fn parameter_channels(&self) -> usize {
