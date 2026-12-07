@@ -140,7 +140,9 @@ def run():
             # a hit and subsequently evict that matrix before computation.
             limit = budget()
             evict(limit)
-            hit = key in cache
+            # ID zero is reserved for transient activation matrices (e.g.
+            # attention keys), which must never enter the model weight LRU.
+            hit = key != 0 and key in cache
             if hit and tuple(cache[key].shape) != (rows, cols):
                 raise RuntimeError("Device cache shape mismatch")
             sink.write(bytes([hit]))
@@ -152,11 +154,12 @@ def run():
                 weight = cache[key]
             else:
                 size = rows * cols * 4
-                evict(max(0, limit - size))
+                if key != 0:
+                    evict(max(0, limit - size))
                 weight = weights.to(device)
                 # A single oversized matrix may be used transiently, but
                 # must not violate the persistent cache budget.
-                if size <= limit:
+                if key != 0 and size <= limit:
                     cache[key] = weight
                     used += size
             result = (inputs.to(device) @ weight.T).cpu().contiguous()
