@@ -52,8 +52,12 @@ pub(super) fn execute(
             "Phonetic attention projections changed width",
         ));
     }
-    rotate(&mut q, width, head_width);
-    rotate(&mut k, width, head_width);
+    if crate::synthesis::execution::reference_dsp() {
+        rotate(&mut q, width, head_width);
+        rotate(&mut k, width, head_width);
+    } else {
+        rotate_pair(&mut q, &mut k, width, head_width)?;
+    }
     let attended = RelativeAttention::new(None, None)
         .map_err(error)?
         .execute_with_distance_penalty(
@@ -94,6 +98,38 @@ fn rotate(values: &mut [f32], width: usize, head_width: usize) {
     }
 }
 
+/// Q and K use identical phases at every position and across every head.
+/// Reuse the frequency and trigonometric terms without changing the original
+/// f32 powf, multiplication, sin and cos expressions or introducing FMA.
+fn rotate_pair(q: &mut [f32], k: &mut [f32], width: usize, head_width: usize) -> Result<()> {
+    let half = head_width / 2;
+    let frequencies: Vec<_> = (0..half).map(|i| {
+        let exponent = -((2*i) as f32) / head_width as f32;
+        10000.0_f32.powf(exponent)
+    }).collect();
+    let mut phases = vec![(0.0_f32,0.0_f32);half];
+    for (position, (qrow,krow)) in q.chunks_exact_mut(width).zip(k.chunks_exact_mut(width)).enumerate() {
+        if position.is_multiple_of(32) {
+            crate::synthesis::execution::checkpoint()?;
+        }
+        for (&frequency, pair) in frequencies.iter().zip(&mut phases) {
+            let phase = frequency * position as f32;
+            *pair = (phase.cos(),phase.sin());
+        }
+        for row in [qrow,krow] {
+            for head in row.chunks_exact_mut(head_width) {
+                for (i,&(cosine,sine)) in phases.iter().enumerate() {
+                    let a = head[i];
+                    let b = head[i+half];
+                    head[i] = a*cosine-b*sine;
+                    head[i+half] = a*sine+b*cosine;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn error(e: impl std::fmt::Display) -> VoiceError {
     VoiceError::new(e.to_string())
 }
@@ -101,6 +137,22 @@ fn error(e: impl std::fmt::Display) -> VoiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_phases_keep_query_and_key_rotation_bits() {
+        for (heads, head_width, frames) in [(1,2,0),(3,6,1),(4,32,257),(2,10,99)] {
+            let width = heads*head_width;
+            let mut q: Vec<_> = (0..frames*width).map(|i| (i as f32*0.17).sin()).collect();
+            let mut k: Vec<_> = (0..frames*width).map(|i| (i as f32*0.31).cos()).collect();
+            let mut expected_q = q.clone();
+            let mut expected_k = k.clone();
+            rotate(&mut expected_q,width,head_width);
+            rotate(&mut expected_k,width,head_width);
+            rotate_pair(&mut q,&mut k,width,head_width).unwrap();
+            assert!(q.iter().zip(expected_q).all(|(a,b)| a.to_bits()==b.to_bits()));
+            assert!(k.iter().zip(expected_k).all(|(a,b)| a.to_bits()==b.to_bits()));
+        }
+    }
+
     #[test]
     fn rotation_preserves_norm_and_position_zero(){
         let mut x=vec![1.0,2.0,3.0,4.0,1.0,2.0,3.0,4.0];
