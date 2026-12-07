@@ -39,7 +39,9 @@ impl FlatVoice {
         let conditioning = self.conditioning(style_name)?;
         let mut score = PreparedScore::new(self, input, phonesets)?;
         let tree = inline_acoustic_tree(path)?;
-        let network = Sv1TimbreNetwork::prepare_native_style(&tree, &conditioning.acoustic_style)?;
+        let network = Sv1TimbreNetwork::prepare_flat_conditioning(
+            &tree, conditioning.acoustic_speaker.as_deref(), &conditioning.acoustic_style,
+        )?;
         score.verify_mappings(|language, token, mapped| {
             network.verify_phone_mapping(language, token, mapped)
         })?;
