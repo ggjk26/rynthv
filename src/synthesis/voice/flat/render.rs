@@ -7,7 +7,8 @@ use std::{collections::HashSet, fs, path::Path};
 
 #[derive(Serialize)]
 pub(crate) struct FlatRenderProfile {
-    pub(crate) acoustic: Vec<f32>,
+    pub(crate) speaker: Option<Vec<f32>>,
+    pub(crate) neutral: Vec<f32>,
     pub(crate) variants: Vec<(String, Vec<f32>)>,
     pub(crate) f0: Vec<f32>,
     pub(crate) duration: Vec<f32>,
@@ -47,25 +48,24 @@ impl FlatVoice {
                 )));
             }
         }
-        let acoustic = controls.acoustic_style;
+        let neutral = controls.acoustic_style;
         let variants = self
-            .styles
-            .iter()
-            .filter(|style| style.name != controls.style_name)
+            .vocal_modes()
             .map(|style| {
                 // DDS uses deltas from the neutral row. A named mode at
                 // full strength reaches the corresponding Flat vector.
                 let offset = style
                     .vector
                     .iter()
-                    .zip(&acoustic)
+                    .zip(&neutral)
                     .map(|(value, base)| value - base)
                     .collect();
                 (style.name.clone(), offset)
             })
             .collect();
         Ok(FlatRenderProfile {
-            acoustic,
+            speaker: controls.acoustic_speaker,
+            neutral,
             variants,
             f0: required(controls.f0_style, "f0_style")?,
             duration: required(controls.duration_style, "duration_style")?,
