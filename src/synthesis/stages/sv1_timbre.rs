@@ -53,11 +53,31 @@ impl<'a> Sv1TimbreNetwork<'a> {
     }
 
     pub fn prepare_native(tree: &'a PreparedTree) -> Result<Self> {
-        Self::prepare_contract(tree, Contract::Native)
+        let mut network = Self::prepare_contract(tree, Contract::Native)?;
+        // Native DDS stores absolute vocal-mode vectors. TimbreStyles blends deltas.
+        for mode in &mut network.styles.variants {
+            for (value, &neutral) in Arc::make_mut(mode).iter_mut().zip(&*network.styles.neutral) {
+                *value -= neutral;
+            }
+        }
+        Ok(network)
     }
 
-    pub(crate) fn prepare_native_style(tree: &'a PreparedTree, style: &[f32]) -> Result<Self> {
-        let mut network = Self::prepare_native(tree)?;
+    pub(crate) fn prepare_flat_conditioning(
+        tree: &'a PreparedTree,
+        speaker: Option<&[f32]>,
+        style: &[f32],
+    ) -> Result<Self> {
+        let mut network = Self::prepare_contract(tree, Contract::Native)?;
+        if let Some(speaker) = speaker {
+            if speaker.len() != network.bank.len() || speaker.iter().any(|v| !v.is_finite()) {
+                return Err(VoiceError::new(
+                    "Flat (base) vector does not match the DDS speaker input",
+                ));
+            }
+            network.bank.copy_from_slice(speaker);
+        }
+        network.styles.variants.clear();
         if style.len() != network.styles.neutral.len()
             || style.iter().any(|value| !value.is_finite())
         {
@@ -73,9 +93,10 @@ impl<'a> Sv1TimbreNetwork<'a> {
         tree: &'a PreparedTree,
         profile: &crate::synthesis::voice::FlatRenderProfile,
     ) -> Result<Self> {
-        let mut network = Self::prepare_native_style(tree, &profile.acoustic)?;
+        let mut network =
+            Self::prepare_flat_conditioning(tree, profile.speaker.as_deref(), &profile.neutral)?;
         network.styles.variants = profile.variants.iter().map(|(_, offset)| {
-            if offset.len() != profile.acoustic.len() || offset.iter().any(|value| !value.is_finite()) {
+            if offset.len() != profile.neutral.len() || offset.iter().any(|value| !value.is_finite()) {
                 return Err(VoiceError::new("Flat 唱法向量与 DDS 声学模型不匹配"));
             }
             Ok(Arc::from(offset.as_slice()))
