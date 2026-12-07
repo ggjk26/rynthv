@@ -25,6 +25,26 @@ pub fn create_menu(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// All three context-menu surfaces share the same source-track action.
+pub(super) fn vocal_midi_menu(app:&mut App,ui:&mut Ui,track:&Track){
+    let lang=app.preferences.language;
+    let available=track.audio_clip().filter(|clip|clip.path.is_file());
+    let enabled=available.is_some()&&!app.vocal_midi.busy()&&app.vocal_midi_clip.is_none();
+    let action=ui.add_enabled(enabled,Button::new(lang.text("人声转 MIDI…","Vocal to MIDI…","歌声 MIDI 変換…")))
+        .on_disabled_hover_text(lang.text("请先导入可用音频，并结束其他人声转换任务。","Import available audio and finish other transcription tasks first.","利用可能な音声を読み込み、他の変換を終了してください。"));
+    if action.clicked(){
+        if let Some(clip)=available{
+            app.commit_lyric();
+            app.commit_phoneme_text();
+            app.editor.finish();
+            app.vocal_midi.stop_review_audio();
+            app.settings=false;
+            app.vocal_midi_clip=Some(crate::ui::settings::ClipVocalMidi::new(track.id,clip.path.clone(),app.preferences.vocal_midi_qwen.language.clone()));
+            ui.close();
+        }
+    }
+}
+
 pub fn update_drag(app: &mut App, ctx: &Context) {
     let Some(drag) = &app.audio_drag else { return };
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
