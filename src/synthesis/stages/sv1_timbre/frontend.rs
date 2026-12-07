@@ -147,6 +147,19 @@ impl<'a> Frontend<'a> {
         )
     }
 
+    fn normalize_input(
+        &self,
+        normalizer: &RangeNormalizer,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<()> {
+        match self.contract {
+            Contract::Native => normalizer.normalize_minmax(input, output),
+            Contract::Compatible => normalizer.normalize(input, output, true),
+        }
+        .map_err(error)
+    }
+
     pub fn normalize_pitch(&self, log_hz: &[f32]) -> Result<Vec<f32>> {
         if log_hz.iter().any(|value| !value.is_finite()) {
             return Err(VoiceError::new(
@@ -154,9 +167,7 @@ impl<'a> Frontend<'a> {
             ));
         }
         let mut output = vec![0.0; log_hz.len()];
-        self.pitch
-            .normalize(log_hz, &mut output, true)
-            .map_err(error)?;
+        self.normalize_input(self.pitch, log_hz, &mut output)?;
         if let Some(bounds) = self.pitch_bounds {
             for value in &mut output {
                 *value = value.clamp(bounds[0], bounds[1]);
