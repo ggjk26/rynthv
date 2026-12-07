@@ -41,6 +41,7 @@ pub enum AttentionError {
     InvalidDimensions,
     InvalidLength(&'static str),
     NonFiniteInput,
+    Cancelled,
     Softmax(String),
 }
 
@@ -55,6 +56,7 @@ impl fmt::Display for AttentionError {
             }
             Self::InvalidLength(name) => write!(f, "Invalid attention {name} length"),
             Self::NonFiniteInput => f.write_str("Attention input contains a non-finite value"),
+            Self::Cancelled => f.write_str("Attention execution cancelled"),
             Self::Softmax(error) => write!(f, "Attention softmax: {error}"),
         }
     }
@@ -162,11 +164,25 @@ impl RelativeAttention {
         let mut output = vec![0.0; output_len];
         let mut scores = vec![0.0; key_frames];
         let scale = 1.0 / (key_channels as f32).sqrt();
+        let cancellation = crate::synthesis::execution::current();
+        let check = || if cancellation.as_ref().is_some_and(crate::synthesis::execution::Cancellation::is_cancelled) {
+            Err(AttentionError::Cancelled)
+        } else { Ok(()) };
+        // Clamped distances frequently share the same endpoint embedding.
+        // Cache only per-query/head scalar dot products, never the softmax
+        // or relative value accumulation (their order must remain intact).
+        let mut relative_scores = self.positions.as_ref().filter(|p|
+            p.entries < key_frames && p.entries <= 16_384
+            && !crate::synthesis::execution::reference_dsp())
+            .map(|p| vec![None; p.entries]);
         for query_index in 0..query_frames {
+            check()?;
             for head in 0..heads {
+                if let Some(cache) = &mut relative_scores { cache.fill(None); }
                 let query_start = query_index * query_width + head * key_channels;
                 let query = &query[query_start..query_start + key_channels];
                 for (key_index, score) in scores.iter_mut().enumerate() {
+                    if key_index.is_multiple_of(256) { check()?; }
                     let key_start = key_index * query_width + head * key_channels;
                     *score = dot(query, &key[key_start..key_start + key_channels]) * scale;
                     if options
@@ -186,10 +202,13 @@ impl RelativeAttention {
                         *score = f32::from_bits(0xd015_02f9);
                     }
                     if let Some(positions) = &self.positions {
-                        let position = positions.index(distance) * key_channels;
+                        let index = positions.index(distance);
+                        let position = index * key_channels;
+                        let calculate = || relative_dot(query, &positions.key[position..position + key_channels]);
                         // The relative dot product is not multiplied by scale.
-                        *score +=
-                            relative_dot(query, &positions.key[position..position + key_channels]);
+                        *score += if let Some(cache) = &mut relative_scores {
+                            *cache[index].get_or_insert_with(calculate)
+                        } else { calculate() };
                     }
                 }
                 super::softmax::execute(&mut scores)
@@ -197,6 +216,7 @@ impl RelativeAttention {
                 let output_start = query_index * output_width + head * value_channels;
                 let frame = &mut output[output_start..output_start + value_channels];
                 for (key_index, &probability) in scores.iter().enumerate() {
+                    if key_index.is_multiple_of(256) { check()?; }
                     let value_start = key_index * output_width + head * value_channels;
                     for (channel, target) in frame.iter_mut().enumerate() {
                         *target += probability * value[value_start + channel];
@@ -206,6 +226,7 @@ impl RelativeAttention {
                 // first A*V finishes, then relative value terms are added.
                 if let Some(positions) = &self.positions {
                     for (key_index, &probability) in scores.iter().enumerate() {
+                        if key_index.is_multiple_of(256) { check()?; }
                         let distance = query_index as i64 + i64::from(options.position_offset)
                             - key_index as i64;
                         let position = positions.index(distance) * value_channels;
@@ -279,5 +300,42 @@ mod distance_penalty_tests{
         let penalized=attention.execute_with_distance_penalty(&q,&k,&v,1,1,1,AttentionOptions::default(),4.0).unwrap();
         assert!(penalized[0]<normal[0]&&penalized[1]>normal[1]);
         assert!(attention.execute_with_distance_penalty(&q,&k,&v,1,1,1,AttentionOptions::default(),f32::NAN).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod relative_cache_tests {
+    use super::*;
+    use crate::synthesis::execution;
+
+    #[test]
+    fn clamped_relative_scores_keep_reference_bits_with_masks_and_offsets() {
+        let key_positions = DenseMatrix::from_float(3, 3,
+            vec![0.1,0.2,-0.3,0.04,0.7,0.2,-0.2,0.5,0.1].into()).unwrap();
+        let value_positions = DenseMatrix::from_float(2, 3,
+            vec![0.2,-0.1,0.3,0.4,0.2,-0.5].into()).unwrap();
+        let op = RelativeAttention::new(Some(&key_positions),Some(&value_positions)).unwrap();
+        let q: Vec<_> = (0..7*6).map(|i| (i as f32*0.17).sin()).collect();
+        let k: Vec<_> = (0..19*6).map(|i| (i as f32*0.23).cos()).collect();
+        let v: Vec<_> = (0..19*4).map(|i| (i as f32*0.31).sin()).collect();
+        let mask: Vec<_> = (0..19).map(|i| if i%4==0 { 1.0 } else { 0.0 }).collect();
+        for window in [None, Some(3), Some(0)] {
+            for position_offset in [-5,0,8] {
+                let options = AttentionOptions { window, position_offset, key_padding_mask: Some(&mask) };
+                let run = || op.execute_with_distance_penalty(&q,&k,&v,2,3,2,options,0.2).unwrap();
+                let expected = execution::with_reference_dsp(true, run);
+                let actual = execution::with_reference_dsp(false, run);
+                assert!(actual.iter().zip(expected).all(|(a,b)| a.to_bits()==b.to_bits()));
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_attention_rejects_work() {
+        let op = RelativeAttention::new(None,None).unwrap();
+        let token = execution::Cancellation::from_flag(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let result = execution::scope(token, || op.execute(&[1.0],&[1.0],&[1.0],1,1,1,AttentionOptions::default()));
+        assert!(matches!(result,Err(AttentionError::Cancelled)));
     }
 }
