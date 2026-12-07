@@ -16,6 +16,40 @@ pub(super) fn fft(values: &mut [Complex], roots: &[Complex], inverse: bool) {
         && !crate::synthesis::execution::reference_dsp());
 }
 
+/// Execute independent FFT windows in a single device request. Publish
+/// nothing until representative full transforms match the original FFT.
+/// The caller retains the same input on failure and can run scalar/SIMD FFT.
+pub(super) fn try_device_fft(values: &mut [Complex], count: usize, roots: &[Complex], inverse: bool)
+    -> crate::synthesis::voice::Result<bool> {
+    use crate::synthesis::{execution, tuning, inference::affine::device};
+    if count < 2 || !count.is_power_of_two() || roots.len()<count/2
+        || !values.len().is_multiple_of(count) || execution::reference_dsp()
+        || tuning::active().backend!=tuning::Backend::Cuda || values.len()>2*1024*1024 {
+        return Ok(false);
+    }
+    let frames=values.len()/count;
+    if frames<16 || frames>128 {return Ok(false);}
+    let payload:Vec<f32>=values.iter().flat_map(|v|v.iter().copied()).collect();
+    let mut result=vec![0.0;payload.len()];
+    let success=device::run_special(1,[count as u64,frames as u64,u64::from(inverse),0,0,0,0,0],&payload,&mut result);
+    execution::checkpoint()?;
+    if !success {return Ok(false);}
+    for row in [0,frames/2,frames-1] {
+        let mut reference=values[row*count..(row+1)*count].to_vec();
+        fft(&mut reference,roots,inverse);
+        let actual=&result[row*count*2..(row+1)*count*2];
+        let peak=reference.iter().flatten().map(|v|v.abs()).fold(0.0_f32,f32::max);
+        if reference.iter().flatten().zip(actual).any(|(&a,&b)|
+            !a.is_finite()||!b.is_finite()||(a-b).abs()>5e-5*peak+1e-12) {
+            return Ok(false);
+        }
+    }
+    for (value,pair) in values.iter_mut().zip(result.chunks_exact(2)) {
+        *value=[pair[0],pair[1]];
+    }
+    Ok(true)
+}
+
 fn fft_impl(values: &mut [Complex], roots: &[Complex], inverse: bool, vector: bool) {
     #[cfg(not(target_arch = "x86_64"))]
     let _ = vector;
