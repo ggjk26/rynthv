@@ -5,7 +5,7 @@
 
 use std::{fmt, sync::Arc};
 
-use crate::synthesis::inference::matrix::DenseMatrix;
+use crate::synthesis::{execution, tuning, inference::{affine::{Affine, device}, matrix::DenseMatrix, quantized::Kernel}};
 
 pub const RELATIVE_ATTENTION_TYPE_ID: [u8; 16] = [
     0x33, 0x10, 0xce, 0x95, 0x60, 0x7a, 0x3a, 0x07, 0x63, 0xef, 0xcf, 0xe7, 0x62, 0x7e, 0x01, 0x50,
@@ -175,7 +175,28 @@ impl RelativeAttention {
             p.entries < key_frames && p.entries <= 16_384
             && !crate::synthesis::execution::reference_dsp())
             .map(|p| vec![None; p.entries]);
-        for query_index in 0..query_frames {
+        let mut device_keys = DeviceKeys::eligible(key, heads, key_channels, query_frames);
+        let mut first = 0;
+        while first < query_frames {
+            check()?;
+            let count = device_keys.as_ref().map_or(query_frames - first, |keys|
+                keys.block_frames().min(query_frames - first));
+            let block_scores = if let Some(keys) = &device_keys {
+                let result = keys.score_block(query, first, count, device::run_transient);
+                check()?;
+                match result {
+                    Some(scores) => Some(scores),
+                    None => {
+                        // Recompute every output row using CPU scores rather
+                        // than publish a mixture after a rejected GPU block.
+                        device_keys = None;
+                        output.fill(0.0);
+                        first = 0;
+                        continue;
+                    }
+                }
+            } else { None };
+            for query_index in first..first+count {
             check()?;
             for head in 0..heads {
                 if let Some(cache) = &mut relative_scores { cache.fill(None); }
@@ -184,7 +205,12 @@ impl RelativeAttention {
                 for (key_index, score) in scores.iter_mut().enumerate() {
                     if key_index.is_multiple_of(256) { check()?; }
                     let key_start = key_index * query_width + head * key_channels;
-                    *score = dot(query, &key[key_start..key_start + key_channels]) * scale;
+                    let raw = if let Some(block) = &block_scores {
+                        block[head][(query_index-first)*key_frames + key_index]
+                    } else {
+                        dot(query, &key[key_start..key_start + key_channels])
+                    };
+                    *score = raw * scale;
                     if options
                         .key_padding_mask
                         .is_some_and(|mask| mask[key_index] > 0.5)
@@ -236,8 +262,92 @@ impl RelativeAttention {
                     }
                 }
             }
+            }
+            first += count;
         }
         Ok(output)
+    }
+}
+
+// Dynamic K is not a model parameter. Prepare one host-side matrix per head
+// and dispatch bounded query blocks as transient device requests.
+struct DeviceKeys {
+    matrices: Vec<Affine>,
+    heads: usize,
+    channels: usize,
+    frames: usize,
+}
+
+impl DeviceKeys {
+    const MAX_FLOATS: usize = 1024 * 1024;
+
+    fn eligible(key: &[f32], heads: usize, channels: usize, queries: usize) -> Option<Self> {
+        if queries < 8 || execution::kernel() != Kernel::Precise || execution::reference_dsp()
+            || tuning::active().backend == tuning::Backend::Cpu {
+            return None;
+        }
+        let width = heads.checked_mul(channels)?;
+        let frames = key.len()/width;
+        if key.len() > 4*Self::MAX_FLOATS || frames.checked_mul(heads)? > Self::MAX_FLOATS/8
+            || queries.saturating_mul(key.len()) < 16*Self::MAX_FLOATS {
+            return None;
+        }
+        Self::prepare(key, heads, channels)
+    }
+
+    fn prepare(key: &[f32], heads: usize, channels: usize) -> Option<Self> {
+        let width = heads.checked_mul(channels)?;
+        if width == 0 || !key.len().is_multiple_of(width) || key.is_empty() { return None; }
+        let frames = key.len()/width;
+        let mut matrices = Vec::new();
+        matrices.try_reserve_exact(heads).ok()?;
+        for head in 0..heads {
+            let mut weights = Vec::new();
+            weights.try_reserve_exact(frames.checked_mul(channels)?).ok()?;
+            for row in key.chunks_exact(width) {
+                weights.extend_from_slice(&row[head*channels..(head+1)*channels]);
+            }
+            matrices.push(Affine::new(DenseMatrix::from_float(frames, channels, weights.into()).ok()?, None).ok()?);
+        }
+        Some(Self { matrices, heads, channels, frames })
+    }
+
+    fn block_frames(&self) -> usize {
+        (Self::MAX_FLOATS / (self.frames*self.heads).max(self.channels)).clamp(1,256)
+    }
+
+    fn score_block(&self, query: &[f32], first: usize, count: usize,
+        mut run: impl FnMut(&Affine, &[f32], &mut [f32]) -> bool) -> Option<Vec<Vec<f32>>> {
+        let width = self.heads*self.channels;
+        let block = query.get(first.checked_mul(width)?..first.checked_add(count)?.checked_mul(width)?)?;
+        if count == 0 || count > self.block_frames() { return None; }
+        let cancellation = execution::current();
+        let mut result = Vec::with_capacity(self.heads);
+        let mut packed = Vec::new();
+        packed.try_reserve_exact(count.checked_mul(self.channels)?).ok()?;
+        for (head, matrix) in self.matrices.iter().enumerate() {
+            if cancellation.as_ref().is_some_and(execution::Cancellation::is_cancelled) { return None; }
+            packed.clear();
+            for row in block.chunks_exact(width) {
+                packed.extend_from_slice(&row[head*self.channels..(head+1)*self.channels]);
+            }
+            let mut scores = vec![0.0; count*self.frames];
+            if !run(matrix, &packed, &mut scores) { return None; }
+            // Compare against the original sequential dot, not just the
+            // affine worker's four-input reduction. Bound rounding drift
+            // before applying the unchanged CPU masks and softmax.
+            for row in [0,count/2,count-1] {
+                let x = &packed[row*self.channels..(row+1)*self.channels];
+                for k in [0,self.frames/4,self.frames/2,self.frames-1] {
+                    let expected = dot(x, matrix.matrix().float_row(k)?);
+                    let actual = scores[row*self.frames+k];
+                    if !expected.is_finite() || !actual.is_finite()
+                        || (expected-actual).abs() > 2e-4 + 2e-4*expected.abs() { return None; }
+                }
+            }
+            result.push(scores);
+        }
+        Some(result)
     }
 }
 
@@ -337,5 +447,35 @@ mod relative_cache_tests {
         let token = execution::Cancellation::from_flag(Arc::new(std::sync::atomic::AtomicBool::new(true)));
         let result = execution::scope(token, || op.execute(&[1.0],&[1.0],&[1.0],1,1,1,AttentionOptions::default()));
         assert!(matches!(result,Err(AttentionError::Cancelled)));
+    }
+}
+
+
+#[cfg(test)]
+mod device_score_tests {
+    use super::*;
+
+    #[test]
+    fn batched_scores_preserve_head_and_cross_attention_row_order() {
+        let (heads,channels,keys,queries) = (3,5,19,11);
+        let k: Vec<_> = (0..keys*heads*channels).map(|i| (i as f32*0.19).cos()).collect();
+        let q: Vec<_> = (0..queries*heads*channels).map(|i| (i as f32*0.31).sin()).collect();
+        let prepared = DeviceKeys::prepare(&k,heads,channels).unwrap();
+        for (first,count) in [(0,4),(4,4),(8,3)] {
+            let scores = prepared.score_block(&q,first,count,|op,x,y| op.execute_batch(x,y,count).is_ok()).unwrap();
+            for h in 0..heads {
+                for row in 0..count {
+                    let start = ((first+row)*heads+h)*channels;
+                    for col in 0..keys {
+                        let ks = (col*heads+h)*channels;
+                        let expected = dot(&q[start..start+channels], &k[ks..ks+channels]);
+                        assert!((scores[h][row*keys+col]-expected).abs()<1e-5);
+                    }
+                }
+            }
+        }
+        assert!(prepared.score_block(&q,0,4,|_,_,_| false).is_none());
+        assert!(prepared.score_block(&q,0,4,|_,_,y| { y.fill(42.0); true }).is_none());
+        assert!(prepared.score_block(&q,queries,1,|_,_,_| true).is_none());
     }
 }
