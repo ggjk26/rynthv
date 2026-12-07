@@ -228,10 +228,13 @@ impl DynamicFilter {
     fn process_windows(&mut self,count:usize,output:&mut Vec<f32>)->Result<()>{
         // Stage spectral windows in their original order; phase/control
         // history advances here, while overlap-add remains sequential.
+        let mut forward=self.forward_windows(count)?;
+        let forward_ok=try_device_fft(&mut forward,self.fft_size,&self.roots,false)?;
         let mut spectra=Vec::with_capacity(count*self.fft_size);
         let mut active=Vec::with_capacity(count);
-        for _ in 0..count{
-            active.push(self.prepare_window()?);
+        for row in 0..count{
+            let input=forward_ok.then(|| &forward[row*self.fft_size..(row+1)*self.fft_size]);
+            active.push(self.prepare_window(input)?);
             spectra.extend_from_slice(&self.spectrum);
         }
         let transformed=if active.iter().filter(|&&a|a).count()>=16{
@@ -248,15 +251,51 @@ impl DynamicFilter {
         Ok(())
     }
 
+    /// Prepare exact packed/independent forward input before consuming
+    /// any state. Separate response FFTs still use the existing coefficient
+    /// cache, avoiding needless repeated transforms when coefficients hold.
+    fn forward_windows(&self,count:usize)->Result<Vec<[f32;2]>>{
+        let mut result=vec![[0.0;2];count*self.fft_size];
+        let padding=(self.fft_size-self.window.len())/2;
+        for (index, spectrum) in result.chunks_exact_mut(self.fft_size).enumerate(){
+            checkpoint()?;
+            let parameters=&self.parameters[index];
+            let excitation=self.excitation.iter().skip(index).take(self.window_frames);
+            let excitation_peak=excitation.clone().zip(self.window.chunks_exact(self.frame_samples))
+                .flat_map(|(frame,window)| frame.iter().zip(window).map(|(&sample,&weight)|(sample*weight).abs()))
+                .fold(0.0_f32,f32::max);
+            let cepstrum_peak=parameters.iter().enumerate().map(|(i,&coefficient)|{
+                let order=i.min(parameters.len()-i);
+                coefficient.abs()*(10.0/(order+1) as f32)
+            }).fold(0.0_f32,f32::max);
+            if !separate_spectral_inputs(excitation_peak,cepstrum_peak) && !parameters.is_empty(){
+                let half=parameters.len()/2;
+                for (i,&coefficient) in parameters[..=half].iter().enumerate(){
+                    spectrum[i][1]=coefficient*10.0/(i+1) as f32;
+                }
+                for (i,&coefficient) in parameters[half+1..].iter().enumerate(){
+                    spectrum[self.fft_size-half+1+i][1]=coefficient*10.0/(half-i) as f32;
+                }
+            }
+            for (frame,row) in excitation.enumerate(){
+                for (sample,&value) in row.iter().enumerate(){
+                    let i=frame*self.frame_samples+sample;
+                    spectrum[padding+i][0]=value*self.window[i];
+                }
+            }
+        }
+        Ok(result)
+    }
+
     fn process_window(&mut self,output:&mut Vec<f32>)->Result<()>{
-        let active=self.prepare_window()?;
+        let active=self.prepare_window(None)?;
         if active && self.spectrum.iter().any(|v|v[0]!=0.0||v[1]!=0.0){
             fft(&mut self.spectrum,&self.roots,true);
         }
         self.emit_window(active,output)
     }
 
-    fn prepare_window(&mut self)->Result<bool>{
+    fn prepare_window(&mut self,forward:Option<&[[f32;2]]>)->Result<bool>{
         checkpoint()?;
         // Pack the real excitation and real cepstrum into one complex FFT.
         self.spectrum.fill([0.0; 2]);
@@ -345,14 +384,18 @@ impl DynamicFilter {
                 }
                 self.spectrum.fill([0.0; 2]);
             }
-            let padding = (self.fft_size - self.window.len()) / 2;
-            for (frame, excitation) in self.excitation.iter().take(self.window_frames).enumerate() {
-                for (sample, &value) in excitation.iter().enumerate() {
-                    let index = frame * self.frame_samples + sample;
-                    self.spectrum[padding + index][0] = value * self.window[index];
+            if let Some(forward)=forward {
+                self.spectrum.copy_from_slice(forward);
+            } else {
+                let padding = (self.fft_size - self.window.len()) / 2;
+                for (frame, excitation) in self.excitation.iter().take(self.window_frames).enumerate() {
+                    for (sample, &value) in excitation.iter().enumerate() {
+                        let index = frame * self.frame_samples + sample;
+                        self.spectrum[padding + index][0] = value * self.window[index];
+                    }
                 }
+                fft(&mut self.spectrum, &self.roots, false);
             }
-            fft(&mut self.spectrum, &self.roots, false);
             let nyquist = self.fft_size / 2;
             let wrap = self.fft_size - 1;
             // Split by conjugate symmetry while the negative frequencies still
@@ -448,7 +491,17 @@ mod tests {
         staged.excitation.extend(source.values.chunks_exact(hop).map(<[f32]>::to_vec));
         staged.controls.extend(controls.iter().copied());
         let mut actual=Vec::new();
-        staged.process_windows(17,&mut actual).unwrap();
+        // Exercise the precomputed forward path with the exact CPU FFT
+        // on CI even without CUDA, then use the same sequential emission.
+        let mut forward=staged.forward_windows(17).unwrap();
+        for row in forward.chunks_exact_mut(staged.fft_size){fft(row,&staged.roots,false);}
+        for row in forward.chunks_exact(staged.fft_size){
+            let active=staged.prepare_window(Some(row)).unwrap();
+            if active && staged.spectrum.iter().any(|v|v[0]!=0.0||v[1]!=0.0){
+                fft(&mut staged.spectrum,&staged.roots,true);
+            }
+            staged.emit_window(active,&mut actual).unwrap();
+        }
         staged.process_windows(17,&mut actual).unwrap();
         while staged.emitted_frames<staged.accepted_frames{
             while staged.excitation.len()<staged.window_frames{staged.excitation.push_back(vec![0.0;hop]);}
