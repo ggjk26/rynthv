@@ -27,6 +27,7 @@ pub(crate) struct SignalStream {
     postfilter: Postfilter,
     hop: usize,
     trailing_scalar: f32,
+    diagnostics: Option<LayerStats>,
     spectra: [FrameQueue; 3],
     controls: [VecDeque<SpectralControl>; 3],
     normalized: FrameQueue,
@@ -76,6 +77,8 @@ impl SignalStream {
             postfilter,
             hop,
             trailing_scalar: stage.config.trailing_scalar,
+            diagnostics: (std::env::var("RYNTHV_VOCODER_DIAGNOSTICS").as_deref()==Ok("1"))
+                .then(LayerStats::default),
             spectra: std::array::from_fn(|_| FrameQueue::new(512)),
             controls: std::array::from_fn(|_| VecDeque::new()),
             normalized: FrameQueue::new(72),
@@ -182,10 +185,54 @@ impl SignalStream {
         }
         let mut primary = self.filtered[0].take(frames)?;
         let third = self.filtered[2].take(frames)?;
+        let secondary = self.filtered[1].take(frames)?;
+        if let Some(stats)=&mut self.diagnostics {
+            stats.observe(&primary.values,&third.values,&secondary.values);
+            if end {stats.report();}
+        }
         for (first, third) in primary.values.iter_mut().zip(third.values) {
             *first += third;
         }
-        Ok((primary, self.filtered[1].take(frames)?))
+        Ok((primary, secondary))
+    }
+}
+
+/// Optional aggregate dry layer diagnostics. No file writes, gain changes,
+/// or per-frame logging. Include stream context; values are not LUFS.
+#[derive(Default)]
+struct LayerStats {
+    samples: usize,
+    energy: [f64;5],
+    cross: f64,
+}
+
+impl LayerStats {
+    fn observe(&mut self,harmonic:&[f32],modulated:&[f32],residual:&[f32]){
+        debug_assert_eq!(harmonic.len(),modulated.len());
+        debug_assert_eq!(harmonic.len(),residual.len());
+        for ((&a,&b),&c) in harmonic.iter().zip(modulated).zip(residual){
+            let (a,b,c)=(f64::from(a),f64::from(b),f64::from(c));
+            for (sum,value) in self.energy.iter_mut().zip([a,b,c,a+b,a+b+c]){
+                *sum+=value*value;
+            }
+            self.cross+=a*b;
+            self.samples+=1;
+        }
+    }
+
+    fn db(&self,index:usize)->f64{
+        if self.samples==0 {return -120.0;}
+        10.0*(self.energy[index]/self.samples as f64).max(1e-12).log10()
+    }
+
+    fn correlation(&self)->f64{
+        let denominator=(self.energy[0]*self.energy[1]).sqrt();
+        if denominator>0.0 {(self.cross/denominator).clamp(-1.0,1.0)}else{0.0}
+    }
+
+    fn report(&self){
+        eprintln!("RynthV vocoder layers (stream context included, dB RMS, samples={}): harmonic={:.2}, modulation={:.2}, residual={:.2}, periodic={:.2}, mono={:.2}, harmonic/modulation correlation={:.4}",
+            self.samples,self.db(0),self.db(1),self.db(2),self.db(3),self.db(4),self.correlation());
     }
 }
 
@@ -237,6 +284,21 @@ mod modulation_pitch_tests {
 
     fn frame(f0_hz: f32, voicing: f32) -> ExcitationFrame {
         ExcitationFrame { f0_hz, shape: 1.0, voicing }
+    }
+
+    #[test]
+    fn layer_diagnostics_detect_cancellation_and_preserve_chunk_totals(){
+        let (a,b,c)=([1.0,-1.0,1.0,-1.0],[-1.0,1.0,-1.0,1.0],[0.25;4]);
+        let mut whole=LayerStats::default();
+        whole.observe(&a,&b,&c);
+        let mut split=LayerStats::default();
+        split.observe(&a[..2],&b[..2],&c[..2]);
+        split.observe(&a[2..],&b[2..],&c[2..]);
+        assert_eq!(whole.energy,split.energy);
+        assert_eq!(whole.samples,4);
+        assert_eq!(whole.correlation(),-1.0);
+        assert_eq!(whole.db(3),-120.0);
+        assert_eq!(whole.db(4),whole.db(2));
     }
 
     #[test]
