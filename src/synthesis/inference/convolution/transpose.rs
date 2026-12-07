@@ -241,6 +241,9 @@ impl TransposedConvolutionStream {
             }
         }
         self.input_frames = count;
+        // Reborrow after the mutable device/overlap operation. The earlier
+        // reference to the operator must not span try_device(&mut self).
+        let op = &self.operator.inner;
         let end = stable.saturating_sub(op.config.padding);
         let start = self.origin.max(op.config.padding);
         let output = if end > start {
