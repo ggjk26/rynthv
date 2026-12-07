@@ -65,8 +65,14 @@ impl SignalStream {
         } else {
             postfilter
         };
+        // The 13-child NHV graph uses TrainSV's cumulative F0 clock and
+        // discrete harmonic count. Capture the oscillator mode once per stream.
+        let source_mode = crate::synthesis::execution::reference_dsp_for_model(stage.positional.is_none());
+        let source = crate::synthesis::execution::with_reference_dsp(source_mode, || {
+            Excitation::new(hop, period, stage.config.excitation_log_gain.exp())
+        })?;
         Ok(Self {
-            source: Excitation::new(hop, period, stage.config.excitation_log_gain.exp())?,
+            source,
             gain: GainFilter::prepare(stage.tree, stage.modules.coefficients, hop, period)?,
             harmonic_filter: make_filter(stage.modules.harmonic_filter, Component::Primary)?,
             modulated_filter: make_filter(stage.modules.third_filter, Component::Primary)?,
