@@ -174,21 +174,36 @@ impl Excitation {
             if !phase.is_finite() {
                 return Err(VoiceError::new("Vocoder excitation phase overflow"));
             }
-            overlap.copy_within(self.hop.., 0);
-            overlap[self.hop..].fill(0.0);
-            if frame.voicing > 0.0 {
-                self.synthesize_frame(*frame, phase)?;
-                for ((sample, &value), &window) in
-                    overlap.iter_mut().zip(&self.waveform).zip(&self.window)
-                {
-                    *sample += window * value * frame.voicing;
-                }
-            }
-            if !priming {
-                samples.extend_from_slice(&overlap[..self.hop]);
-            }
             phase_cycles.push(phase);
-            priming = false;
+        }
+        // All source phase clocks are computed chronologically above.
+        // Independent two-hop harmonic windows may now be synthesized in
+        // bounded GPU batches, but their overlap is still joined in order.
+        let width = self.hop * 2;
+        let batch_frames = (1024*1024 / width).clamp(1,128);
+        for (chunk, phases) in frames.chunks(batch_frames).zip(phase_cycles.chunks(batch_frames)) {
+            let device = self.try_device_waveforms(chunk, phases)?;
+            for (index, (frame, &phase)) in chunk.iter().zip(phases).enumerate() {
+                checkpoint()?;
+                overlap.copy_within(self.hop.., 0);
+                overlap[self.hop..].fill(0.0);
+                if frame.voicing > 0.0 {
+                    if let Some(waveforms) = &device {
+                        self.waveform.copy_from_slice(&waveforms[index*width..(index+1)*width]);
+                    } else {
+                        self.synthesize_frame(*frame, phase)?;
+                    }
+                    for ((sample, &value), &window) in
+                        overlap.iter_mut().zip(&self.waveform).zip(&self.window)
+                    {
+                        *sample += window * value * frame.voicing;
+                    }
+                }
+                if !priming {
+                    samples.extend_from_slice(&overlap[..self.hop]);
+                }
+                priming = false;
+            }
         }
         if flush_tail {
             samples.extend_from_slice(&overlap[self.hop..]);
@@ -209,7 +224,43 @@ impl Excitation {
         })
     }
 
+    fn try_device_waveforms(&mut self,frames:&[ExcitationFrame],phases:&[f64])->Result<Option<Vec<f32>>>{
+        if self.reference || frames.len()<16 || frames.len()>128
+            || crate::synthesis::execution::reference_dsp()
+            || crate::synthesis::tuning::active().backend!=crate::synthesis::tuning::Backend::Cuda
+            || frames.iter().filter(|f|f.voicing>0.0).count()<16 {
+            return Ok(None);
+        }
+        let width=self.hop*2;
+        let mut angles=Vec::new();
+        let mut coefficients=Vec::new();
+        let mut positions=Vec::new();
+        for (i,(frame,&phase)) in frames.iter().zip(phases).enumerate(){
+            checkpoint()?;
+            if frame.voicing>0.0 {
+                if let Some(angle)=self.prepare_frame(*frame,phase)?{
+                    angles.push(angle);
+                    positions.push(i);
+                    for (&real,&imag) in self.real[..width].iter().zip(&self.imag[..width]){
+                        coefficients.extend([real,imag]);
+                    }
+                }
+            }
+        }
+        let Some(waves)=self.fourier.try_batch(&angles,&coefficients)? else{return Ok(None);};
+        let mut aligned=vec![0.0;frames.len()*width];
+        for (i,row) in positions.into_iter().zip(waves.chunks_exact(width)){
+            aligned[i*width..(i+1)*width].copy_from_slice(row);
+        }
+        Ok(Some(aligned))
+    }
+
     fn synthesize_frame(&mut self, frame: ExcitationFrame, phase: f64) -> Result<()> {
+        let Some(angle)=self.prepare_frame(frame,phase)? else{return Ok(());};
+        self.fourier.synthesize(angle,&self.real,&self.imag,&mut self.waveform)
+    }
+
+    fn prepare_frame(&mut self, frame: ExcitationFrame, phase: f64) -> Result<Option<f32>> {
         let limit = (self.sample_rate * 0.5) / frame.f0_hz;
         // An out-of-range harmonic count skips excitation. A saturating cast
         // would instead create the maximum allowed set of harmonics.
@@ -227,7 +278,7 @@ impl Excitation {
         let count = count.min(width - 1);
         self.waveform.fill(0.0);
         if count == 0 {
-            return Ok(());
+            return Ok(None);
         }
         self.real.fill(0.0);
         self.imag.fill(0.0);
@@ -270,12 +321,7 @@ impl Excitation {
             self.real[harmonic] = cosine * amplitude;
             self.imag[harmonic] = sine * amplitude;
         }
-        self.fourier.synthesize(
-            (frame.f0_hz * -std::f32::consts::TAU) / self.sample_rate,
-            &self.real,
-            &self.imag,
-            &mut self.waveform,
-        )
+        Ok(Some((frame.f0_hz * -std::f32::consts::TAU) / self.sample_rate))
     }
 }
 
