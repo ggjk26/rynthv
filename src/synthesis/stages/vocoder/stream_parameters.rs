@@ -87,18 +87,21 @@ impl<'a> ParameterStream<'a> {
         }
         physical.validate()?;
         let metadata = metadata::from_timbre(controls, physical.frames)?;
+        // TrainSV's 13-child NHV keeps the original continuous voicing
+        // channel for ALL learned heads (including the residual network).
+        // Only the actual LF source is binary. Keep the positional graph's
+        // previous policy until its own model contract is verified.
+        let legacy_nhv = self.stage.positional.is_none();
         let normalized = self.stage.condition.normalize_with_voicing(
-            physical, self.stage.binary_voicing_condition && !crate::synthesis::execution::reference_dsp(),
+            physical, !legacy_nhv && self.stage.binary_voicing_condition && !crate::synthesis::execution::reference_dsp(),
         )?;
         if voice_controls.is_some_and(|values| values.len() != physical.frames) {
             return Err(VoiceError::new(
                 "Vocoder voice controls do not align with acoustic frames",
             ));
         }
-        for frame in 0..physical.frames {
-            let voice = voice_controls.map_or_else(VoiceControl::default, |values| values[frame]);
-            voice.validate()?;
-            self.voice_controls.push_back(voice);
+        if let Some(values)=voice_controls {
+            for voice in values { voice.validate()?; }
         }
         let input_frames = self
             .input_frames
@@ -110,6 +113,8 @@ impl<'a> ParameterStream<'a> {
             self.finished = final_batch;
             return self.take_ready(final_batch);
         }
+        self.voice_controls.extend((0..physical.frames).map(|frame|
+            voice_controls.map_or_else(VoiceControl::default,|values|values[frame])));
         self.metadata.extend(metadata);
         self.physical.push(physical.clone())?;
         self.normalized.push(normalized.clone())?;
@@ -180,11 +185,12 @@ impl<'a> ParameterStream<'a> {
             }
         }
         let logits = self.logits.take(source_frames)?;
-        self.excitation.extend(source::excitation_frames(
+        self.excitation.extend(source::excitation_frames_with_gate(
             &physical,
             &logits,
             self.stage.calibration.shape,
             self.stage.calibration.voicing,
+            legacy_nhv,
         )?);
         let output = self.take_ready(final_batch)?;
         self.finished = final_batch;
