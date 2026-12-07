@@ -104,11 +104,41 @@ impl VocalTranscription {
         }
         Ok(())
     }
+    /// MIDI keys are integers. Keep a measured fractional note centre in
+    /// the native note detune field rather than manufacturing a new key.
+    /// This is independent of whether expressive F0 curves are imported.
+    pub fn apply_fractional_centres(&self,notes:&mut [Note])->Result<(),String>{
+        let source=&self.midi.tracks.first().ok_or("Missing vocal track")?.notes;
+        if notes.len()!=source.len(){return Err("Vocal import note mapping mismatch".into());}
+        for (note,src) in notes.iter_mut().zip(source){
+            if self.manual_pitch.contains(&src.onset){continue;}
+            let time=&self.midi.time;
+            let start=((time.seconds_at(src.onset)-time.start_time_seconds)*100.0-1e-6).ceil().max(0.0) as usize;
+            let end=((time.seconds_at(src.onset+src.duration)-time.start_time_seconds)*100.0-1e-6).ceil().max(0.0) as usize;
+            let a=start.min(self.pitch_frames.len());
+            let b=end.min(self.pitch_frames.len()).max(a);
+            let values:Vec<_>=self.pitch_frames[a..b].iter().flatten().copied()
+                .filter(|p|p.is_finite()&&(0.0..=127.0).contains(p)&&(p-src.pitch as f32).abs()<=1.0).collect();
+            if let Some(centre)=super::median(values){
+                let key=centre.round() as i32;
+                note.pitch=key;
+                note.extensions.insert("detune".into(),serde_json::json!(f64::from(centre-key as f32)*100.0));
+            }
+        }
+        Ok(())
+    }
+
     /// Build bounded hand-drawn absolute curves in destination group-local
     /// blicks. Use observed frames only, never interpolate through a rest or
     /// unvoiced gap. Per-note strength blends against the integer note pitch.
     /// A maximum five-semitone residual rejects extreme tracking outliers.
     pub fn curves(&self,target:&TimeAxis,group_start:i64,strength:f32)->Result<Vec<PitchControl>,String>{
+        self.curves_at(target,group_start,strength,target.start_time_seconds)
+    }
+
+    /// Place the source's time-zero at the selected clip's project seconds.
+    pub fn curves_at(&self,target:&TimeAxis,group_start:i64,strength:f32,origin_seconds:f64)->Result<Vec<PitchControl>,String>{
+        if !origin_seconds.is_finite(){return Err("Invalid vocal clip time".into());}
         if !strength.is_finite()||!(0.0..=1.0).contains(&strength){return Err("Invalid imported pitch strength".into());}
         if strength==0.0||self.pitch_frames.is_empty(){return Ok(vec![]);}
         let track=self.midi.tracks.first().ok_or("Missing vocal track")?;
@@ -139,7 +169,7 @@ impl VocalTranscription {
             // lands inside a very short rest.
             let separated=previous_note.is_some_and(|p|p!=cursor&&track.notes[p].onset+track.notes[p].duration!=track.notes[cursor].onset);
             if previous_index.is_some_and(|p|p+1!=index)||separated{flush(&mut run,&mut curves);}
-            let absolute=target.position_at(target.start_time_seconds+seconds);
+            let absolute=target.position_at(origin_seconds+seconds);
             let local=absolute.checked_sub(group_start).ok_or("Pitch time overflow")?;
             if local>=0&&run.last().is_none_or(|p|p.0<local){run.push((local,pitch));}
             previous_index=Some(index);previous_note=Some(cursor);
@@ -203,6 +233,24 @@ mod tests{
         assert!((target.seconds_at(c.range().unwrap().0+offset)-2.6).abs()<1e-7);
         assert!(r.curves(&target,offset,0.0).unwrap().is_empty());
     }
+    #[test]
+    fn fractional_centres_and_placed_curves_are_independent(){
+        let r=sample();
+        let mut notes:Vec<_>=r.midi.tracks[0].notes.iter().map(|n|Note::new(n.onset,n.duration,n.pitch)).collect();
+        r.apply_fractional_centres(&mut notes).unwrap();
+        assert_eq!(notes[0].pitch,60);
+        assert!((notes[0].extensions["detune"].as_f64().unwrap()-40.0).abs()<0.001);
+        assert!((notes[2].extensions["detune"].as_f64().unwrap()+20.0).abs()<0.001);
+        let mut target=TimeAxis::default();target.start_time_seconds=2.0;
+        target.tempo[0].bpm=90.0;
+        let start=target.position_at(5.1);
+        let curves=r.curves_at(&target,start,1.0,5.0).unwrap();
+        let PitchControl::Curve(c)=&curves[0]else{panic!()};
+        assert_eq!(c.range().unwrap().0,0);
+        assert!((c.pitch-60.4).abs()<1e-4);
+        assert!(r.curves_at(&target,start,0.0,5.0).unwrap().is_empty());
+    }
+
     #[test]
     fn isolated_pitch_excursions_are_filtered_without_rewriting_raw_f0(){
         let mut r=sample();
