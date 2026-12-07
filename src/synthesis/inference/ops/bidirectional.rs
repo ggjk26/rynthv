@@ -74,6 +74,29 @@ impl BidirectionalGru {
                 state.hidden().len(),
             )?;
         }
+        // Full-device paths are transactional for both directions. Reverse
+        // chronological rows only for the backward sequence, never channels.
+        if let Some(forward) = self.forward.try_full_device(input,frames,&states[0])? {
+            let channels=self.input_channels();
+            let mut reversed=Vec::with_capacity(input.len());
+            for row in input.chunks_exact(channels).rev() {reversed.extend_from_slice(row);}
+            if let Some(backward)=self.backward.try_full_device(&reversed,frames,&states[1])? {
+                if crate::synthesis::execution::current().as_ref().is_some_and(crate::synthesis::execution::Cancellation::is_cancelled) {
+                    return Err(MatrixError::Cancelled.into());
+                }
+                let left=self.forward.output_channels();
+                let right=self.backward.output_channels();
+                for i in 0..frames {
+                    let row=&mut output[i*self.output_channels..(i+1)*self.output_channels];
+                    row[..left].copy_from_slice(&forward[i*left..(i+1)*left]);
+                    let reverse=frames-i-1;
+                    row[left..].copy_from_slice(&backward[reverse*right..(reverse+1)*right]);
+                }
+                states[0].restore_hidden(&forward[(frames-1)*left..])?;
+                states[1].restore_hidden(&backward[(frames-1)*right..])?;
+                return Ok(());
+            }
+        }
         // Input projections are independent of recurrence direction.
         // Request them in the original chronological order, then index
         // the reverse rows only while stepping the backward hidden state.
