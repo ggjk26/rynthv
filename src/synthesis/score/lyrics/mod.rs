@@ -198,6 +198,13 @@ impl LyricFrontend {
         }
     }
 
+    pub(super) fn mandarin_word_reading(&self,word:&str)->Option<Vec<Vec<String>>> {
+        match self.lexicon(Language::Mandarin).ok()? {
+            Lexicon::Mandarin(dictionary)=>dictionary.exact_word(word),
+            _=>None,
+        }
+    }
+
     fn lexicon(&self, language: Language) -> Result<&Lexicon> {
         self
             .dictionaries
