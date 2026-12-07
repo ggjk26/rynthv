@@ -35,13 +35,35 @@ impl Editor {
     /// Import a transcription and its expression in one undoable operation.
     /// Validate and materialize everything before modifying the project.
     pub fn import_vocal_transcription(&mut self,result:&crate::synthesis::vocal_midi::VocalTranscription,strength:f32,estimated_timing:bool)->Result<ImportSummary,String>{
-        let midi=crate::synthesis::vocal_midi::at_project_time(&result.midi,&self.project.time);
+        self.import_vocal_transcription_at(result,strength,estimated_timing,self.project.time.start_time_seconds,true)
+    }
+
+    /// Import against the selected audio clip's absolute project seconds,
+    /// including tempo changes. Keep original project timing and the audio
+    /// track untouched. Round controls the note centre, not the F0 contour.
+    pub fn import_vocal_transcription_at(&mut self,result:&crate::synthesis::vocal_midi::VocalTranscription,
+        strength:f32,estimated_timing:bool,origin_seconds:f64,round:bool)->Result<ImportSummary,String>{
+        if !origin_seconds.is_finite() || origin_seconds<0.0{return Err("Invalid vocal clip start".into());}
+        let mut midi=result.midi.clone();
+        for track in &mut midi.tracks{
+            for note in &mut track.notes{
+                let start=origin_seconds+result.midi.time.seconds_at(note.onset)-result.midi.time.start_time_seconds;
+                let end=origin_seconds+result.midi.time.seconds_at(note.onset+note.duration)-result.midi.time.start_time_seconds;
+                if !start.is_finite()||!end.is_finite()||start<self.project.time.start_time_seconds||end<=start{
+                    return Err("Vocal notes fall outside the project timeline".into());
+                }
+                note.onset=self.project.time.position_at(start);
+                note.duration=(self.project.time.position_at(end)-note.onset).max(1);
+            }
+        }
+        midi.time=self.project.time.clone();
         let mut plan=ImportPlan::prepare(&midi,&[0],&self.project)?;
         if plan.lanes.len()!=1{return Err("Expected a monophonic vocal lane".into());}
         let lane=&mut plan.lanes[0];
         result.apply_lyrics(&mut lane.notes)?;
+        if !round{result.apply_fractional_centres(&mut lane.notes)?;}
         if estimated_timing {result.apply_estimated_timing(&mut lane.notes)?;}
-        lane.pitch_controls=result.curves(&self.project.time,lane.start,strength)?;
+        lane.pitch_controls=result.curves_at(&self.project.time,lane.start,strength,origin_seconds)?;
         self.finish();
         self.begin("导入人声识别与音高曲线");
         let summary=self.append_midi(plan);
@@ -125,5 +147,15 @@ mod vocal_tests{
         assert!(!editor.group().unwrap().pitch_controls.is_empty());
         editor.undo();assert_eq!(editor.project,before);
         editor.redo();assert!(!editor.group().unwrap().pitch_controls.is_empty());
+        editor.undo();
+        let summary=editor.import_vocal_transcription_at(&result,0.0,false,5.0,false).unwrap();
+        assert_eq!(summary.tracks,1);
+        let first=editor.group().unwrap().notes.first().unwrap();
+        assert!(first.extensions.contains_key("detune"));
+        assert!(editor.group().unwrap().pitch_controls.is_empty());
+        let original_onset=result.midi.time.seconds_at(result.midi.tracks[0].notes[0].onset);
+        let actual=editor.project.time.seconds_at(editor.active_ref().unwrap().blick_offset+first.onset);
+        assert!((actual-(5.0+original_onset)).abs()<1e-6);
+        editor.undo();assert_eq!(editor.project,before);
     }
 }
