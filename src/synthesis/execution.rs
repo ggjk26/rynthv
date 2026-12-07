@@ -70,7 +70,11 @@ thread_local! {
 /// Explicit DSP override is separate from the neural arithmetic mode.
 /// By default native fixed-point diagnostics also use the reference DSP.
 pub(crate) fn reference_dsp() -> bool {
-    REFERENCE_DSP.get().unwrap_or_else(|| kernel() == Kernel::NativeFixed)
+    reference_dsp_for_model(false)
+}
+
+pub(crate) fn reference_dsp_for_model(model_default: bool) -> bool {
+    REFERENCE_DSP.get().unwrap_or_else(|| model_default || kernel() == Kernel::NativeFixed)
 }
 
 /// Scope only the source/filter strategy. Restore it even after unwinding.
