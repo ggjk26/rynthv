@@ -4,7 +4,8 @@ mod graphics;
 mod shortcuts;
 mod widgets;
 mod vocal_midi;
-pub use vocal_midi::Tool as VocalMidiTool;
+pub use vocal_midi::{Tool as VocalMidiTool, ClipTool as ClipVocalMidi};
+pub(crate) use vocal_midi::show_clip as show_clip_vocal_midi;
 
 use crate::{
     app::App,
@@ -64,6 +65,12 @@ pub fn open_voice_paths(app: &mut App, ctx: &Context) {
     ctx.data_mut(|data| data.insert_temp(Id::new("settings-page"), Page::Voicebanks));
     app.voice_manager = false;
     app.settings = true;
+    ctx.request_repaint();
+}
+
+pub(crate) fn open_vocal_midi_settings(app:&mut App,ctx:&Context){
+    ctx.data_mut(|data|data.insert_temp(Id::new("settings-page"),Page::VocalMidi));
+    app.settings=true;
     ctx.request_repaint();
 }
 
