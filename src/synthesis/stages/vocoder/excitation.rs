@@ -36,7 +36,6 @@ pub struct Excitation {
     envelope: Option<(f32, usize)>,
     amplitudes: Vec<f32>,
     phases: Vec<f32>,
-    frequencies: Vec<f32>,
     real: Vec<f32>,
     imag: Vec<f32>,
     waveform: Vec<f32>,
@@ -86,9 +85,6 @@ impl Excitation {
             envelope: None,
             amplitudes: vec![0.0; length],
             phases: vec![0.0; length],
-            frequencies: (1..=length)
-                .map(|harmonic| (harmonic * 100) as f32)
-                .collect(),
             real: vec![0.0; length + 1],
             imag: vec![0.0; length + 1],
             waveform: vec![0.0; length],
@@ -239,8 +235,7 @@ impl Excitation {
             self.envelope = None;
             excitation_spectrum::spectrum(
                 frame.shape,
-                100.0,
-                &self.frequencies[cached..count],
+                cached + 1,
                 &mut self.amplitudes[cached..count],
                 &mut self.phases[cached..count],
             )?;
