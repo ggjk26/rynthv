@@ -161,6 +161,9 @@ impl RelativeAttention {
         let output_len = query_frames
             .checked_mul(output_width)
             .ok_or(AttentionError::InvalidDimensions)?;
+        if let Some(output)=self.try_fused_device(query,key,value,heads,key_channels,value_channels,options,distance_penalty)? {
+            return Ok(output);
+        }
         let mut output = vec![0.0; output_len];
         let mut scores = vec![0.0; key_frames];
         let scale = 1.0 / (key_channels as f32).sqrt();
@@ -316,6 +319,86 @@ impl RelativeAttention {
         }
         Ok(output)
     }
+
+    // Plain (including rotary) attention can keep QK, normalization and AV
+    // on the device for one bounded query block. Learned relative-key/value
+    // attention retains the separate GPU projections and CPU relative terms.
+    #[allow(clippy::too_many_arguments)]
+    fn try_fused_device(&self,q:&[f32],k:&[f32],v:&[f32],heads:usize,kc:usize,vc:usize,
+        options:AttentionOptions<'_>,penalty:f32)->Result<Option<Vec<f32>>,AttentionError>{
+        if self.positions.is_some() || execution::kernel()!=Kernel::Precise || execution::reference_dsp()
+            || tuning::active().backend==tuning::Backend::Cpu
+            || (options.key_padding_mask.is_some() && penalty!=0.0) {return Ok(None);}
+        let qw=heads*kc;
+        let vw=heads*vc;
+        let queries=q.len()/qw;
+        let keys=k.len()/qw;
+        if queries<8 || keys==0 || queries.saturating_mul(k.len().saturating_add(v.len()))<16*1024*1024
+            || k.len().saturating_add(v.len())>4*1024*1024 {return Ok(None);}
+        let per_row=qw.saturating_add(heads.saturating_mul(keys));
+        if per_row>1024*1024 || vw>1024*1024 {return Ok(None);}
+        let chunk=(1024*1024/per_row.max(vw)).clamp(1,256);
+        let cancellation=execution::current();
+        let check=||if cancellation.as_ref().is_some_and(execution::Cancellation::is_cancelled){
+            Err(AttentionError::Cancelled)
+        }else{Ok(())};
+        let packed_k=pack_heads(k,heads,kc);
+        let packed_v=pack_heads(v,heads,vc);
+        let mut output=vec![0.0;queries*vw];
+        for first in (0..queries).step_by(chunk){
+            check()?;
+            let count=chunk.min(queries-first);
+            let local_q=&q[first*qw..(first+count)*qw];
+            let mut payload=pack_heads(local_q,heads,kc);
+            payload.extend_from_slice(&packed_k);
+            payload.extend_from_slice(&packed_v);
+            for _ in 0..heads {
+                for query in first..first+count {
+                    for key in 0..keys {
+                        let distance=query as i64+i64::from(options.position_offset)-key as i64;
+                        let masked=options.key_padding_mask.is_some_and(|mask|mask[key]>0.5)
+                            || options.window.filter(|&w|w!=0).is_some_and(|w|distance.unsigned_abs()>w as u64);
+                        payload.push(if masked{f32::NAN}else{-(distance.unsigned_abs() as f32*penalty)});
+                    }
+                }
+            }
+            payload.push(1.0/(kc as f32).sqrt());
+            let mut result=vec![0.0;count*vw];
+            let ok=device::run_special(3,[heads as u64,count as u64,keys as u64,kc as u64,vc as u64,0,0,0],&payload,&mut result);
+            check()?;
+            if !ok {return Ok(None);}
+            for local in [0,count/2,count-1] {
+                let Some(offset)=options.position_offset.checked_add((first+local) as i32) else{return Ok(None);};
+                let reference=execution::with_reference_dsp(true,||self.execute_with_distance_penalty(
+                    &local_q[local*qw..(local+1)*qw],k,v,heads,kc,vc,
+                    AttentionOptions{position_offset:offset,..options},penalty))?;
+                for head in 0..heads {
+                    let actual=&result[(head*count+local)*vc..(head*count+local+1)*vc];
+                    if reference[head*vc..(head+1)*vc].iter().zip(actual).any(|(&a,&b)|
+                        !a.is_finite()||!b.is_finite()||(a-b).abs()>2e-4+2e-4*a.abs()){
+                        return Ok(None);
+                    }
+                }
+            }
+            for local in 0..count {
+                for head in 0..heads {
+                    let start=(first+local)*vw+head*vc;
+                    output[start..start+vc].copy_from_slice(&result[(head*count+local)*vc..(head*count+local+1)*vc]);
+                }
+            }
+        }
+        Ok(Some(output))
+    }
+}
+
+fn pack_heads(data:&[f32],heads:usize,channels:usize)->Vec<f32>{
+    let mut packed=Vec::with_capacity(data.len());
+    for head in 0..heads{
+        for row in data.chunks_exact(heads*channels){
+            packed.extend_from_slice(&row[head*channels..(head+1)*channels]);
+        }
+    }
+    packed
 }
 
 // Dynamic K is not a model parameter. Prepare one host-side matrix per head
@@ -626,5 +709,16 @@ mod device_value_tests {
             invalid[1].pop();
             assert!(prepared.context_block(&invalid,count,|op,x,y| op.execute_batch(x,y,count).is_ok()).is_none());
         }
+    }
+}
+
+
+#[cfg(test)]
+mod fused_layout_tests {
+    use super::*;
+    #[test]
+    fn frame_major_heads_pack_in_device_order(){
+        assert_eq!(pack_heads(&[1.,2.,3.,4.,5.,6.,7.,8.,9.,10.,11.,12.],2,3),
+            vec![1.,2.,3.,7.,8.,9.,4.,5.,6.,10.,11.,12.]);
     }
 }
