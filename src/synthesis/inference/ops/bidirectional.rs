@@ -74,8 +74,33 @@ impl BidirectionalGru {
                 state.hidden().len(),
             )?;
         }
+        // Input projections are independent of recurrence direction.
+        // Request them in the original chronological order, then index
+        // the reverse rows only while stepping the backward hidden state.
+        // If either direction cannot use GPU, preserve the entire original
+        // CPU execution path rather than mixing device results by direction.
+        let forward = self.forward.try_device_gates(input, frames)?;
+        let backward = if forward.is_some() {
+            self.backward.try_device_gates(input, frames)?
+        } else {
+            None
+        };
+        let gates = forward.as_deref().zip(backward.as_deref());
+        self.execute_prepared(input, output, frames, states, gates)
+    }
+
+    fn execute_prepared(
+        &self, input: &[f32], output: &mut [f32], frames: usize,
+        states: &mut [GruState; 2], gates: Option<(&[f32], &[f32])>,
+    ) -> Result<(), RecurrentError> {
         let channels = self.input_channels();
         let split = self.forward.output_channels();
+        let forward_width = split.checked_mul(2).ok_or(MatrixError::InvalidShape)?;
+        let backward_width = self.backward.output_channels().checked_mul(2).ok_or(MatrixError::InvalidShape)?;
+        if let Some((forward, backward)) = gates {
+            check_length("Forward GRU projected gates", frames.checked_mul(forward_width).ok_or(MatrixError::InvalidShape)?, forward.len())?;
+            check_length("Backward GRU projected gates", frames.checked_mul(backward_width).ok_or(MatrixError::InvalidShape)?, backward.len())?;
+        }
         let cancellation = crate::synthesis::execution::current();
         for frame in 0..frames {
             if frame.is_multiple_of(32)
@@ -85,21 +110,83 @@ impl BidirectionalGru {
             {
                 return Err(MatrixError::Cancelled.into());
             }
-            self.forward.step(
+            self.forward.step_projected(
                 &input[frame * channels..(frame + 1) * channels],
                 &mut states[0],
+                gates.map(|(forward, _)| &forward[frame * forward_width..(frame + 1) * forward_width]),
             )?;
             let start = frame * self.output_channels;
             output[start..start + split].copy_from_slice(states[0].hidden());
 
             let reverse = frames - frame - 1;
-            self.backward.step(
+            self.backward.step_projected(
                 &input[reverse * channels..(reverse + 1) * channels],
                 &mut states[1],
+                gates.map(|(_, backward)| &backward[reverse * backward_width..(reverse + 1) * backward_width]),
             )?;
             let start = reverse * self.output_channels;
             output[start + split..start + self.output_channels].copy_from_slice(states[1].hidden());
         }
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+    use crate::synthesis::inference::{affine::Affine, matrix::DenseMatrix};
+
+    fn fixture(inputs: usize, hidden: usize, salt: usize, compact: bool) -> Gru {
+        Gru::new(std::array::from_fn(|gate| {
+            let cols = if gate < 3 { inputs } else { hidden };
+            let matrix = if compact {
+                let data: Vec<u8> = (0..hidden*cols).map(|i| ((i*37+gate*19+salt)%251) as u8).collect();
+                DenseMatrix::from_quantized(hidden, cols, 8, 7, &vec![0.08;hidden], &data).unwrap()
+            } else {
+                let data: Vec<f32> = (0..hidden*cols).map(|i| ((i+gate*13+salt) as f32*0.37).sin()*0.08).collect();
+                DenseMatrix::from_float(hidden, cols, data.into()).unwrap()
+            };
+            let bias: Vec<f32> = (0..hidden).map(|i| (i+gate+salt) as f32*0.003-0.02).collect();
+            Affine::new(matrix, Some(bias.into())).unwrap()
+        })).unwrap()
+    }
+
+    #[test]
+    fn chronological_projections_preserve_both_directions_and_checkpoint() {
+        let (inputs, forward, backward) = (7, 11, 5);
+        for compact in [false, true] {
+            let op = BidirectionalGru::new(fixture(inputs, forward, 3, compact),
+                fixture(inputs, backward, 17, compact)).unwrap();
+            for frames in [0, 1, 23] {
+                let input: Vec<f32> = (0..frames*inputs).map(|i| (i as f32*0.11).sin()).collect();
+                let mut reference = op.new_state();
+                reference[0].restore_hidden(&vec![0.13;forward]).unwrap();
+                reference[1].restore_hidden(&vec![-0.21;backward]).unwrap();
+                let mut actual = reference.clone();
+                let mut expected = vec![0.0; frames*(forward+backward)];
+                let mut output = expected.clone();
+                op.execute_prepared(&input, &mut expected, frames, &mut reference, None).unwrap();
+                let mut left = vec![0.0; frames*forward*2];
+                let mut right = vec![0.0; frames*backward*2];
+                // Exercise the real prepared weight layout without requiring
+                // a physical GPU in CI.
+                op.forward.gate_projection().unwrap().execute_batch(&input, &mut left, frames).unwrap();
+                op.backward.gate_projection().unwrap().execute_batch(&input, &mut right, frames).unwrap();
+                op.execute_prepared(&input, &mut output, frames, &mut actual, Some((&left, &right))).unwrap();
+                assert!(expected.iter().zip(&output).all(|(a,b)| (a-b).abs()<1e-5));
+                for (a,b) in reference.iter().zip(&actual) {
+                    assert!(a.hidden().iter().zip(b.hidden()).all(|(a,b)| (a-b).abs()<1e-5));
+                }
+                if frames != 0 {
+                    let before = actual.clone();
+                    let before_output = output.clone();
+                    assert!(op.execute_prepared(&input, &mut output, frames, &mut actual,
+                        Some((&left, &right[..right.len()-1]))).is_err());
+                    assert_eq!(output, before_output);
+                    for (a,b) in before.iter().zip(&actual) { assert_eq!(a.hidden(), b.hidden()); }
+                }
+            }
+        }
     }
 }
