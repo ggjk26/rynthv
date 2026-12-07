@@ -3062,6 +3062,7 @@ dependencies = [
  "image",
  "midly",
  "num-bigint",
+ "num-complex",
  "rayon",
  "rfd",
  "serde",
