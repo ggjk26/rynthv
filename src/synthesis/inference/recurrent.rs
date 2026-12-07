@@ -185,7 +185,15 @@ impl Gru {
         check_length("GRU sequence input", inputs, input.len())?;
         check_length("GRU sequence output", outputs, output.len())?;
         self.check_state(state)?;
-        // Only the independent reset/update input projections are sent to
+        if let Some(result) = self.try_full_device(input,frames,state)? {
+            if execution::current().as_ref().is_some_and(execution::Cancellation::is_cancelled) {
+                return Err(MatrixError::Cancelled.into());
+            }
+            state.restore_hidden(&result[(frames-1)*self.output_channels()..])?;
+            output.copy_from_slice(&result);
+            return Ok(());
+        }
+        // If full recurrence is unavailable, independent reset/update input projections are sent to
         // GPU. Candidate accumulation and all recurrent gates retain their
         // original CPU order. Do not mutate hidden state until all device
         // batches have succeeded and passed parity checks.
@@ -207,6 +215,71 @@ impl Gru {
             output.copy_from_slice(&state.hidden);
         }
         Ok(())
+    }
+
+    /// Try a complete reset-after recurrence. Nothing mutates the caller's
+    /// checkpoint until the entire returned sequence passes the CPU checks.
+    pub(super) fn try_full_device(&self, input: &[f32], frames: usize, state: &GruState)
+        -> Result<Option<Vec<f32>>, RecurrentError> {
+        let inputs = self.input_channels();
+        let hidden = self.output_channels();
+        if frames < 16 || execution::kernel()!=Kernel::Precise || execution::reference_dsp()
+            || tuning::active().backend==tuning::Backend::Cpu
+            || frames.saturating_mul(hidden).saturating_mul(inputs.saturating_add(hidden)).saturating_mul(3)<16*1024*1024 {
+            return Ok(None);
+        }
+        let output_len=frames.checked_mul(hidden).ok_or(MatrixError::InvalidShape)?;
+        let payload_len=input.len().saturating_add(hidden).saturating_add(
+            hidden.saturating_mul(inputs.saturating_add(hidden)).saturating_mul(3))
+            .saturating_add(hidden.saturating_mul(6));
+        if payload_len>8*1024*1024 || output_len>4*1024*1024 { return Ok(None); }
+        let cancellation=execution::current();
+        let check=|| if cancellation.as_ref().is_some_and(execution::Cancellation::is_cancelled) {
+            Err(MatrixError::Cancelled)
+        } else { Ok(()) };
+        check()?;
+        let payload=self.full_device_payload(input,state,payload_len)?;
+        let mut result=vec![0.0;output_len];
+        let success=device::run_special(4,[frames as u64,inputs as u64,hidden as u64,0,0,0,0,0],&payload,&mut result);
+        check()?;
+        if !success || !self.validate_full_device(input,frames,state,&result)? { return Ok(None); }
+        Ok(Some(result))
+    }
+
+    fn full_device_payload(&self,input:&[f32],state:&GruState,capacity:usize)->Result<Vec<f32>,MatrixError>{
+        let hidden=self.output_channels();
+        let mut payload=Vec::new();
+        payload.try_reserve_exact(capacity).map_err(|_|MatrixError::InvalidShape)?;
+        payload.extend_from_slice(input);
+        payload.extend_from_slice(state.hidden());
+        for layer in &self.layers {
+            for row in 0..hidden { payload.extend(layer.matrix().row(row)); }
+        }
+        for layer in &self.layers {
+            if let Some(bias)=layer.bias() {payload.extend_from_slice(bias);}
+            else {payload.resize(payload.len()+hidden,0.0);}
+        }
+        Ok(payload)
+    }
+
+    fn validate_full_device(&self,input:&[f32],frames:usize,state:&GruState,result:&[f32])->Result<bool,RecurrentError>{
+        let hidden=self.output_channels();
+        let inputs=self.input_channels();
+        if result.len()!=frames*hidden || result.iter().any(|x|!x.is_finite()) {return Ok(false);}
+        let mut probe=state.clone();
+        // Verify continuous prefixes at the beginning, middle and tail.
+        // Reconstruct the preceding hidden state from the returned sequence
+        // for late probes, and never overwrite the real render state here.
+        for start in [0,frames/2,frames.saturating_sub(8)] {
+            if start==0 {probe.restore_hidden(state.hidden())?;}
+            else {probe.restore_hidden(&result[(start-1)*hidden..start*hidden])?;}
+            for i in start..(start+8).min(frames) {
+                self.step_validated(&input[i*inputs..(i+1)*inputs],&mut probe)?;
+                if probe.hidden().iter().zip(&result[i*hidden..(i+1)*hidden]).any(|(&a,&b)|
+                    !a.is_finite() || (a-b).abs()>2e-4+2e-4*a.abs()) {return Ok(false);}
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn gate_projection(&self) -> Result<&Affine, MatrixError> {
@@ -367,6 +440,38 @@ fn sigmoid(input: &[f32], output: &mut [f32]) -> Result<(), InferenceError> {
 #[cfg(test)]
 mod gate_projection_tests {
     use super::*;
+
+    #[test]
+    fn full_sequence_payload_has_reset_after_gate_order_and_validation() {
+        let (inputs,hidden,frames)=(3,4,21);
+        let layers=std::array::from_fn(|gate|{
+            let cols=if gate<3 {inputs}else{hidden};
+            let weights=vec![(gate+1) as f32*0.01;hidden*cols];
+            Affine::new(DenseMatrix::from_float(hidden,cols,weights.into()).unwrap(),
+                Some(vec![(gate+1) as f32*0.02;hidden].into())).unwrap()
+        });
+        let gru=Gru::new(layers).unwrap();
+        let input=vec![0.1;frames*inputs];
+        let mut state=gru.new_state();
+        state.restore_hidden(&vec![0.2;hidden]).unwrap();
+        let payload=gru.full_device_payload(&input,&state,0).unwrap();
+        let weights=frames*inputs+hidden;
+        let bias=weights+3*hidden*(inputs+hidden);
+        assert_eq!(payload.len(),bias+6*hidden);
+        assert_eq!(&payload[weights..weights+hidden*inputs],&vec![0.01;hidden*inputs]);
+        assert_eq!(&payload[bias..bias+hidden],&vec![0.02_f32+0.08;hidden]);
+        assert_eq!(&payload[bias+3*hidden..bias+5*hidden],&vec![0.0;2*hidden]);
+        let mut copy=state.clone();
+        let mut output=vec![0.0;frames*hidden];
+        for (x,y) in input.chunks_exact(inputs).zip(output.chunks_exact_mut(hidden)){
+            gru.step(x,&mut copy).unwrap();
+            y.copy_from_slice(copy.hidden());
+        }
+        assert!(gru.validate_full_device(&input,frames,&state,&output).unwrap());
+        output[(frames-1)*hidden]=100.0;
+        assert!(!gru.validate_full_device(&input,frames,&state,&output).unwrap());
+        assert_eq!(state.hidden(),&vec![0.2;hidden]);
+    }
 
     #[test]
     fn fused_input_gates_preserve_recurrence_with_nonzero_checkpoint() {
