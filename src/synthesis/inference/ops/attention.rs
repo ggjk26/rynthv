@@ -4,9 +4,9 @@
 //! vectors, output projection, and attention core. This implementation supports
 //! four projections and rejects extra bias/zero tokens.
 
-use std::fmt;
+use std::{fmt, sync::{Arc, OnceLock}};
 
-use crate::synthesis::inference::affine::Affine;
+use crate::synthesis::{execution, tuning, inference::{affine::{Affine, device}, matrix::{DenseMatrix, MatrixError}, quantized::Kernel}};
 
 use super::attention_relative::{AttentionOptions, RelativeAttention};
 
@@ -115,6 +115,7 @@ pub struct MultiHeadAttention {
     value: Affine,
     output: Affine,
     attention: RelativeAttention,
+    fused_qkv: Arc<OnceLock<Affine>>,
 }
 
 impl MultiHeadAttention {
@@ -146,7 +147,80 @@ impl MultiHeadAttention {
             value,
             output,
             attention,
+            fused_qkv: Arc::new(OnceLock::new()),
         })
+    }
+
+    fn fused_projection(&self) -> Result<&Affine, MatrixError> {
+        if let Some(op) = self.fused_qkv.get() { return Ok(op); }
+        let inputs = self.query.input_channels();
+        let layers = [&self.query, &self.key, &self.value];
+        if layers.iter().any(|layer| layer.input_channels() != inputs) {
+            return Err(MatrixError::InvalidShape);
+        }
+        let rows = layers.iter().try_fold(0_usize, |sum, layer| sum.checked_add(layer.output_channels()))
+            .ok_or(MatrixError::InvalidShape)?;
+        let count = rows.checked_mul(inputs).ok_or(MatrixError::InvalidShape)?;
+        let mut weights = Vec::new();
+        weights.try_reserve_exact(count).map_err(|_| MatrixError::InvalidShape)?;
+        let mut bias = Vec::new();
+        bias.try_reserve_exact(rows).map_err(|_| MatrixError::InvalidShape)?;
+        for layer in layers {
+            for row in 0..layer.output_channels() {
+                weights.extend(layer.matrix().row(row));
+                bias.push(layer.bias().map_or(0.0, |b| b[row]));
+            }
+        }
+        let op = Affine::new(DenseMatrix::from_float(rows, inputs, weights.into())?, Some(bias.into()))?;
+        let _ = self.fused_qkv.set(op);
+        Ok(self.fused_qkv.get().expect("initialized attention projection"))
+    }
+
+    fn try_fused_projection(&self, input: &[f32], frames: usize)
+        -> Result<Option<(Vec<f32>, Vec<f32>, Vec<f32>)>, MultiHeadAttentionError> {
+        if frames < 8 || execution::kernel() != Kernel::Precise || execution::reference_dsp()
+            || tuning::active().backend == tuning::Backend::Cpu { return Ok(None); }
+        let inputs = self.query.input_channels();
+        let widths = [self.query.output_channels(), self.key.output_channels(), self.value.output_channels()];
+        let rows = widths.iter().try_fold(0_usize, |sum, &width| sum.checked_add(width))
+            .ok_or(MultiHeadAttentionError::Configuration("fused QKV width overflow"))?;
+        let macs = rows.saturating_mul(inputs);
+        let length = frames.saturating_mul(rows);
+        if macs > 8*1024*1024 || length > 4*1024*1024
+            || frames.saturating_mul(macs) < 16*1024*1024 { return Ok(None); }
+        let cancellation = execution::current();
+        let check = || if cancellation.as_ref().is_some_and(execution::Cancellation::is_cancelled) {
+            Err(MultiHeadAttentionError::Operator(MatrixError::Cancelled.to_string()))
+        } else { Ok(()) };
+        check()?;
+        let projection = self.fused_projection().map_err(|e| MultiHeadAttentionError::Operator(e.to_string()))?;
+        let chunk = (4*1024*1024 / inputs.max(rows)).max(1).min(frames);
+        let mut projected = vec![0.0; length];
+        let mut expected = Vec::new();
+        for first in (0..frames).step_by(chunk) {
+            check()?;
+            let count = chunk.min(frames-first);
+            let x = &input[first*inputs..(first+count)*inputs];
+            let y = &mut projected[first*rows..(first+count)*rows];
+            let success = device::run(projection, x, y);
+            check()?;
+            if !success { return Ok(None); }
+            for local in [0, count/2, count-1] {
+                let row = &x[local*inputs..(local+1)*inputs];
+                let mut offset = local*rows;
+                for layer in [&self.query, &self.key, &self.value] {
+                    let width = layer.output_channels();
+                    expected.resize(width, 0.0);
+                    layer.execute(row, &mut expected).map_err(|e| MultiHeadAttentionError::Operator(e.to_string()))?;
+                    if expected.iter().zip(&y[offset..offset+width]).any(|(&a,&b)|
+                        !a.is_finite() || !b.is_finite() || (a-b).abs() > 2e-4 + 2e-4*a.abs()) {
+                        return Ok(None);
+                    }
+                    offset += width;
+                }
+            }
+        }
+        Ok(Some(split_qkv(&projected, widths)))
     }
 
     pub fn config(&self) -> AttentionConfig {
@@ -171,9 +245,17 @@ impl MultiHeadAttention {
                 "key/value frame counts",
             ));
         }
-        let queries = project(&self.query, queries, query_frames)?;
-        let keys = project(&self.key, keys, key_frames)?;
-        let values = project(&self.value, values, key_frames)?;
+        let fused = if std::ptr::eq(queries, keys) && std::ptr::eq(queries, values)
+            && self.config.query_channels == self.config.key_channels
+            && self.config.query_channels == self.config.value_channels {
+            self.try_fused_projection(queries, query_frames)?
+        } else { None };
+        let (queries, keys, values) = match fused {
+            Some(qkv) => qkv,
+            None => (project(&self.query, queries, query_frames)?,
+                project(&self.key, keys, key_frames)?,
+                project(&self.value, values, key_frames)?),
+        };
         let context = self
             .attention
             .execute(
@@ -188,6 +270,20 @@ impl MultiHeadAttention {
             .map_err(|error| MultiHeadAttentionError::Operator(error.to_string()))?;
         project(&self.output, &context, query_frames)
     }
+}
+
+fn split_qkv(projected: &[f32], [q, k, v]: [usize; 3]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let width = q+k+v;
+    let frames = projected.len()/width;
+    let mut queries = Vec::with_capacity(frames*q);
+    let mut keys = Vec::with_capacity(frames*k);
+    let mut values = Vec::with_capacity(frames*v);
+    for row in projected.chunks_exact(width) {
+        queries.extend_from_slice(&row[..q]);
+        keys.extend_from_slice(&row[q..q+k]);
+        values.extend_from_slice(&row[q+k..]);
+    }
+    (queries, keys, values)
 }
 
 fn frames(
@@ -214,4 +310,42 @@ fn project(
         .execute_batch(input, &mut output, frames)
         .map_err(|error| MultiHeadAttentionError::Operator(error.to_string()))?;
     Ok(output)
+}
+
+
+#[cfg(test)]
+mod fused_tests {
+    use super::*;
+    #[test]
+    fn fused_qkv_preserves_different_value_width_and_optional_bias() {
+        let inputs = 5;
+        let frames = 11;
+        for compact in [false,true] {
+            let make = |rows: usize, cols: usize, salt: usize, bias: bool| {
+                let matrix = if compact {
+                    let weights: Vec<u8> = (0..rows*cols).map(|i| ((i*37+salt)%251) as u8).collect();
+                    DenseMatrix::from_quantized(rows,cols,8,7,&vec![0.08;rows],&weights).unwrap()
+                } else {
+                    let weights: Vec<f32> = (0..rows*cols).map(|i| ((i+salt) as f32*0.37).sin()*0.08).collect();
+                    DenseMatrix::from_float(rows,cols,weights.into()).unwrap()
+                };
+                Affine::new(matrix, bias.then(|| vec![0.012;rows].into())).unwrap()
+            };
+            let config = AttentionConfig { flags:0x78, query_channels:inputs,key_channels:inputs,
+                value_channels:inputs,output_channels:inputs,key_head_channels:3,value_head_channels:2,heads:2 };
+            let op = MultiHeadAttention::new(config,make(6,inputs,3,true),make(6,inputs,5,false),
+                make(4,inputs,11,true),make(inputs,4,17,false),RelativeAttention::new(None,None).unwrap()).unwrap();
+            let input: Vec<f32> = (0..frames*inputs).map(|i| (i as f32*0.11).sin()).collect();
+            let fused = op.fused_projection().unwrap();
+            let clone = op.clone();
+            assert!(std::ptr::eq(fused,clone.fused_projection().unwrap()));
+            let projected = project(fused,&input,frames).unwrap();
+            let (q,k,v) = split_qkv(&projected,[6,6,4]);
+            for (actual,layer) in [(&q,&op.query),(&k,&op.key),(&v,&op.value)] {
+                let expected = project(layer,&input,frames).unwrap();
+                assert_eq!(actual.len(),expected.len());
+                assert!(actual.iter().zip(expected).all(|(a,b)| (a-b).abs()<1e-5));
+            }
+        }
+    }
 }
