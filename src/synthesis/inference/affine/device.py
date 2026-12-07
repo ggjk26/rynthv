@@ -79,7 +79,12 @@ def run():
             )
         device = torch.device("cuda")
         torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
         name = torch.cuda.get_device_name(device)
+    elif sys.argv[1] == "test-cpu":
+        # Private protocol test mode, never selected by the application.
+        device = torch.device("cpu")
+        name = "CPU protocol test"
     elif sys.argv[1] == "directml":
         try:
             import torch_directml
@@ -124,7 +129,7 @@ def run():
                 count, frames, inverse = metadata[:3]
                 if count < 2 or count & (count-1) or inverse > 1 or length != frames*count*2 or expected != length:
                     raise ValueError("Invalid FFT shape")
-                if not cuda:
+                if not complex_supported:
                     raise NotImplementedError("Complex FFT is CUDA-only")
                 x = torch.view_as_complex(payload.reshape(frames,count,2).to(device))
                 y = torch.fft.ifft(x, norm="forward") if inverse else torch.fft.fft(x)
@@ -133,7 +138,7 @@ def run():
                 count, width, frames = metadata[:3]
                 if count < 2 or count & (count-1) or not 0 < width <= count//2 or length != frames*width*4 or expected != frames*width:
                     raise ValueError("Invalid chirp shape")
-                if not cuda:
+                if not complex_supported:
                     raise NotImplementedError("Complex chirp convolution is CUDA-only")
                 x = payload.reshape(frames,2,width,2).to(device)
                 coeff = torch.view_as_complex(x[:,0].contiguous())
@@ -146,23 +151,37 @@ def run():
                     b[:,count-width+1:] = chirp[:,1:].flip([1])
                 y = torch.fft.ifft(torch.fft.fft(a)*torch.fft.fft(b))
                 result = (y[:,:width]*chirp.conj()).real.reshape(-1)
-            elif opcode == 3:  # fused plain attention (CPU provides additive/mask semantics)
-                heads, queries, keys, kc, vc = metadata[:5]
-                sizes = [heads*queries*kc,heads*keys*kc,heads*keys*vc,heads*queries*keys]
-                if min(heads,queries,keys,kc,vc) == 0 or sum(sizes)+1 != length or expected != heads*queries*vc:
+            elif opcode == 3:  # fused plain attention, resident Q/K/V
+                heads, queries, keys, kc, vc, window, offset, chunk = metadata
+                sizes = [heads*queries*kc,heads*keys*kc,heads*keys*vc,keys,2]
+                if min(heads,queries,keys,kc,vc,chunk) == 0 or chunk>256 or heads*chunk*keys>1024*1024 or sum(sizes)!=length or expected!=heads*queries*vc:
                     raise ValueError("Invalid attention shape")
-                q,k,v,adjust,scale = payload.split(sizes+[1])
+                q,k,v,mask,params = payload.split(sizes)
                 q=q.reshape(heads,queries,kc).to(device)
                 k=k.reshape(heads,keys,kc).to(device)
                 v=v.reshape(heads,keys,vc).to(device)
-                adjust=adjust.reshape(heads,queries,keys).to(device)
-                scores=(q @ k.transpose(-1,-2))*float(scale.item())
-                # NaN is a host-provided sentinel for a masked score, not
-                # an activation. Replace rather than add the finite mask.
-                scores=torch.where(torch.isnan(adjust),torch.full_like(scores,-1e10),scores+adjust)
-                maximum=scores.amax(dim=-1,keepdim=True)
-                normalizer=maximum+(scores-maximum).exp().sum(dim=-1,keepdim=True).log()
-                result=((scores-normalizer).exp() @ v).reshape(-1)
+                mask=(mask.reshape(1,1,keys)>0.5).to(device)
+                scale,penalty=map(float,params.tolist())
+                offset=offset-(1<<64) if offset>=(1<<63) else offset
+                key_indices=torch.arange(keys,dtype=torch.int64).reshape(1,keys)
+                context=torch.empty((heads,queries,vc),device=device,dtype=torch.float32)
+                for first in range(0,queries,chunk):
+                    end=min(queries,first+chunk)
+                    scores=(q[:,first:end] @ k.transpose(-1,-2))*scale
+                    # Preserve finite mask -> penalty -> window mask order.
+                    # Distance indices are CPU int64 for DirectML compatibility,
+                    # but QK, normalization and AV stay on the device.
+                    scores=torch.where(mask,torch.full_like(scores,-1e10),scores)
+                    if penalty!=0.0 or window!=0:
+                        distance=(torch.arange(first,end,dtype=torch.int64).reshape(-1,1)+offset-key_indices).abs()
+                        if penalty!=0.0:
+                            scores=scores-(distance.to(torch.float32)*penalty).to(device)
+                        if window!=0:
+                            scores=torch.where((distance>window).to(device),torch.full_like(scores,-1e10),scores)
+                    maximum=scores.amax(dim=-1,keepdim=True)
+                    normalizer=maximum+(scores-maximum).exp().sum(dim=-1,keepdim=True).log()
+                    context[:,first:end]=(scores-normalizer).exp() @ v
+                result=context.reshape(-1)
             elif opcode == 4:  # full reset-after GRU, chronological input
                 frames, inputs, hidden = metadata[:3]
                 sizes=[frames*inputs,hidden,3*hidden*inputs,3*hidden*hidden,3*hidden,3*hidden]
@@ -189,6 +208,7 @@ def run():
     cache = OrderedDict()
     used = 0
     cuda = sys.argv[1] == "cuda"
+    complex_supported = cuda or sys.argv[1] == "test-cpu"
 
     def budget():
         if cuda:
