@@ -68,8 +68,13 @@ impl SignalStream {
             postfilter
         };
         Ok(Self {
-            source: Excitation::new(hop, period, stage.config.excitation_log_gain.exp())?,
-            modulation_pitch: ModulationPitch::new(crate::synthesis::execution::reference_dsp()),
+            source: Excitation::new(hop, period, stage.config.excitation_log_gain.exp())?
+                .with_legacy_clock(stage.positional.is_none()),
+            // Both legacy NHV branches consume the same cumulative clock
+            // and physical F0, including the unvoiced frames. The newer
+            // positional model keeps its existing release-window policy.
+            modulation_pitch: ModulationPitch::new(stage.positional.is_none()
+                || crate::synthesis::execution::reference_dsp()),
             gain: GainFilter::prepare(stage.tree, stage.modules.coefficients, hop, period)?,
             harmonic_filter: make_filter(stage.modules.harmonic_filter, Component::Primary)?,
             modulated_filter: make_filter(stage.modules.third_filter, Component::Primary)?,
@@ -109,10 +114,9 @@ impl SignalStream {
             queue.push(spectrum)?;
         }
         let excited = self.source.process(&parameters.excitation, end)?;
-        // The first unvoiced window still overlaps the preceding audible LF
-        // window. Keep its modulation oscillator on that voiced frequency,
-        // matching Excitation's phase advance, rather than a placeholder F0.
-        // Both streams preserve their own state across input batches.
+        // Legacy NHV passes physical F0 unchanged. The positional path
+        // holds the preceding voiced F0 through its release window to
+        // match the corresponding integrated excitation clock.
         let fundamental = self.modulation_pitch.frequencies(&parameters.excitation);
         let excitation = Sequence::from_values(self.hop, excited.samples)?;
         self.source_harmonic.push(excitation.clone())?;
