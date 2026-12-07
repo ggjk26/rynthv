@@ -59,12 +59,19 @@ pub(super) fn resolve_note(
         }
     }
     if resolved.is_none() && let Some(phones) = word_part {
-        let mut supported = true;
-        for phone in phones {
-            supported &= !tree.resolve_phone(language.id(), phone)?.used_silence_fallback;
+        // Contextual readings use the same language-local validation and
+        // verified alias conversion as ordinary dictionary readings.
+        let mut rows=vec![phones.to_vec()];
+        for token in rows.iter_mut().flatten(){
+            if !supported_phone(&tree.resolve_phone(language.id(),token)?,language,token){
+                if let Some(mapped)=frontend.input_phone(language,token,Alphabet::Original,tree)?{*token=mapped;}
+            }
         }
-        if supported {
-            resolved = Some(vec![phones.to_vec()]);
+        if supported_reading(&rows,language,tree)? {
+            if keep_older_initials && language==Language::Mandarin {
+                super::singing_style::guoyin::restore_initials(lyric,&mut rows,tree)?;
+            }
+            resolved=Some(rows);
         }
     }
     let syllables = match resolved {
