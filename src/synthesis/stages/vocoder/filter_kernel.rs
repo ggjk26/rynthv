@@ -7,7 +7,7 @@
 use std::{collections::VecDeque, f32::consts::TAU};
 
 use super::{
-    fourier::{fft, multiply},
+    fourier::{fft, multiply, try_device_fft},
     voice_control::{Component, SpectralControl, SpectralControlFilter},
 };
 use crate::synthesis::{
@@ -135,11 +135,11 @@ impl DynamicFilter {
                 "Vocoder filter voice controls do not align",
             ));
         }
-        self.controls.extend(controls.iter().copied());
         let accepted_frames = self
             .accepted_frames
             .checked_add(parameters.frames)
             .ok_or_else(|| VoiceError::new("Vocoder filter frame count overflows"))?;
+        self.controls.extend(controls.iter().copied());
         self.parameter_channels = Some(parameters.channels);
         self.accepted_frames = accepted_frames;
         self.parameters.extend(
@@ -160,11 +160,16 @@ impl DynamicFilter {
                 while self.excitation.len() < self.window_frames {
                     self.excitation.push_back(vec![0.0; self.frame_samples]);
                 }
-                self.process_window(&mut output)?;
+                let available=self.ready_windows().min(self.accepted_frames-self.emitted_frames);
+                let batch=self.device_window_count(available);
+                if batch>=16 {self.process_windows(batch,&mut output)?;}
+                else {self.process_window(&mut output)?;}
             }
         } else {
             while self.excitation.len() >= self.window_frames && !self.parameters.is_empty() {
-                self.process_window(&mut output)?;
+                let batch=self.device_window_count(self.ready_windows());
+                if batch>=16 {self.process_windows(batch,&mut output)?;}
+                else {self.process_window(&mut output)?;}
             }
         }
         self.finished = final_batch;
@@ -208,7 +213,50 @@ impl DynamicFilter {
         Ok(())
     }
 
-    fn process_window(&mut self, output: &mut Vec<f32>) -> Result<()> {
+    fn ready_windows(&self)->usize {
+        self.excitation.len().checked_sub(self.window_frames).map_or(0,|n|n+1).min(self.parameters.len())
+    }
+
+    fn device_window_count(&self, available:usize)->usize{
+        if self.reference || crate::synthesis::execution::reference_dsp()
+            || crate::synthesis::tuning::active().backend!=crate::synthesis::tuning::Backend::Cuda {
+            return 0;
+        }
+        available.min(128).min(1024*1024/self.fft_size)
+    }
+
+    fn process_windows(&mut self,count:usize,output:&mut Vec<f32>)->Result<()>{
+        // Stage spectral windows in their original order; phase/control
+        // history advances here, while overlap-add remains sequential.
+        let mut spectra=Vec::with_capacity(count*self.fft_size);
+        let mut active=Vec::with_capacity(count);
+        for _ in 0..count{
+            active.push(self.prepare_window()?);
+            spectra.extend_from_slice(&self.spectrum);
+        }
+        let transformed=if active.iter().filter(|&&a|a).count()>=16{
+            try_device_fft(&mut spectra,self.fft_size,&self.roots,true)?
+        }else{false};
+        for (row,active) in spectra.chunks_exact_mut(self.fft_size).zip(active){
+            checkpoint()?;
+            if active && !transformed && row.iter().any(|v|v[0]!=0.0||v[1]!=0.0){
+                fft(row,&self.roots,true);
+            }
+            self.spectrum.copy_from_slice(row);
+            self.emit_window(active,output)?;
+        }
+        Ok(())
+    }
+
+    fn process_window(&mut self,output:&mut Vec<f32>)->Result<()>{
+        let active=self.prepare_window()?;
+        if active && self.spectrum.iter().any(|v|v[0]!=0.0||v[1]!=0.0){
+            fft(&mut self.spectrum,&self.roots,true);
+        }
+        self.emit_window(active,output)
+    }
+
+    fn prepare_window(&mut self)->Result<bool>{
         checkpoint()?;
         // Pack the real excitation and real cepstrum into one complex FFT.
         self.spectrum.fill([0.0; 2]);
@@ -331,11 +379,13 @@ impl DynamicFilter {
                     self.spectrum[self.fft_size - bin] = [filtered[0], -filtered[1]];
                 }
             }
-            // An exactly silent filtered spectrum contributes no overlap energy.
-            // Still advance every queue and emit the existing overlap below.
-            if self.spectrum.iter().any(|value| value[0] != 0.0 || value[1] != 0.0) {
-                fft(&mut self.spectrum, &self.roots, true);
-            }
+        }
+        self.excitation.pop_front();
+        Ok(active && (!self.reference || has_parameters))
+    }
+
+    fn emit_window(&mut self,active:bool,output:&mut Vec<f32>)->Result<()>{
+        if active{
             for ((accumulated, value), &taper) in
                 self.overlap.iter_mut().zip(&self.spectrum).zip(&self.output_taper)
             {
@@ -362,7 +412,6 @@ impl DynamicFilter {
         self.output_position += self.frame_samples as i64;
         self.overlap.copy_within(self.frame_samples.., 0);
         self.overlap[self.fft_size - self.frame_samples..].fill(0.0);
-        self.excitation.pop_front();
         Ok(())
     }
 }
@@ -382,6 +431,32 @@ fn separate_spectral_inputs(excitation_peak: f32, cepstrum_peak: f32) -> bool {
 mod tests {
     use super::*;
     use crate::synthesis::stages::vocoder::VoiceControl;
+
+    #[test]
+    fn staged_inverse_windows_preserve_original_cpu_overlap_and_tail(){
+        let hop=240;
+        let frames=37;
+        let params=Sequence::from_values(4,(0..frames*4).map(|i| (i as f32*0.03).sin()*0.02).collect()).unwrap();
+        let source=Sequence::from_values(hop,(0..frames*hop).map(|i| if (12*hop..17*hop).contains(&i){0.0}else{(i as f32*0.03).sin()*0.1}).collect()).unwrap();
+        let controls=vec![SpectralControl{voice:VoiceControl::default(),f0_hz:220.0,shape:1.0};frames];
+        let mut baseline=DynamicFilter::new(hop,hop*2,1024,48_000,Component::Primary).unwrap();
+        let expected=baseline.process(&params,&source,&controls,true).unwrap();
+        let mut staged=DynamicFilter::new(hop,hop*2,1024,48_000,Component::Primary).unwrap();
+        staged.parameter_channels=Some(params.channels);
+        staged.accepted_frames=frames;
+        staged.parameters.extend(params.values.chunks_exact(params.channels).map(<[f32]>::to_vec));
+        staged.excitation.extend(source.values.chunks_exact(hop).map(<[f32]>::to_vec));
+        staged.controls.extend(controls.iter().copied());
+        let mut actual=Vec::new();
+        staged.process_windows(17,&mut actual).unwrap();
+        staged.process_windows(17,&mut actual).unwrap();
+        while staged.emitted_frames<staged.accepted_frames{
+            while staged.excitation.len()<staged.window_frames{staged.excitation.push_back(vec![0.0;hop]);}
+            staged.process_window(&mut actual).unwrap();
+        }
+        assert_eq!(actual,expected.values);
+        assert_eq!(actual.len(),frames*hop);
+    }
 
     #[test]
     fn independent_response_cache_survives_automation_but_not_coefficient_changes() {
