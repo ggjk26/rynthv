@@ -13,11 +13,18 @@ been reviewed. No matching SV2 model or native SV2 capture was supplied. Keep th
 | Physical frame layout | 72 channels, log of positive F0 at index 1 | Same | Shared diagnostic input |
 | _vocfv2 overwrite flag | Explicitly sets voicing to one for source and neural conditions | Supports 0/1 model flag on both paths | Implemented; other values rejected |
 | Range normalization | Legacy NHV clamps denominator and final bounds; SV2 clips ratio to [-1,1] with epsilon | Model-topology-specific normalization now matches these separate conventions | Verify actual normalized activations on matching model |
-| LF source | Binary voicing, cumulative phase, integer count normalization | Continuous source confidence, trapezoidal voiced phase, continuous count and Nyquist taper | Intentional/experimental differences; listening and same-input evidence required |
+| LF source | Binary voicing, cumulative phase, integer count normalization | Continuous source confidence. Legacy 13-child NHV uses cumulative phase and integer harmonic count in score renders. Positional SV2 uses trapezoidal phase and a Nyquist taper | Intentional/experimental differences; listening and same-input evidence required |
 | Final spectral overlap | Exactly one analysis window per acoustic frame | Last spectral response held for residual overlap | Boundary difference; check end-of-phrase samples |
 | Residual analysis/synthesis bank | Analysis begins at -33; initial synthesis impulses held at zero | Legacy 13-child program uses the reference boundary; positional SV2 unchanged | Direct convolution tests added; matching-model capture still required |
 | Native SV2 positional condition | TrainSV2 2.1 projects 64 spectral channels and appends sin/cos before torch GRU | Same structural layout; different arithmetic implementation | Compare actual recurrent output |
 | Root noise gain / sample-domain normalizer | Not applied by this reference | Parsed, not applied | No verified semantics; do not apply arbitrary gain |
+
+On a 64-frame synthetic glide with six unvoiced frames, the legacy oscillator
+produced 15,360 samples. Relative L2 error against a NumPy evaluation of the
+TrainSV 1.3.1 native excitation equations was 1.4043 with the previous oscillator
+and 0.00000320 with the TrainSV oscillator. Rendering in seven-frame chunks
+gave identical samples to a single pass. This measures excitation before the
+learned filters and mixer.
 
 ## Local reproduction (no model uploads)
 
@@ -95,10 +102,11 @@ The new path is a CPU numerical experiment, not a native CUDA backend.
 The explicit reference scope now also selects binary LF voicing, float32 hop
 increments with a cumulative float64 phase (including unvoiced F0), integer
 harmonic normalization, float32 chirp angles and modulation phase, and a
-finite set of separately transformed cepstral analysis windows. Ordinary
-rendering retains continuous voicing, trapezoidal phase, Nyquist taper, and
-last-response tail extension. The LF spectrum evaluation and FFT backend
-still differ from the Python implementation; matching-model parity has not
+finite set of separately transformed cepstral analysis windows. Editor and score renders use the TrainSV LF oscillator for the legacy 13-child NHV graph,
+including its float32 chirp angles. The positional graph keeps its smoothed oscillator.
+Both retain continuous source voicing and last-response tail extension. Both paths evaluate the TrainSV LF spectrum in double precision and normalize
+its magnitude at harmonic two. Tension uses the same spectrum with gain anchored
+at the fundamental. FFT and overlap differences remain; matching-model parity has not
 been established. The reference path intentionally removes the preview
 smoothing so each strategy can be assessed independently.
 GRU arithmetic and reference-level numerical parity remain unverified.
