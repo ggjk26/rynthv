@@ -47,9 +47,11 @@ impl Frontend<'_> {
             noise_ids.push(noise_id);
         }
         let mut normalized = Sequence::zeros(phones.len(), self.width)?;
-        self.linguistic
-            .normalize(&raw.values, &mut normalized.values, true)
-            .map_err(error)?;
+        if self.contract == Contract::Native && !crate::synthesis::execution::reference_dsp() {
+            self.linguistic.normalize_minmax(&raw.values, &mut normalized.values).map_err(error)?;
+        } else {
+            self.linguistic.normalize(&raw.values, &mut normalized.values, true).map_err(error)?;
+        }
         if self.contract == Contract::Native {
             // Hash the first positive argmax among the normalized unified
             // categories, excluding the duration channel.
