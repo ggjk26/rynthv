@@ -176,12 +176,17 @@ impl RelativeAttention {
             && !crate::synthesis::execution::reference_dsp())
             .map(|p| vec![None; p.entries]);
         let mut device_keys = DeviceKeys::eligible(key, heads, key_channels, query_frames);
+        // AV can share the existing bounded QK score storage after softmax.
+        // If value preparation is too large, retain CPU AV with GPU QK.
+        let mut device_values = if device_keys.is_some() {
+            DeviceValues::eligible(value, heads, value_channels, query_frames)
+        } else { None };
         let mut first = 0;
         while first < query_frames {
             check()?;
             let count = device_keys.as_ref().map_or(query_frames - first, |keys|
                 keys.block_frames().min(query_frames - first));
-            let block_scores = if let Some(keys) = &device_keys {
+            let mut block_scores = if let Some(keys) = &device_keys {
                 let result = keys.score_block(query, first, count, device::run_transient);
                 check()?;
                 match result {
@@ -190,6 +195,7 @@ impl RelativeAttention {
                         // Recompute every output row using CPU scores rather
                         // than publish a mixture after a rejected GPU block.
                         device_keys = None;
+                        device_values = None;
                         output.fill(0.0);
                         first = 0;
                         continue;
@@ -239,6 +245,14 @@ impl RelativeAttention {
                 }
                 super::softmax::execute(&mut scores)
                     .map_err(|error| AttentionError::Softmax(error.to_string()))?;
+                if device_values.is_some() {
+                    // Overwrite only this completed score row; no other
+                    // query or head uses it before AV.
+                    let offset = (query_index-first)*key_frames;
+                    block_scores.as_mut().expect("device values require score block")[head]
+                        [offset..offset+key_frames].copy_from_slice(&scores);
+                    continue;
+                }
                 let output_start = query_index * output_width + head * value_channels;
                 let frame = &mut output[output_start..output_start + value_channels];
                 for (key_index, &probability) in scores.iter().enumerate() {
@@ -262,6 +276,41 @@ impl RelativeAttention {
                     }
                 }
             }
+            }
+            if let Some(values) = &device_values {
+                let probabilities = block_scores.as_ref().expect("device probability block");
+                let context = values.context_block(probabilities, count, device::run_transient);
+                check()?;
+                if let Some(context) = context {
+                    for local in 0..count {
+                        check()?;
+                        let query_index = first+local;
+                        for head in 0..heads {
+                            let offset = query_index*output_width+head*value_channels;
+                            let target = &mut output[offset..offset+value_channels];
+                            target.copy_from_slice(&context[head][local*value_channels..(local+1)*value_channels]);
+                            if let Some(positions) = &self.positions {
+                                for (key_index, &probability) in probabilities[head]
+                                    [local*key_frames..(local+1)*key_frames].iter().enumerate() {
+                                    if key_index.is_multiple_of(256) { check()?; }
+                                    let distance = query_index as i64 + i64::from(options.position_offset) - key_index as i64;
+                                    let position = positions.index(distance)*value_channels;
+                                    for (channel, dst) in target.iter_mut().enumerate() {
+                                        *dst += probability*positions.value[position+channel];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Reject the entire accelerated attention, including
+                    // earlier blocks, when any AV projection fails.
+                    device_keys = None;
+                    device_values = None;
+                    output.fill(0.0);
+                    first = 0;
+                    continue;
+                }
             }
             first += count;
         }
@@ -346,6 +395,70 @@ impl DeviceKeys {
                 }
             }
             result.push(scores);
+        }
+        Some(result)
+    }
+}
+
+// V is transposed independently per head, so the shared matrix worker
+// evaluates A*V without persisting sequence-dependent activations.
+struct DeviceValues {
+    matrices: Vec<Affine>,
+    channels: usize,
+    frames: usize,
+}
+
+impl DeviceValues {
+    fn eligible(value: &[f32], heads: usize, channels: usize, queries: usize) -> Option<Self> {
+        if value.len() > 4*DeviceKeys::MAX_FLOATS
+            || queries.saturating_mul(value.len()) < 16*DeviceKeys::MAX_FLOATS
+            || heads.checked_mul(channels)?.checked_mul(256)? > DeviceKeys::MAX_FLOATS {
+            return None;
+        }
+        Self::prepare(value, heads, channels)
+    }
+
+    fn prepare(value: &[f32], heads: usize, channels: usize) -> Option<Self> {
+        let width = heads.checked_mul(channels)?;
+        if width == 0 || value.is_empty() || !value.len().is_multiple_of(width) { return None; }
+        let frames = value.len()/width;
+        let mut matrices = Vec::new();
+        matrices.try_reserve_exact(heads).ok()?;
+        for head in 0..heads {
+            let mut weights = Vec::new();
+            weights.try_reserve_exact(frames.checked_mul(channels)?).ok()?;
+            for channel in 0..channels {
+                weights.extend(value.chunks_exact(width).map(|row| row[head*channels+channel]));
+            }
+            matrices.push(Affine::new(DenseMatrix::from_float(channels,frames,weights.into()).ok()?,None).ok()?);
+        }
+        Some(Self { matrices, channels, frames })
+    }
+
+    fn context_block(&self, probabilities: &[Vec<f32>], count: usize,
+        mut run: impl FnMut(&Affine,&[f32],&mut [f32])->bool) -> Option<Vec<Vec<f32>>> {
+        if count == 0 || count > 256 || probabilities.len()!=self.matrices.len()
+            || count.checked_mul(self.channels)?.checked_mul(self.matrices.len())? > DeviceKeys::MAX_FLOATS {
+            return None;
+        }
+        let cancellation = execution::current();
+        let mut result = Vec::with_capacity(self.matrices.len());
+        for (matrix, weights) in self.matrices.iter().zip(probabilities) {
+            if weights.len()!=count.checked_mul(self.frames)?
+                || cancellation.as_ref().is_some_and(execution::Cancellation::is_cancelled) { return None; }
+            let mut context = vec![0.0;count*self.channels];
+            if !run(matrix,weights,&mut context) || context.iter().any(|x| !x.is_finite()) { return None; }
+            for row in [0,count/2,count-1] {
+                let x = &weights[row*self.frames..(row+1)*self.frames];
+                // Compare against sequential A*V accumulation, not the
+                // generic affine reduction order alone.
+                for channel in 0..self.channels {
+                    let expected = dot(x,matrix.matrix().float_row(channel)?);
+                    let actual = context[row*self.channels+channel];
+                    if !expected.is_finite() || (expected-actual).abs()>2e-4+2e-4*expected.abs() { return None; }
+                }
+            }
+            result.push(context);
         }
         Some(result)
     }
@@ -477,5 +590,41 @@ mod device_score_tests {
         assert!(prepared.score_block(&q,0,4,|_,_,_| false).is_none());
         assert!(prepared.score_block(&q,0,4,|_,_,y| { y.fill(42.0); true }).is_none());
         assert!(prepared.score_block(&q,queries,1,|_,_,_| true).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod device_value_tests {
+    use super::*;
+
+    #[test]
+    fn av_projection_matches_headwise_reference_and_rejects_failed_blocks() {
+        let (heads,channels,keys,queries) = (3,7,19,11);
+        let v: Vec<_> = (0..keys*heads*channels).map(|i| (i as f32*0.19).cos()).collect();
+        let prepared = DeviceValues::prepare(&v,heads,channels).unwrap();
+        for count in [1,4,queries] {
+            let weights: Vec<Vec<f32>> = (0..heads).map(|head| {
+                let mut weights: Vec<_> = (0..count*keys).map(|i| ((i+head*13) as f32*0.17).sin()).collect();
+                for row in weights.chunks_exact_mut(keys) {
+                    super::super::softmax::execute(row).unwrap();
+                }
+                weights
+            }).collect();
+            let result = prepared.context_block(&weights,count,|op,x,y| op.execute_batch(x,y,count).is_ok()).unwrap();
+            for head in 0..heads {
+                for row in 0..count {
+                    for channel in 0..channels {
+                        let expected = (0..keys).fold(0.0,|sum,k| sum+weights[head][row*keys+k]*v[(k*heads+head)*channels+channel]);
+                        assert!((result[head][row*channels+channel]-expected).abs()<1e-5);
+                    }
+                }
+            }
+            assert!(prepared.context_block(&weights,count,|_,_,_| false).is_none());
+            assert!(prepared.context_block(&weights,count,|_,_,y| {y.fill(42.0);true}).is_none());
+            let mut invalid = weights.clone();
+            invalid[1].pop();
+            assert!(prepared.context_block(&invalid,count,|op,x,y| op.execute_batch(x,y,count).is_ok()).is_none());
+        }
     }
 }
