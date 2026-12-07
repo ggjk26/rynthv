@@ -115,11 +115,8 @@ fn run() -> Result<(), String> {
     } else if let Some(vocoder_args) = &args.vocoder {
         let voice = preparation.as_ref().expect("RenderVocoder prepares a voice");
         let render = || {
-            if let Some(reference) = vocoder_args.reference_dsp {
-                rynthv::synthesis::execution::with_reference_dsp(reference, || render_vocoder(vocoder_args, voice))
-            } else {
-                render_vocoder(vocoder_args, voice)
-            }
+            let reference = vocoder_args.reference_dsp.unwrap_or(vocoder_args.native_fixedpoint);
+            rynthv::synthesis::execution::with_reference_dsp(reference, || render_vocoder(vocoder_args, voice))
         };
         Some(if vocoder_args.native_fixedpoint {
             rynthv::synthesis::execution::with_native_fixedpoint(render)?
