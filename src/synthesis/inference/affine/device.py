@@ -104,6 +104,88 @@ def run():
             view = view[count:]
         return torch.frombuffer(raw, dtype=torch.float32).reshape(rows, cols)
 
+    def send_tensor(result):
+        result = result.cpu().contiguous()
+        raw = (ctypes.c_ubyte * (result.numel() * result.element_size())).from_address(result.data_ptr())
+        sink.write(b"\x00")
+        sink.write(memoryview(raw).cast("B"))
+        sink.flush()
+
+    # Extended operations use a reserved header ID, a fixed metadata block
+    # and a bounded FP32 payload. Results stay on-device between operations
+    # in the same request. Unsupported device operators leave the worker alive.
+    def special(opcode, length, expected):
+        metadata = struct.unpack("<8Q", source.read(64))
+        if not 0 < length <= 8 * 1024 * 1024 or not 0 < expected <= 4 * 1024 * 1024:
+            raise ValueError("Invalid device operation size")
+        payload = tensor(1, length).reshape(-1)
+        try:
+            if opcode == 1:  # batched unnormalized complex FFT/IFFT
+                count, frames, inverse = metadata[:3]
+                if count < 2 or count & (count-1) or inverse > 1 or length != frames*count*2 or expected != length:
+                    raise ValueError("Invalid FFT shape")
+                if not cuda:
+                    raise NotImplementedError("Complex FFT is CUDA-only")
+                x = torch.view_as_complex(payload.reshape(frames,count,2).to(device))
+                y = torch.fft.ifft(x, norm="forward") if inverse else torch.fft.fft(x)
+                result = torch.view_as_real(y).reshape(-1)
+            elif opcode == 2:  # Bluestein, precomputed CPU chirps
+                count, width, frames = metadata[:3]
+                if count < 2 or count & (count-1) or not 0 < width <= count//2 or length != frames*width*4 or expected != frames*width:
+                    raise ValueError("Invalid chirp shape")
+                if not cuda:
+                    raise NotImplementedError("Complex chirp convolution is CUDA-only")
+                x = payload.reshape(frames,2,width,2).to(device)
+                coeff = torch.view_as_complex(x[:,0].contiguous())
+                chirp = torch.view_as_complex(x[:,1].contiguous())
+                a = torch.zeros((frames,count),dtype=torch.complex64,device=device)
+                b = torch.zeros_like(a)
+                a[:,:width] = coeff * chirp.conj()
+                b[:,:width] = chirp
+                if width > 1:
+                    b[:,count-width+1:] = chirp[:,1:].flip([1])
+                y = torch.fft.ifft(torch.fft.fft(a)*torch.fft.fft(b))
+                result = (y[:,:width]*chirp.conj()).real.reshape(-1)
+            elif opcode == 3:  # fused plain attention (CPU provides additive/mask semantics)
+                heads, queries, keys, kc, vc = metadata[:5]
+                sizes = [heads*queries*kc,heads*keys*kc,heads*keys*vc,heads*queries*keys]
+                if min(heads,queries,keys,kc,vc) == 0 or sum(sizes)+1 != length or expected != heads*queries*vc:
+                    raise ValueError("Invalid attention shape")
+                q,k,v,adjust,scale = payload.split(sizes+[1])
+                q=q.reshape(heads,queries,kc).to(device)
+                k=k.reshape(heads,keys,kc).to(device)
+                v=v.reshape(heads,keys,vc).to(device)
+                adjust=adjust.reshape(heads,queries,keys).to(device)
+                scores=(q @ k.transpose(-1,-2))*float(scale.item())
+                # NaN is a host-provided sentinel for a masked score, not
+                # an activation. Replace rather than add the finite mask.
+                scores=torch.where(torch.isnan(adjust),torch.full_like(scores,-1e10),scores+adjust)
+                maximum=scores.amax(dim=-1,keepdim=True)
+                normalizer=maximum+(scores-maximum).exp().sum(dim=-1,keepdim=True).log()
+                result=((scores-normalizer).exp() @ v).reshape(-1)
+            elif opcode == 4:  # full reset-after GRU, chronological input
+                frames, inputs, hidden = metadata[:3]
+                sizes=[frames*inputs,hidden,3*hidden*inputs,3*hidden*hidden,3*hidden,3*hidden]
+                if min(frames,inputs,hidden)==0 or sum(sizes)!=length or expected!=frames*hidden:
+                    raise ValueError("Invalid GRU shape")
+                x,h,wih,whh,bih,bhh=payload.split(sizes)
+                # Use the native framework sequence operator, with merged
+                # reset/update biases and independent candidate biases.
+                # _VF.gru accepts the same r,z,n layout as nn.GRU.
+                x=x.reshape(frames,1,inputs).to(device)
+                h=h.reshape(1,1,hidden).to(device)
+                weights=[wih.reshape(3*hidden,inputs).to(device),whh.reshape(3*hidden,hidden).to(device),bih.to(device),bhh.to(device)]
+                y,_=torch._VF.gru(x,h,weights,True,1,0.0,False,False,False)
+                result=y.reshape(-1)
+            else:
+                raise NotImplementedError("Unknown device operation")
+            if result.numel()!=expected:
+                raise RuntimeError("Device operation result shape mismatch")
+            send_tensor(result)
+        except (RuntimeError, NotImplementedError, AttributeError, TypeError, ValueError) as error:
+            # No partial tensor has been published for compute failures.
+            message(3, error)
+
     cache = OrderedDict()
     used = 0
     cuda = sys.argv[1] == "cuda"
@@ -134,6 +216,9 @@ def run():
         del probe
         while header := source.read(32):
             key, rows, cols, frames = struct.unpack("<4Q", header)
+            if key == (1 << 64)-1:
+                special(rows, cols, frames)
+                continue
             if min(rows, cols, frames) == 0:
                 raise ValueError("Empty affine tensor")
             # Refresh pressure before the hit/miss handshake; never announce
@@ -162,12 +247,8 @@ def run():
                 if key != 0 and size <= limit:
                     cache[key] = weight
                     used += size
-            result = (inputs.to(device) @ weight.T).cpu().contiguous()
-            sink.write(b"\x00")
-            # The CPU tensor owns this contiguous buffer through the write.
-            raw = (ctypes.c_ubyte * (result.numel() * result.element_size())).from_address(result.data_ptr())
-            sink.write(memoryview(raw).cast("B"))
-            sink.flush()
+            result = inputs.to(device) @ weight.T
+            send_tensor(result)
             del weight, weights, inputs, result
 
 
