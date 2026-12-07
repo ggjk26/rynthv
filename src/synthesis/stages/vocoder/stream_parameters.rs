@@ -10,6 +10,7 @@ use crate::synthesis::{
 use super::{
     condition::CHANNELS,
     excitation::ExcitationFrame,
+    gain_filter::GainFilter,
     metadata,
     output::FrameMetadata,
     source,
@@ -48,6 +49,7 @@ impl<'a> ParameterStream<'a> {
             ));
         }
         let positional = stage.positional.as_ref().map(|model| model.new_state());
+        let harmonic_channels = GainFilter::factors(stage.tree, stage.modules.coefficients)?.len() * 2;
         let runtime = ModelRuntime::new(stage.tree);
         Ok(Self {
             stage,
@@ -61,7 +63,7 @@ impl<'a> ParameterStream<'a> {
             logits: FrameQueue::new(1),
             normalized: FrameQueue::new(CHANNELS),
             spectra: std::array::from_fn(|_| FrameQueue::new(512)),
-            harmonic: FrameQueue::new(10),
+            harmonic: FrameQueue::new(harmonic_channels),
             excitation: VecDeque::new(),
             metadata: VecDeque::new(),
             voice_controls: VecDeque::new(),
@@ -95,10 +97,10 @@ impl<'a> ParameterStream<'a> {
                 "Vocoder voice controls do not align with acoustic frames",
             ));
         }
-        for frame in 0..physical.frames {
-            let voice = voice_controls.map_or_else(VoiceControl::default, |values| values[frame]);
-            voice.validate()?;
-            self.voice_controls.push_back(voice);
+        if let Some(controls) = voice_controls {
+            for voice in controls {
+                voice.validate()?;
+            }
         }
         let input_frames = self
             .input_frames
@@ -109,6 +111,11 @@ impl<'a> ParameterStream<'a> {
         if physical.frames == 0 && (!final_batch || self.input_frames == 0) {
             self.finished = final_batch;
             return self.take_ready(final_batch);
+        }
+        if let Some(controls) = voice_controls {
+            self.voice_controls.extend(controls.iter().copied());
+        } else {
+            self.voice_controls.extend(std::iter::repeat_n(VoiceControl::default(), physical.frames));
         }
         self.metadata.extend(metadata);
         self.physical.push(physical.clone())?;
