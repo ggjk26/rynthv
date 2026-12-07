@@ -103,7 +103,8 @@ impl ExplicitScore {
             sources[index].language =
                 lexicon.note_language(source.note, inherited, dictionary, joined)?;
         }
-        let word_parts = split_english_words(&sources, lexicon, dictionary);
+        let mut word_parts = split_english_words(&sources, lexicon, dictionary);
+        contextual_mandarin_words(&sources,lexicon,dictionary,&mut word_parts);
         let visible_begin_seconds = seconds_at(&input.tempo, input.visible_begin)?;
         let visible_end_seconds = input
             .visible_end
@@ -333,6 +334,41 @@ impl SourceNote<'_> {
     }
 }
 
+/// Resolve genuine Mandarin words spread across successive single-Han
+/// notes. Respect explicit/frozen phonemes, language changes, rests and
+/// project dictionary entries. No syllable is moved across a note boundary.
+fn contextual_mandarin_words(sources:&[SourceNote<'_>],lexicon:&LyricFrontend,
+    dictionary:Option<&PronunciationDictionary>,parts:&mut [Option<Vec<String>>]){
+    let eligible=|source:&SourceNote<'_>|{
+        let lyric=source.note.lyrics.trim();
+        source.language==Language::Mandarin
+            && source.note.phonemes.trim().is_empty()
+            && !dictionary.is_some_and(|d|d.language==Language::Mandarin&&d.entries.contains_key(lyric))
+            && lyric.chars().count()==1
+            && lyric.chars().all(|ch|matches!(ch as u32,0x3400..=0x4dbf|0x4e00..=0x9fff|0xf900..=0xfaff|0x20000..=0x323af))
+    };
+    let mut start=0;
+    while start<sources.len(){
+        if !eligible(&sources[start]){start+=1;continue;}
+        let mut end=start+1;
+        while end<sources.len() && end-start<8 && sources[end-1].end==sources[end].begin && eligible(&sources[end]){
+            end+=1;
+        }
+        let mut matched=false;
+        for last in (start+2..=end).rev(){
+            let word:String=sources[start..last].iter().map(|s|s.note.lyrics.trim()).collect();
+            if let Some(rows)=lexicon.mandarin_word_reading(&word)
+                && rows.len()==last-start{
+                for (slot,phones) in parts[start..last].iter_mut().zip(rows){*slot=Some(phones);}
+                start=last;
+                matched=true;
+                break;
+            }
+        }
+        if !matched{start+=1;}
+    }
+}
+
 fn split_english_words(
     sources: &[SourceNote<'_>],
     lexicon: &LyricFrontend,
@@ -487,6 +523,30 @@ fn seconds_at(mapping: &TempoMapping, position: GlobalBlick) -> Result<f64> {
 mod sustain_tests {
     use super::*;
     use crate::{model::{Note, Project}, synthesis::plan::Planner};
+
+    #[test]
+    fn mandarin_word_context_respects_gaps_and_manual_labels(){
+        let frontend=LyricFrontend::new(None,"mandarin",&["mandarin".into()]).unwrap();
+        let mut project=Project::default();
+        for (beat,lyric,phones) in [(0,"银",""),(1,"行",""),(3,"银",""),(5,"行",""),(6,"音",""),(7,"乐","manual")]{
+            let mut note=Note::new(beat*QUARTER,QUARTER,60);
+            note.lyrics=lyric.into();
+            note.phonemes=phones.into();
+            project.tracks[0].main_group.notes.push(note);
+        }
+        let mut planner=Planner::default();
+        let plan=planner.update(&project,1, |_|None);
+        let input=&plan.requests.values().next().unwrap().input;
+        let notes=&input.notes;
+        let sources:Vec<_>=notes.iter().map(|note|SourceNote{
+            begin:note.onset.0,end:note.onset.0+note.duration,note,language:Language::Mandarin,
+        }).collect();
+        let mut parts=vec![None;sources.len()];
+        contextual_mandarin_words(&sources,&frontend,None,&mut parts);
+        assert_eq!(parts[0],frontend.resolve(Language::Mandarin,"yin").unwrap().into_iter().next());
+        assert_eq!(parts[1],frontend.resolve(Language::Mandarin,"hang").unwrap().into_iter().next());
+        assert!(parts[2..].iter().all(Option::is_none));
+    }
 
     #[test]
     fn mandarin_hanzi_native_mapping_and_explicit_override(){
