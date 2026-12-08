@@ -20,7 +20,15 @@ pub(super) fn validate_owner(input: &OwnerInput, family: VoiceFamily) -> Result<
     for (name, curve) in input.automation.iter().chain(&input.track_automation) {
         let parameter = Parameter::from_key(name)
             .ok_or_else(|| VoiceError::new(format!("Unsupported automation {name}")))?;
-        validate_automation(curve, parameter.range(), name)?;
+        // Imported pitch deviations can exceed the editor's +/-12 semitone
+        // lane. Validate their structure/finite values, then bound sampled
+        // offsets in the render path instead of rejecting the whole group.
+        let range = if parameter == Parameter::Pitch {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            parameter.range()
+        };
+        validate_automation(curve, range, name)?;
     }
     for (name, curve) in &input.vocal_modes {
         validate_automation(curve, (-150.0, 150.0), name)?;
@@ -568,5 +576,45 @@ mod legacy_take_tests {
         let mut note = Note::new(0, QUARTER, 60);
         note.extra.insert("unknownSynthesisOption".into(), json!(true));
         assert!(validate_note(&NoteInput::from(&note), VoiceFamily::Sv1).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod pitch_automation_compat_tests {
+    use super::*;
+    use crate::{model::{Note, Project, QUARTER}, synthesis::plan::Planner};
+
+    #[test]
+    fn wide_pitch_delta_is_preserved_and_sampled_for_all_voice_families() {
+        for cents in [-2400.0, 1800.0, 2400.0, 20000.0] {
+            let mut project = Project::default();
+            let group = &mut project.tracks[0].main_group;
+            group.notes.push(Note::new(0, QUARTER, 60));
+            group.parameters.insert(Parameter::Pitch.key().into(), Automation {
+                points: vec![(0, cents), (QUARTER, cents)],
+                ..Automation::default()
+            });
+            let mut planner = Planner::default();
+            let plan = planner.update(&project, 1, |_| None);
+            let input = &plan.requests.values().next().unwrap().input;
+            for family in [VoiceFamily::Sv1, VoiceFamily::Sv2Compatible, VoiceFamily::Sv2] {
+                validate_owner(input, family).unwrap();
+            }
+            let prepared = super::super::PreparedAutomations::new(input).unwrap().unwrap();
+            let sampled = prepared.sample_parameter(Parameter::Pitch, 0.0, 0.005, 3).unwrap();
+            assert_eq!(sampled, vec![cents.clamp(-12700.0, 12700.0) as f32; 3]);
+            assert_eq!(project.tracks[0].main_group.parameters[Parameter::Pitch.key()].points[0].1, cents);
+        }
+    }
+
+    #[test]
+    fn pitch_automation_still_rejects_nonfinite_values_and_invalid_times() {
+        for points in [vec![(0, f64::NAN)], vec![(0, 1800.0), (0, 2400.0)]] {
+            let curve = Automation { points, ..Automation::default() };
+            assert!(validate_automation(&curve, (f64::NEG_INFINITY, f64::INFINITY), Parameter::Pitch.key()).is_err());
+        }
+        let curve = Automation { points: vec![(0, 3.0)], ..Automation::default() };
+        assert!(validate_automation(&curve, Parameter::Tension.range(), Parameter::Tension.key()).is_err());
     }
 }
