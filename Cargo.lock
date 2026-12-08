@@ -3053,6 +3053,7 @@ name = "rynthv"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "android-activity",
  "blowfish",
  "cbc",
  "cpal",

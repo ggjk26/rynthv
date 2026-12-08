@@ -75,7 +75,15 @@ fn config_root() -> Result<PathBuf, String> {
         .ok_or_else(|| "XDG_CONFIG_HOME 和 HOME 未设置为绝对路径，无法定位用户配置目录。".into())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "android")]
+pub(crate) static ANDROID_FILES: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn config_root() -> Result<PathBuf, String> {
+    ANDROID_FILES.get().cloned().ok_or_else(|| "Android files directory is unavailable".into())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 fn config_root() -> Result<PathBuf, String> {
     Err("当前平台尚未支持用户配置目录。".into())
 }
