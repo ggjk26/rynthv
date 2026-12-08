@@ -1237,7 +1237,7 @@ def read_mono_16k(audio):
         raise ValueError("Invalid vocal audio duration or samples")
     return mono
 
-def rmvpe_pitch(path, audio, output, device, threshold, mixed="0", labels_path="", cache_path=""):
+def rmvpe_pitch(path, audio, output, device, threshold, mixed="0", labels_path="", cache_path="", synthetic="0"):
     import numpy as np
     import soundfile as sf
     import onnxruntime as ort
@@ -1256,6 +1256,7 @@ def rmvpe_pitch(path, audio, output, device, threshold, mixed="0", labels_path="
         raise RuntimeError("ONNX Runtime fell back to " + actual + "; requested " + expected)
     # Bounded chunks with 1 s of context. Cache only four candidates/frame.
     mixed = mixed == "1"
+    synthetic = synthetic == "1"
     threshold = float(threshold)
     mono=read_mono_16k(audio)
     count = (len(mono) + 159) // 160
@@ -1284,8 +1285,10 @@ def rmvpe_pitch(path, audio, output, device, threshold, mixed="0", labels_path="
         frequencies=np.asarray(f)[rows]
         confidences=np.asarray(c)[rows]
         eligible=(energy[ix]>=floor)&np.isfinite(confidences)&(confidences>=threshold)&np.isfinite(frequencies)&(frequencies>=40)&(frequencies<=2000)
-        if mixed:
+        if mixed or synthetic:
             h,r=pitch_lattice(frequencies,confidences,np.asarray(activation)[rows],eligible,threshold)
+            if synthetic and not mixed:
+                restrict_synthetic_octaves(h,r)
             lattice[ix]=h
             salience[ix]=r
         else:
@@ -1296,9 +1299,9 @@ def rmvpe_pitch(path, audio, output, device, threshold, mixed="0", labels_path="
         # Save pre-lyric-filter evidence once. The ASR slicer reads the
         # voiced mask, then finalization can protect newly aligned lyrics.
         np.savez(cache_path,hz=lattice,relative=salience,confidence=confidence_grid,
-                 energy=energy,onsets=onsets,mixed=np.asarray(mixed),threshold=np.asarray(threshold))
+                 energy=energy,onsets=onsets,mixed=np.asarray(mixed),threshold=np.asarray(threshold),synthetic=np.asarray(synthetic))
     else:
-        finish_rmvpe(mono,lattice,salience,confidence_grid,energy,onsets,mixed,threshold,labels_path,output)
+        finish_rmvpe(mono,lattice,salience,confidence_grid,energy,onsets,mixed,threshold,labels_path,output,synthetic)
     print("RMVPE provider:",actual,"| Frames:",count)
 
 def protect_pitch_tails(rejected, decoded, confidence, onsets, threshold):
@@ -1349,7 +1352,19 @@ def prune_weak_octaves(hz, relative, onsets):
         hz[i]=0;relative[i]=0
         hz[i,:len(values)]=values;relative[i,:len(scores)]=scores
 
-def finish_rmvpe(mono,lattice,salience,confidence,energy,onsets,mixed,threshold,labels_path,output):
+def restrict_synthetic_octaves(hz, relative):
+    """Preserve the measured primary and only observed octave alternatives.
+    Avoid pulling fast clean synthetic vocals towards unrelated pitches."""
+    import numpy as np
+    for i in np.flatnonzero(hz[:,1]>0):
+        d=np.abs(12*np.log2(np.maximum(hz[i],1)/hz[i,0]))
+        keep=(hz[i]>0)&(np.abs(d-12)<=.65)
+        keep[0]=True
+        f=hz[i,keep].copy();r=relative[i,keep].copy()
+        hz[i]=0;relative[i]=0
+        hz[i,:len(f)]=f;relative[i,:len(r)]=r
+
+def finish_rmvpe(mono,lattice,salience,confidence,energy,onsets,mixed,threshold,labels_path,output,synthetic=False):
     import numpy as np
     count=len(energy)
     if mixed:
@@ -1365,6 +1380,13 @@ def finish_rmvpe(mono,lattice,salience,confidence,energy,onsets,mixed,threshold,
         harmonic=harmonic_support(mono,lattice)
         decoded=decode_pitch_lattice(lattice,salience,onsets,harmonic)
         print("Global pitch lattice:",count,"frames; weak decay candidates:",int(decay.sum()))
+    elif synthetic:
+        # Clean synthetic vocals do not need mixed-stem weak-tail rejection.
+        # Only neural-supported octave candidates can replace primary F0.
+        prune_weak_octaves(lattice,salience,onsets)
+        harmonic=harmonic_support(mono,lattice)
+        decoded=decode_pitch_lattice(lattice,salience,onsets,harmonic)
+        print("Synthetic vocal octave lattice:",count,"frames")
     else:
         decoded=np.where(lattice[:,0]>0,lattice[:,0],np.nan)
     frames=[float(v) if np.isfinite(v) else None for v in decoded]
@@ -1378,7 +1400,8 @@ def finalize_rmvpe(audio,cache_path,output,labels_path=""):
         if c["hz"].shape!=(n,4) or c["relative"].shape!=(n,4) or any(c[k].shape!=(n,) for k in ("confidence","energy","onsets")):
             raise ValueError("Cached RMVPE evidence differs from audio timeline")
         finish_rmvpe(mono,c["hz"],c["relative"],c["confidence"],c["energy"],c["onsets"],
-                     bool(c["mixed"].item()),float(c["threshold"].item()),labels_path,output)
+                     bool(c["mixed"].item()),float(c["threshold"].item()),labels_path,output,
+                     bool(c["synthetic"].item()) if "synthetic" in c else False)
 
 def probe_extra():
     import importlib.metadata as md
