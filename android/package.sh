@@ -22,10 +22,14 @@ cd "$stage"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$platform:$bt/core-lambda-stubs.jar" -d classes "$base"/java/*.java
 (cd classes && zip -qr "$stage/classes.jar" .)
 "$bt/d8" --min-api 28 --lib "$platform" --output dex classes.jar
-"$bt/aapt2" link "${starter_args[@]}" -I "$platform" --manifest "$base/AndroidManifest.xml" -o unsigned.apk
+mkdir -p res/drawable-nodpi res/values
+cp "$base/../assets/branding/app-icon.png" res/drawable-nodpi/app_icon.png
+cp "$base/strings.xml" res/values/strings.xml
+"$bt/aapt2" compile --dir res -o resources.zip
+"$bt/aapt2" link "${starter_args[@]}" -I "$platform" --manifest "$base/AndroidManifest.xml" -o unsigned.apk resources.zip
 cp dex/classes.dex .
 cp "$so" lib/arm64-v8a/librynthv.so
-zip -q unsigned.apk classes.dex lib/arm64-v8a/librynthv.so
+zip -q -0 unsigned.apk classes.dex lib/arm64-v8a/librynthv.so
 "$bt/zipalign" -f -P 16 4 unsigned.apk aligned.apk
 keystore=${ANDROID_DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}
 if [[ ! -f "$keystore" ]]; then
@@ -35,3 +39,8 @@ if [[ ! -f "$keystore" ]]; then
 fi
 "$bt/apksigner" sign --ks "$keystore" --ks-key-alias androiddebugkey --ks-pass pass:android --out "$apk" aligned.apk
 "$bt/apksigner" verify --verbose "$apk"
+"$bt/zipalign" -c -P 16 4 "$apk"
+unzip -tqq "$apk"
+"$bt/aapt" dump badging "$apk" > package-info.txt
+grep -Fq "application-label:'RynthV'" package-info.txt
+grep -Fq "native-code: 'arm64-v8a'" package-info.txt
