@@ -319,6 +319,26 @@ mod tests{
         assert!(notes.iter().filter(|n|TimeAxis::default().seconds_at(n.onset)>3.8).count()>12);
     }
     #[test]
+    fn speech_like_voicing_uses_local_short_threshold_without_filling_rests(){
+        // Smooth but strongly inflected measured pitch, with dense labels.
+        // No discrete semitone steps and no synthetic pitch in the rests.
+        let frames:Vec<_>=(0..300).map(|i|if i%20<4{None}else{Some(60.0+(i%20) as f32*0.42)}).collect();
+        let labels:Vec<_>=(0..20).map(|i|Label{start:i as f64*0.15,end:i as f64*0.15+0.12,text:"a".into()}).collect();
+        let boundary=Boundaries::new(frames.len(),&labels,None);
+        let cancel=AtomicBool::new(false);
+        let map=PassageMap::analyze(&frames,&boundary,&cancel).unwrap();
+        assert_eq!(map.at(140),Passage::SpeechLike);
+        assert_eq!(map.target(140,12),5);
+        let time=TimeAxis::default();
+        let notes=segment_with_passages(&frames,12,&time,3.0,&boundary,&map,&cancel).unwrap();
+        assert!(!notes.is_empty());
+        for note in notes{
+            let a=(time.seconds_at(note.onset)*100.0).round() as usize;
+            let b=(time.seconds_at(note.onset+note.duration)*100.0).round() as usize;
+            assert!(frames[a..b].iter().all(Option::is_some));
+        }
+    }
+    #[test]
     fn dense_text_without_acoustic_evidence_does_not_trigger_rapid_mode(){
         let frames=vec![Some(60.0);300];
         let labels:Vec<_>=(0..20).map(|i|Label{start:i as f64*0.12,end:i as f64*0.12+0.1,text:"a".into()}).collect();
