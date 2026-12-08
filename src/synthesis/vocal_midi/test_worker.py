@@ -12,6 +12,15 @@ from slicing import plan_slices, merge_labels
 from lyrics_match import assign_reference,stitch_reference
 
 class WorkerTests(unittest.TestCase):
+    def test_japanese_slice_grouping_preserves_measured_syllables(self):
+        def label(a,b,text):return dict(start=a,end=b,text=text)
+        parts=[(0,160000,0,164000,[label(9.85,10.15,"きみ")]),
+               (160000,320000,156000,320000,[label(.10,.25,"キ"),label(.25,.40,"ミ"),label(.50,.65,"み")])]
+        result=merge_labels(parts,320000)
+        self.assertEqual([x["text"] for x in result],["キ","ミ","み"])
+        self.assertAlmostEqual(result[0]["start"],9.85)
+        self.assertAlmostEqual(result[1]["start"],10.0)
+        self.assertAlmostEqual(result[2]["start"],10.25)
     def test_japanese_reference_recovers_interior_omission(self):
         # Unique surrounding characters restore a missing kana through
         # reference alignment; do not synthesize timestamps in this step.
