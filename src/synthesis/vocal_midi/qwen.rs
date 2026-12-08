@@ -619,11 +619,11 @@ fn resolve_runtime(config:&Config,required:&str,cancel:&AtomicBool)->Result<Conf
             Err(error)=>errors.push(format!("{}: {}",path.display(),error.chars().take(500).collect::<String>())),
         }
     }
-    Err(format!("No compatible Python environment (requirements: {required}). Select a compatible Python 3.10–3.13 executable.\n{}",errors.join("\n")))
+    Err(format!("No compatible Python environment (requirements: {required}). Select Python 3.12 or clear the manual interpreter to enable automatic discovery. Windows Setup provides %LOCALAPPDATA%\\RynthVRuntime\\cuda312\\Scripts\\python.exe.\n{}",errors.join("\n")))
 }
 pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<String,String> {
     let resolved;
-    let config=if config.python.as_os_str().is_empty(){
+    let config={
         let required=match action{
             Action::PrepareEnabled=>return prepare_models(config,false,false,cancel),
             Action::ReleaseResident|Action::TifaProbe|Action::RosvotSource|Action::RosvotWeights|Action::RosvotHelper|Action::RosvotProbe=>None,
@@ -636,7 +636,7 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
             Action::InstallRmvpe=>Some(""),
         };
         if let Some(required)=required{resolved=resolve_runtime(config,required,cancel)?;&resolved}else{config}
-    }else{config};
+    };
     let download = |index: usize, managed:bool| -> Result<String,String> {
         let name = MODELS.get(index).ok_or("Unknown model")?;
         let path=if managed{config.model_root()?.join(name)}else{config.qwen_destination(index)?};
@@ -730,7 +730,7 @@ pub fn prepare_models(config:&Config,external_labels:bool,known_text:bool,cancel
     if !config.environment_ready(external_labels,known_text){return Err("Configure the selected Python environment/language and any manually managed backend first.".into());}
     let resolved;
     let req=requirements(config,external_labels,known_text);
-    let config=if config.python.as_os_str().is_empty()&&!req.is_empty(){
+    let config=if !req.is_empty(){
         resolved=resolve_runtime(config,&req,cancel)?;&resolved
     }else{config};
     let mut messages=Vec::new();
