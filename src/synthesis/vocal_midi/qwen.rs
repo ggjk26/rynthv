@@ -206,7 +206,7 @@ impl Config {
         if nonempty_file(&target){return Ok(target);}
         let roots=self.roots();
         for root in &roots{
-            for p in [root.join("rmvpe").join("rmvpe.onnx"),root.join("RMVPE").join("rmvpe.onnx"),root.join("rmvpe.onnx")]{
+            for p in [root.join("RMVPE").join("rmvpe.onnx"),root.join("rmvpe").join("rmvpe.onnx"),root.join("rmvpe.onnx")]{
                 if nonempty_file(&p){return Ok(p);}
             }
         }
