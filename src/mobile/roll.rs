@@ -1,7 +1,13 @@
 use crate::{editor::Editor, model::QUARTER};
 use eframe::egui::*;
 
+use super::gesture::{Drag, ROW, Tool};
+
 pub(super) struct Roll {
+    tool: Tool,
+    divisions: i64,
+    drag: Option<Drag>,
+    follow: bool,
     seek: bool,
     beat: f32,
     top_pitch: i32,
@@ -12,6 +18,10 @@ impl Default for Roll {
     fn default() -> Self {
         Self {
             seek: false,
+            tool: Tool::Move,
+            divisions: 4,
+            drag: None,
+            follow: false,
             beat: 0.,
             top_pitch: 72,
             beat_width: 84.,
@@ -20,6 +30,33 @@ impl Default for Roll {
     }
 }
 impl Roll {
+    pub(super) fn rewind(&mut self) {
+        self.beat = 0.;
+        self.seek = true;
+    }
+    pub(super) fn tools(&mut self, ui: &mut Ui) {
+        ui.menu_button(self.tool.label(), |ui| {
+            for tool in [Tool::Move, Tool::Resize, Tool::Pan] {
+                if ui
+                    .selectable_value(&mut self.tool, tool, tool.label())
+                    .clicked()
+                {
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button(format!("网格 1/{} 拍", self.divisions), |ui| {
+            for div in [1, 2, 3, 4, 8] {
+                if ui
+                    .selectable_value(&mut self.divisions, div, format!("1/{div} 拍"))
+                    .clicked()
+                {
+                    ui.close();
+                }
+            }
+        });
+        ui.toggle_value(&mut self.follow, "跟随");
+    }
     pub(super) fn take_seek(&mut self) -> bool {
         std::mem::take(&mut self.seek)
     }
@@ -32,19 +69,69 @@ impl Roll {
         }
     }
     pub(super) fn show(&mut self, ui: &mut Ui, editor: &mut Editor) -> bool {
+        if self.follow && editor.transport.playing && self.drag.is_none() {
+            let now = editor.transport.position as f32 / QUARTER as f32;
+            let span = ui.available_width() / self.beat_width;
+            if now < self.beat || now > self.beat + span * 0.9 {
+                self.beat = (now - span * 0.1).max(0.);
+            }
+        }
+        if super::ruler::show(ui, editor, self.beat, self.beat_width) {
+            self.seek = true;
+        }
         let (rect, response) = ui.allocate_exact_size(
             ui.available_size().max(vec2(1., 1.)),
             Sense::click_and_drag(),
         );
-        let row = 27.;
+        let row = ROW;
         let touch = ui.input(|i| i.multi_touch());
+        if touch.is_some() || !ui.input(|i| i.focused) {
+            self.drag = None;
+        }
+        let origin = ui.input(|i| i.pointer.press_origin());
+        let mut changed = false;
+        if response.drag_started()
+            && self.tool != Tool::Pan
+            && touch.is_none()
+            && let Some(pt) = origin
+        {
+            let tick = ((self.beat + (pt.x - rect.left()) / self.beat_width) as f64
+                * QUARTER as f64) as i64;
+            let pitch = self.top_pitch - ((pt.y - rect.top()) / row).floor() as i32;
+            let target = editor
+                .current_track()
+                .visible_references()
+                .rev()
+                .find_map(|r| {
+                    let g = editor.project.group(&r.group_id)?;
+                    let n = g.notes.iter().rev().find(|n| {
+                        n.pitch + r.pitch_offset == pitch
+                            && r.note_range(n).is_some_and(|(s, e)| s <= tick && tick < e)
+                    })?;
+                    Some(Drag::new(r, n, pt, self.tool))
+                });
+            if let Some(d) = target {
+                editor.select_reference(editor.track, d.reference);
+                editor.selected.clear();
+                editor.selected.insert(d.note);
+                self.drag = Some(d);
+                changed = true;
+            }
+        }
+        if let Some(d) = self.drag.as_mut()
+            && let Some(pt) = response.interact_pointer_pos()
+            && let Some(r) = editor.active_ref()
+            && let Some(n) = editor.notes().iter().find(|n| n.id == d.note)
+        {
+            d.update(r, n, pt, self.beat_width, self.divisions);
+        }
         let pan = if let Some(t) = touch.filter(|t| rect.contains(t.center_pos)) {
             let x = t.center_pos.x - rect.left();
             let anchor = self.beat + x / self.beat_width;
             self.beat_width = (self.beat_width * t.zoom_delta).clamp(32., 240.);
             self.beat = (anchor - x / self.beat_width).max(0.);
             t.translation_delta
-        } else if response.dragged() {
+        } else if response.dragged() && self.drag.is_none() {
             response.drag_delta()
         } else {
             Vec2::ZERO
@@ -58,8 +145,15 @@ impl Roll {
         p.rect_filled(rect, 0, Color32::from_rgb(24, 28, 35));
         for i in 0..=(rect.height() / row).ceil() as i32 {
             let y = rect.top() + i as f32 * row;
-            p.hline(rect.x_range(), y, Stroke::new(1., Color32::from_gray(53)));
             let pitch = self.top_pitch - i;
+            if matches!(pitch.rem_euclid(12), 1 | 3 | 6 | 8 | 10) {
+                p.rect_filled(
+                    Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), row)),
+                    0,
+                    Color32::from_rgb(18, 22, 29),
+                );
+            }
+            p.hline(rect.x_range(), y, Stroke::new(1., Color32::from_gray(53)));
             if pitch >= 0 && pitch % 12 == 0 {
                 p.text(
                     pos2(rect.left() + 3., y),
@@ -71,13 +165,26 @@ impl Roll {
             }
         }
         let x = |beat: f32| rect.left() + (beat - self.beat) * self.beat_width;
-        for beat in
-            self.beat.floor() as i32..=(self.beat + rect.width() / self.beat_width).ceil() as i32
-        {
+        let div = self.divisions as f32;
+        let right = self.beat + rect.width() / self.beat_width;
+        for step in (self.beat * div).floor() as i64..=(right * div).ceil() as i64 {
+            let major = step % self.divisions == 0;
+            if major || self.beat_width / div >= 8. {
+                p.vline(
+                    x(step as f32 / div),
+                    rect.y_range(),
+                    Stroke::new(1., Color32::from_gray(if major { 60 } else { 40 })),
+                );
+            }
+        }
+        let time = &editor.project.time;
+        let (start, _) = time.bar_at((self.beat as f64 * QUARTER as f64) as i64);
+        let (end, _) = time.bar_at((right as f64 * QUARTER as f64) as i64);
+        for bar in start..=end {
             p.vline(
-                x(beat as f32),
+                x(time.bar_position(bar) as f32 / QUARTER as f32),
                 rect.y_range(),
-                Stroke::new(1., Color32::from_gray(if beat % 4 == 0 { 95 } else { 54 })),
+                Stroke::new(1., Color32::from_gray(100)),
             );
         }
         let pointer = response.interact_pointer_pos();
@@ -87,11 +194,28 @@ impl Roll {
                 continue;
             };
             for n in &group.notes {
-                let Some((s, e)) = reference.note_range(n) else {
+                let preview = self
+                    .drag
+                    .filter(|d| d.note == n.id && d.reference == reference.id);
+                let range = if let Some(d) = preview {
+                    let start = d.onset.saturating_add(reference.blick_offset);
+                    Some((
+                        start.max(reference.blick_absolute_begin),
+                        start
+                            .saturating_add(d.duration)
+                            .min(reference.visible_end()),
+                    ))
+                } else {
+                    reference.note_range(n)
+                };
+                let Some((s, e)) = range else {
                     continue;
                 };
-                let y =
-                    rect.top() + (self.top_pitch - n.pitch - reference.pitch_offset) as f32 * row;
+                let y = rect.top()
+                    + (self.top_pitch
+                        - preview.map_or(n.pitch, |d| d.pitch)
+                        - reference.pitch_offset) as f32
+                        * row;
                 let r = Rect::from_min_max(
                     pos2(x(s as f32 / QUARTER as f32), y),
                     pos2(x(e as f32 / QUARTER as f32), y + row - 1.),
@@ -136,11 +260,12 @@ impl Roll {
                 editor.selected.clear();
                 editor.selected.insert(note);
             } else if response.double_clicked() {
-                let beat = (self.beat + (pt.x - rect.left()) / self.beat_width) * 4.;
+                let beat =
+                    (self.beat + (pt.x - rect.left()) / self.beat_width) * self.divisions as f32;
                 let pitch = self.top_pitch - ((pt.y - rect.top()) / row) as i32;
                 if (0..=127).contains(&pitch) {
                     editor.begin("添加音符");
-                    let onset = beat.floor() as i64 * (QUARTER / 4);
+                    let onset = beat.floor() as i64 * (QUARTER / self.divisions);
                     if editor.group_at(onset).is_none()
                         && !editor.current_track().is_instrumental()
                         && editor.current_track().visible_references().next().is_some()
@@ -165,6 +290,15 @@ impl Roll {
             }
             return true;
         }
-        false
+        if response.drag_stopped()
+            && let Some(d) = self.drag.take()
+        {
+            d.commit(editor);
+            changed = true;
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.drag = None;
+        }
+        changed
     }
 }

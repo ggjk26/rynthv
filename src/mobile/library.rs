@@ -50,8 +50,7 @@ impl Mobile {
                     }
                 }
                 if let Some(id) = target {
-                    self.editor.select_track(id);
-                    self.update_lyric();
+                    self.switch_track(id);
                 }
                 if ui.button("添加歌声音轨").clicked() {
                     self.editor
