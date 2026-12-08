@@ -488,6 +488,7 @@ impl eframe::App for App {
         ));
         ui::piano::begin_keyboard_frame(self, &ctx);
         self.synthesis.poll();
+        self.vocal_midi.poll_downloads(&mut self.preferences.vocal_midi_qwen);
         self.poll_audio_import();
         self.poll_midi_import();
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
