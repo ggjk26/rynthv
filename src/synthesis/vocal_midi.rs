@@ -177,8 +177,12 @@ fn finish_cached(name:&str,evidence:&calibration::Evidence,options:Options,cance
     } else if options.stabilize {
         stable_segment(&smooth,min_frames,&time,duration)
     } else { segment(&smooth,min_frames,&time,duration) };
+    let recovered=if options.adaptive&&options.min_ms<=60 {
+        adaptive::recover_voiced_labels(&mut notes,&smooth,labels.unwrap_or(&[]),&time,duration,cancel)?
+    }else{0};
     if notes.is_empty() { return Err("No stable pitched notes detected; try a lower confidence or minimum duration".into()); }
     let mut warnings = Vec::new();
+    if recovered>0{warnings.push(format!("{recovered} short voiced lyric intervals recovered as approximate pitch notes; review rap and spoken passages."));}
     if options.adaptive{warnings.push("Adaptive segmentation: minimum duration is a target; evidence-supported notes may be shorter (at least 30 ms). Review rapid passages.".into());}
     let mut syllable_metadata = std::collections::BTreeMap::new();
     if let Some(labels) = labels {
@@ -504,6 +508,22 @@ pub fn export(file: &MidiFile, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn midi_export_retains_tempo_events_inside_notes(){
+        let mut time=TimeAxis::default();
+        let change=time.position_at(0.5);
+        time.tempo.push(crate::model::Tempo{position:change,bpm:150.0,extra:Default::default()});
+        let file=MidiFile{time:time.clone(),warnings:vec![],tracks:vec![MidiTrack{name:"tempo".into(),source_index:0,channel:Some(0),instrument:"Voice".into(),notes:vec![MidiNote{onset:0,duration:time.position_at(1.0),pitch:60,lyrics:Some("a".into())}]}]};
+        let path=std::env::temp_dir().join(format!("rynthv-tempo-{}.mid",uuid::Uuid::new_v4()));
+        export(&file,&path).unwrap();
+        let loaded=crate::midi::load(&path);
+        let _=std::fs::remove_file(&path);
+        let loaded=loaded.unwrap();
+        assert_eq!(loaded.time.tempo.len(),2);
+        assert!((loaded.time.tempo[1].bpm-150.0).abs()<0.01);
+        let note=loaded.tracks.iter().flat_map(|t|&t.notes).next().unwrap();
+        assert!((loaded.time.seconds_at(note.onset+note.duration)-1.0).abs()<0.003);
+    }
     #[test]
     fn octave_repair_preserves_real_leaps() {
         let mut frames=vec![Some(60.0);20];
