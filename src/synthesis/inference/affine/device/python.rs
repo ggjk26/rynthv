@@ -164,14 +164,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn portable_candidates_are_relative_to_installation_and_ordered() {
-        let root = env::temp_dir().join(format!("rynthv-portable-discovery-{}", std::process::id()));
+        let root = env::temp_dir().join(format!("rynthv-portable-discovery-{}", uuid::Uuid::new_v4()));
         for folder in ["cuda312", "directml312", "python312", "python314"] {
             fs::create_dir_all(root.join(folder)).unwrap();
             fs::write(root.join(folder).join(EXECUTABLE), b"test").unwrap();
         }
         let mut paths = Vec::new();
         portable_candidates(&mut paths, &root, "cuda");
-        assert_eq!(paths, ["cuda312", "python312", "python314"].map(|f| root.join(f).join(EXECUTABLE)));
+        assert_eq!(paths, ["cuda312", "python312", "python314"].into_iter().map(|f| root.join(f).join(EXECUTABLE)).collect::<Vec<_>>());
         paths.clear();
         portable_candidates(&mut paths, &root, "directml");
         assert_eq!(paths[0], root.join("directml312").join(EXECUTABLE));
