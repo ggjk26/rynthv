@@ -57,6 +57,13 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Portable Python $version validation failed" }
         & $exe -I -m pip --version
         if ($LASTEXITCODE -ne 0) { throw "Portable pip $version validation failed" }
+        if ($version -eq '3.14') {
+            # Ship the download-only dependencies, not Torch or model weights.
+            & $exe -I -m pip --isolated install --disable-pip-version-check --no-input --only-binary=:all: --index-url https://pypi.org/simple 'huggingface_hub>=0.34,<2'
+            if ($LASTEXITCODE -ne 0) { throw 'Bundled model downloader installation failed' }
+            & $exe -I -c "from huggingface_hub import snapshot_download,hf_hub_download; print('Model downloader ready')"
+            if ($LASTEXITCODE -ne 0) { throw 'Bundled model downloader validation failed' }
+        }
         Remove-Item -LiteralPath $archive -Force
         Remove-Item -LiteralPath $extract -Recurse -Force
     }
