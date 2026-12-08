@@ -909,7 +909,7 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     let output = scratch.0.join("labels.json");
     let f0=scratch.0.join("f0.json");
     let pitch_cache=scratch.0.join("pitch.npz");
-    let slice_mode=match config.slice_mode.as_str(){"smart"=>"smart","energy"=>"energy",_=>"off"};
+    let slice_mode=match config.slice_mode.as_str(){"smart"=>"smart","energy"=>"energy",_ if config.vocaloid_profile&&!config.rosvot=>if config.rmvpe{"smart"}else{"energy"},_=>"off"};
     let slice_min=if config.vocaloid_profile{config.slice_min.clamp(2,6)}else{config.slice_min.clamp(2,30)};
     let slice_max=if config.vocaloid_profile{config.slice_max.clamp(slice_min,14)}else{config.slice_max.clamp(slice_min,30)};
     let batch=config.asr_batch_size.clamp(1,4).to_string();
