@@ -37,7 +37,7 @@ fn voiced_cut(frames:&[Option<f32>],at:f64,pitch:i32)->bool{
     // Disjoint windows: the same voiced frame cannot justify both sides.
     supported(&frames[k.saturating_sub(5)..k])&&supported(&frames[k..k.saturating_add(5).min(frames.len())])
 }
-fn candidates(notes:&[MidiNote],time:&TimeAxis,labels:&[Label],frames:&[Option<f32>],onsets:Option<&[f32]>,min:f64,cancel:&AtomicBool)->Result<Vec<Candidate>,String>{
+fn candidates(notes:&[MidiNote],time:&TimeAxis,labels:&[Label],frames:&[Option<f32>],onsets:Option<&[f32]>,base_min:f64,passages:Option<&super::adaptive::PassageMap>,cancel:&AtomicBool)->Result<Vec<Candidate>,String>{
     let mut result=Vec::with_capacity(notes.len());
     let mut cursor=0;
     for (i,n) in notes.iter().enumerate(){
@@ -50,6 +50,7 @@ fn candidates(notes:&[MidiNote],time:&TimeAxis,labels:&[Label],frames:&[Option<f
             let left=&labels[j-1];let right=&labels[j];
             if right.start>=b{break;}
             let target=right.start;
+            let min=if passages.is_some_and(|p|p.at((target*100.0).round() as usize)!=super::adaptive::Passage::Sustained){base_min.min(0.03)}else{base_min};
             if right.start-left.end>0.12||target-previous_cut<min-EPS||b-target<min-EPS
                 ||overlap(previous_cut,target,left)<min*0.5-EPS
                 ||overlap(target,b,right)<min*0.5-EPS{continue;}
@@ -137,8 +138,11 @@ fn solve(labels:&[Label],candidates:&[Candidate],cancel:&AtomicBool)->Result<Vec
 }
 
 pub(super) fn map(notes:&mut Vec<MidiNote>,time:&TimeAxis,labels:&[Label],frames:&[Option<f32>],onsets:Option<&[f32]>,min_ms:u32,cancel:&AtomicBool)->Result<Stats,String>{
+    map_local(notes,time,labels,frames,onsets,min_ms,None,cancel)
+}
+pub(super) fn map_local(notes:&mut Vec<MidiNote>,time:&TimeAxis,labels:&[Label],frames:&[Option<f32>],onsets:Option<&[f32]>,min_ms:u32,passages:Option<&super::adaptive::PassageMap>,cancel:&AtomicBool)->Result<Stats,String>{
     let min=f64::from(min_ms.max(60))/1000.0;
-    let candidates=candidates(notes,time,labels,frames,onsets,min,cancel)?;
+    let candidates=candidates(notes,time,labels,frames,onsets,min,passages,cancel)?;
     let assigned=solve(labels,&candidates,cancel)?;
     let mut stats=Stats::default();
     let mut out:Vec<MidiNote>=Vec::with_capacity(notes.len());
