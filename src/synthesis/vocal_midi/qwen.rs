@@ -317,6 +317,10 @@ impl Config {
             && (if self.rosvot { self.rosvot_present() } else { !self.rmvpe || (self.python_path().is_ok() && self.rmvpe_present()) })
     }
     pub fn selected(&self) -> usize { self.asr.min(1) }
+    pub fn discovered_python_paths(&self) -> Vec<PathBuf> {
+        python_discovery::candidates_for(&self.python, &self.device).into_iter()
+            .filter(|p|p.is_absolute()&&p.is_file()).collect()
+    }
     pub fn python_path(&self) -> Result<PathBuf, String> {
         python_discovery::candidates_for(&self.python, &self.device).into_iter()
             .find(|p|p.is_absolute()&&p.is_file())
@@ -619,7 +623,7 @@ fn resolve_runtime(config:&Config,required:&str,cancel:&AtomicBool)->Result<Conf
             Err(error)=>errors.push(format!("{}: {}",path.display(),error.chars().take(500).collect::<String>())),
         }
     }
-    Err(format!("No compatible Python environment (requirements: {required}). Select Python 3.12 or clear the manual interpreter to enable automatic discovery. Windows Setup provides %LOCALAPPDATA%\\RynthVRuntime\\cuda312\\Scripts\\python.exe.\n{}",errors.join("\n")))
+    Err(format!("No compatible Python environment (requirements: {required}). Select Python 3.12 or clear the manual interpreter to enable automatic discovery. Windows packages include runtime\\python312\\python.exe and optional runtime\\cuda312\\python.exe.\n{}",errors.join("\n")))
 }
 pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<String,String> {
     let resolved;
