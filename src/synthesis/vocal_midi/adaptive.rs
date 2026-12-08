@@ -150,6 +150,15 @@ pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration
                         }
                     }
                 }
+                // Fast mode: retain abrupt 30–60 ms stable steps even if ASR
+                // misses a syllable. Smooth vibrato cannot satisfy this step.
+                if target<=6&&j>=start+short&&j+short<=end {
+                    if let (Some(a),Some(b))=(plateau(&frames[j-short..j],0.45),plateau(&frames[j..j+short],0.45)){
+                        if (a-b).abs()>=1.0&&(frames[j].unwrap()-frames[j-1].unwrap()).abs()>=0.9{
+                            cut=j;cut_supported=true;break;
+                        }
+                    }
+                }
                 if j-start<target&&!(supported&&j-start>=short){j+=1;continue;}
                 // Ordinary sharp changes do not require a lyric boundary.
                 if j+fast<=end && j>=start+fast{
@@ -196,6 +205,16 @@ pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn fast_profile_retains_short_stepped_notes_and_same_key_attacks(){
+        let mut f=vec![Some(60.0);4];
+        f.extend([Some(62.0);4]);f.extend([Some(64.0);4]);f.extend([Some(64.0);4]);
+        let labels=[Label{start:0.12,end:0.16,text:"a".into()}];
+        let mut onsets=vec![0.0;f.len()];onsets[12]=1.0;
+        let b=Boundaries::new(f.len(),&labels,Some(&onsets));
+        let notes=segment(&f,6,&TimeAxis::default(),0.16,&b,&AtomicBool::new(false)).unwrap();
+        assert_eq!(notes.iter().map(|n|n.pitch).collect::<Vec<_>>(),vec![60,62,64,64]);
+    }
     #[test]
     fn stable_core_resists_long_scoop_and_release(){
         let mut f=(0..10).map(|i|Some(58.0+i as f32*0.2)).collect::<Vec<_>>();
