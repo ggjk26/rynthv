@@ -437,7 +437,7 @@ fn verify_required(config:&Config,external_labels:bool,known_text:bool,cancel:&A
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Action { ReleaseResident, PrepareEnabled, TifaProbe, Probe, Install, Download(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, InstallRmvpe, DownloadRmvpe, RosvotSource, RosvotWeights, RosvotHelper, RosvotProbe }
+pub enum Action { ReleaseResident, PrepareEnabled, TifaProbe, Probe, Install, Download(usize), DownloadManaged(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, InstallRmvpe, DownloadRmvpe, RosvotSource, RosvotWeights, RosvotHelper, RosvotProbe }
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -551,23 +551,23 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
             Action::ReleaseResident|Action::TifaProbe|Action::RosvotSource|Action::RosvotWeights|Action::RosvotHelper|Action::RosvotProbe=>None,
             Action::Probe=>Some("qwen"),
             Action::Install|Action::InstallDemucs=>Some("torch"),
-            Action::Download(_)|Action::DownloadPair|Action::DownloadRmvpe=>Some("huggingface_hub"),
+            Action::Download(_)|Action::DownloadManaged(_)|Action::DownloadPair|Action::DownloadRmvpe=>Some("huggingface_hub"),
             Action::DownloadDemucs=>Some("demucs,huggingface_hub"),
             Action::ProbeExtra=>Some(""),
             Action::InstallRmvpe=>Some(""),
         };
         if let Some(required)=required{resolved=resolve_runtime(config,required,cancel)?;&resolved}else{config}
     }else{config};
-    let download = |index: usize| -> Result<String,String> {
-        let found=config.model(index)?;
-        let path=config.qwen_destination(index)?;
+    let download = |index: usize, managed:bool| -> Result<String,String> {
         let name = MODELS.get(index).ok_or("Unknown model")?;
+        let path=if managed{config.model_root()?.join(name)}else{config.qwen_destination(index)?};
+        let found=if managed{path.clone()}else{config.model(index)?};
         if model_files_present(&found){
             publish(&format!("Verify: {name}"),"");
             match verify_qwen(&found,cancel){
                 Ok(())=>return Ok(format!("Model structure verified: {}",found.display())),
                 Err(error)=>{
-                    if cancel.load(Ordering::Relaxed)||found!=path||!config.overrides[index].as_os_str().is_empty()
+                    if cancel.load(Ordering::Relaxed)||found!=path||(!managed&&!config.overrides[index].as_os_str().is_empty())
                         ||fs::symlink_metadata(&path).map_or(true,|m|!m.is_dir()||m.file_type().is_symlink()){return Err(error);}
                     // Repair only the default managed destination; never rewrite external caches.
                     let staging=path.with_file_name(format!("{name}.repair"));
@@ -585,10 +585,15 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
                 }
             }
         }
-        if !config.overrides[index].as_os_str().is_empty(){
+        if !managed&&!config.overrides[index].as_os_str().is_empty(){
             return Err(format!("{}: {}. Select a compatible existing model, or choose a managed download folder.",found.display(),model_status(&found)));
         }
-        let message = run(config, &[arg("download"),arg(name),path.as_os_str().to_owned()],cancel,Duration::from_secs(7200))?;
+        if fs::symlink_metadata(&path).is_ok_and(|m|!m.is_dir()||m.file_type().is_symlink()){
+            return Err(format!("Unsafe download destination: {}",path.display()));
+        }
+        fs::create_dir_all(&path).map_err(|e|format!("Cannot create download directory {}: {e}. Choose a writable custom directory.",path.display()))?;
+        let message = run(config, &[arg("download"),arg(name),path.as_os_str().to_owned()],cancel,Duration::from_secs(7200))
+            .map_err(|e|format!("Download {name} to {} failed: {e}",path.display()))?;
         if !model_files_present(&path) { return Err(format!("Download ended at {}: {}",path.display(),model_status(&path))); }
         publish(&format!("Verify: {name}"),"");
         verify_qwen(&path,cancel)?;
@@ -604,8 +609,9 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
         Action::TifaProbe => run(&config.tifa_config(),&[arg("tifa_probe"),config.tifa_root.as_os_str().to_owned(),config.tifa_model.as_os_str().to_owned(),arg(&config.tifa_device)],cancel,Duration::from_secs(600)),
         Action::Probe => run(config,&[arg("probe"),arg(&config.device)],cancel,Duration::from_secs(120)),
         Action::Install => run(config,&[arg("install")],cancel,Duration::from_secs(1800)),
-        Action::Download(i) => download(i),
-        Action::DownloadPair => if config.uses_tifa(){download(config.selected())}else{Ok(format!("{}\n{}",download(config.selected())?,download(2)?))},
+        Action::Download(i) => download(i,false),
+        Action::DownloadManaged(i) => download(i,true),
+        Action::DownloadPair => if config.uses_tifa(){download(config.selected(),true)}else{Ok(format!("{}\n{}",download(config.selected(),true)?,download(2,true)?))},
         Action::ProbeExtra => run(config,&[arg("probe_extra")],cancel,Duration::from_secs(120)),
         Action::InstallDemucs => run(config,&[arg("install_extra"),arg("demucs")],cancel,Duration::from_secs(1800)),
         Action::InstallRmvpe => run(config,&[arg("install_extra"),arg("rmvpe")],cancel,Duration::from_secs(1800)),
@@ -651,8 +657,9 @@ pub fn prepare_models(config:&Config,external_labels:bool,known_text:bool,cancel
         if !config.demucs_present(){return Err("Demucs download finished but its cache is incomplete".into());}
     }
     check()?;
-    if config.rmvpe&&!config.rosvot&&(!config.rmvpe_present()||
-        (config.rmvpe_model.as_os_str().is_empty()&&config.rmvpe_path()?==config.model_root()?.join("rmvpe").join("rmvpe.onnx"))){
+    // A local ONNX model is not necessarily byte-identical to the
+    // canonical download. Let the RMVPE runtime validate its graph.
+    if config.rmvpe&&!config.rosvot&&!config.rmvpe_present(){
         messages.push(manage(config,Action::DownloadRmvpe,cancel)?);
         if !config.rmvpe_present(){return Err("RMVPE download finished but the ONNX file is missing".into());}
     }
