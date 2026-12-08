@@ -9,6 +9,7 @@ mod timing;
 mod evaluation;
 mod calibration;
 mod adaptive;
+mod tempo;
 mod lyric_mapping;
 mod textgrid;
 mod review;
@@ -466,23 +467,34 @@ pub fn at_project_time(file: &MidiFile, target: &TimeAxis) -> MidiFile {
 pub fn export(file: &MidiFile, path: &Path) -> Result<(), String> {
     use midly::{Format, Header, Timing, Smf, TrackEvent, TrackEventKind, MetaMessage, MidiMessage};
     let track = file.tracks.first().ok_or("No vocal track")?;
-    let bpm = file.time.tempo[0].bpm;
     let tick = |blick: i64| (crate::model::beats(blick) * 480.0).round() as u32;
-    let mut events = vec![TrackEvent { delta: 0.into(), kind: TrackEventKind::Meta(MetaMessage::Tempo(((60_000_000.0/bpm).round() as u32).into())) },
-        TrackEvent { delta: 0.into(), kind: TrackEventKind::Meta(MetaMessage::TrackName(track.name.as_bytes())) }];
-    let mut previous = 0;
+    // Build absolute-time events first: a tempo change may fall inside a
+    // sustained note. Never serialize the whole note before the tempo event.
+    let mut absolute=Vec::new();
+    absolute.push((0u32,0u8,TrackEventKind::Meta(MetaMessage::TrackName(track.name.as_bytes()))));
+    for tempo in &file.time.tempo{
+        if !tempo.bpm.is_finite()||tempo.bpm<=0.0{return Err("Invalid MIDI tempo".into());}
+        let micros=(60_000_000.0/tempo.bpm).round().clamp(1.0,16_777_215.0) as u32;
+        absolute.push((tick(tempo.position),1,TrackEventKind::Meta(MetaMessage::Tempo(micros.into()))));
+    }
+    let mut previous=0;
     for note in &track.notes {
         let start = tick(note.onset).max(previous);
         let end = tick(note.onset+note.duration).max(start+1);
-        let mut delta = start-previous;
         if let Some(lyric) = &note.lyrics {
-            events.push(TrackEvent { delta: delta.into(), kind: TrackEventKind::Meta(MetaMessage::Lyric(lyric.as_bytes())) });
-            delta = 0;
+            absolute.push((start,3,TrackEventKind::Meta(MetaMessage::Lyric(lyric.as_bytes()))));
         }
         let key = (note.pitch as u8).into();
-        events.push(TrackEvent { delta: delta.into(), kind: TrackEventKind::Midi { channel: 0.into(), message: MidiMessage::NoteOn { key, vel: 80.into() } } });
-        events.push(TrackEvent { delta: (end-start).into(), kind: TrackEventKind::Midi { channel: 0.into(), message: MidiMessage::NoteOff { key, vel: 0.into() } } });
+        absolute.push((start,4,TrackEventKind::Midi { channel: 0.into(), message: MidiMessage::NoteOn { key, vel: 80.into() } }));
+        absolute.push((end,2,TrackEventKind::Midi { channel: 0.into(), message: MidiMessage::NoteOff { key, vel: 0.into() } }));
         previous = end;
+    }
+    absolute.sort_by_key(|e|(e.0,e.1));
+    previous=0;
+    let mut events=Vec::with_capacity(absolute.len()+1);
+    for (at,_,kind) in absolute{
+        events.push(TrackEvent{delta:(at-previous).into(),kind});
+        previous=at;
     }
     events.push(TrackEvent { delta: 0.into(), kind: TrackEventKind::Meta(MetaMessage::EndOfTrack) });
     let smf = Smf { header: Header::new(Format::SingleTrack, Timing::Metrical(480.into())), tracks: vec![events] };
