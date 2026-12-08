@@ -103,15 +103,49 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
                 if ui.button(t("清除","Clear","クリア")).clicked(){config.shared_models=PathBuf::new();}
             });
             if !config.shared_models.as_os_str().is_empty(){ui.monospace(config.shared_models.display().to_string());}
-            ui.weak(t("支持原版 Qwen safetensors、HF 缓存及 RMVPE ONNX。Vocal2Midi 的 ONNX/GGUF Qwen 转换版需要不同的 ASR 运行时，不可当作原版模型加载。","Original Qwen safetensors, HF caches and RMVPE ONNX can be reused. Converted Vocal2Midi ONNX/GGUF Qwen needs a different ASR runtime.","元の Qwen safetensors・HF キャッシュ・RMVPE ONNX を再利用できます。Vocal2Midi の ONNX/GGUF Qwen は別の ASR ランタイムが必要です。"));
+            ui.weak(t("支持原版 Qwen safetensors、HF 缓存及 RMVPE ONNX。转换版 Qwen 请选择下方独立 ASR 后端。","Reuse original Qwen safetensors, HF caches and RMVPE ONNX. For converted Qwen select the separate ASR backend below.","元の Qwen safetensors・HF キャッシュ・RMVPE ONNX を再利用。変換版 Qwen は下の ASR を選択。"));
             if ui.add_enabled(python_ok,Button::new(t("检查并准备已启用模型","Check and prepare enabled models","有効モデルを確認・準備"))).clicked(){manager.start(config,Action::PrepareEnabled,ui.ctx());}
         });
         ui.separator();
+        ui.group(|ui|{
+            ui.strong(t("歌词识别后端","Lyric recognition backend","歌詞認識バックエンド"));
+            ui.radio_value(&mut config.converted_asr,false,t("原版 Qwen（PyTorch / CUDA）","Original Qwen (PyTorch / CUDA)","元の Qwen（PyTorch / CUDA）"));
+            if ui.radio_value(&mut config.converted_asr,true,t("Vocal2Midi 转换版 Qwen（ONNX / GGUF）","Vocal2Midi converted Qwen (ONNX / GGUF)","Vocal2Midi 変換版 Qwen（ONNX / GGUF）")).changed()&&config.converted_asr{
+                config.enabled=true;config.aligner="qwen".into();config.sliced_reference=false;
+            }
+            if config.converted_asr{
+                ui.weak(t("ASR 在独立 Vocal2Midi 环境执行，时间对齐仍使用原版 Qwen3-ForcedAligner。必须显式指定歌词语言；不会执行 TiFA。仅选择自己信任的本地程序目录。","ASR runs in the separate Vocal2Midi environment; timing uses original Qwen3-ForcedAligner. Select an explicit lyric language. TiFA is not used. Select only a trusted local installation.","ASR は独立した Vocal2Midi 環境、時刻は元の Qwen3-ForcedAligner。言語を明示してください。TiFA は使用しません。信頼するローカル環境のみ指定。"));
+                for (label,path,folder) in [
+                    (t("Vocal2Midi 程序目录…","Vocal2Midi installation…","Vocal2Midi プログラム…"),&mut config.converted_root,true),
+                    (t("转换版 ASR 模型目录…","Converted ASR model folder…","変換版 ASR モデル…"),&mut config.converted_model,true),
+                    (t("Vocal2Midi Python…","Vocal2Midi Python…","Vocal2Midi Python…"),&mut config.converted_python,false),
+                ]{
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.button(label).clicked(){
+                            let pick=if folder{rfd::FileDialog::new().pick_folder()}else{rfd::FileDialog::new().pick_file()};
+                            if let Some(p)=pick{*path=p;}
+                        }
+                        if ui.button(t("自动查找","Auto locate","自動検索")).clicked(){*path=PathBuf::new();}
+                    });
+                    if !path.as_os_str().is_empty(){ui.weak(path.display().to_string());}
+                }
+                ComboBox::from_id_salt("converted-asr-device").selected_text(&config.converted_device).show_ui(ui,|ui|{
+                    ui.selectable_value(&mut config.converted_device,"cpu".into(),"CPU");
+                    ui.selectable_value(&mut config.converted_device,"dml".into(),"DirectML");
+                });
+                match config.converted_status(){
+                    Ok(())=>{ui.colored_label(Color32::LIGHT_GREEN,t("已找到转换版运行时和模型（尚未推理验证）","Converted runtime and model found (not inference-tested)","変換版ランタイム・モデルを検出（推論未検証）"));},
+                    Err(e)=>{ui.colored_label(Color32::YELLOW,e);},
+                }
+                for path in [config.converted_root_path(),config.converted_asr_path(),config.converted_python_path()].into_iter().flatten(){ui.weak(path.display().to_string());}
+                if !config.converted_language_ready(){ui.colored_label(Color32::YELLOW,t("请在提取与高级设置中指定歌词语言。","Set a lyric language under Extraction & advanced.","抽出・詳細で歌詞言語を指定してください。"));}
+            }
+        });
         config.asr = config.selected();
         ui.radio_value(&mut config.asr,0,"Qwen3-ASR-1.7B");
         ui.radio_value(&mut config.asr,1,"Qwen3-ASR-0.6B");
-        let download_label=if config.uses_tifa(){t("下载所选 ASR（TiFA 使用本地模型）","Download selected ASR (local TiFA model)","ASR を取得（TiFA はローカル）")}else{t("一键下载所选 ASR + 对齐器","Download selected ASR + aligner","ASR とアライナーを一括取得")};
-        if ui.add_enabled(python_ok && !manager.busy(),Button::new(download_label)).clicked() { manager.start(config,Action::DownloadPair,ui.ctx()); }
+        let download_label=if config.converted_asr{t("下载原版 ForcedAligner","Download original ForcedAligner","元の ForcedAligner を取得")}else if config.uses_tifa(){t("下载所选 ASR（TiFA 使用本地模型）","Download selected ASR (local TiFA model)","ASR を取得（TiFA はローカル）")}else{t("一键下载所选 ASR + 对齐器","Download selected ASR + aligner","ASR とアライナーを一括取得")};
+        if ui.add_enabled(python_ok && !manager.busy(),Button::new(download_label)).clicked() { manager.start(config,if config.converted_asr{Action::DownloadManaged(2)}else{Action::DownloadPair},ui.ctx()); }
         for (i,name) in MODELS.iter().enumerate() {
             
             ui.group(|ui| {
@@ -223,8 +257,9 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
         ui.checkbox(&mut config.enabled,t("使用 Qwen 自动识别歌词","Automatically recognize lyrics with Qwen","Qwen で歌詞を自動認識"));
         ui.group(|ui|{
             ui.strong(t("对齐后端（二选一）","Alignment backend (exclusive)","アラインメント（排他選択）"));
+            if config.converted_asr{config.aligner="qwen".into();}
             ui.radio_value(&mut config.aligner,"qwen".into(),"Qwen3-ForcedAligner-0.6B");
-            ui.radio_value(&mut config.aligner,"tifa".into(),"TiFA ONNX");
+            if ui.add_enabled(!config.converted_asr,RadioButton::new(config.aligner=="tifa","TiFA ONNX")).clicked(){config.aligner="tifa".into();}
             ui.weak(t("Qwen ASR 仍负责歌词识别；仅运行所选对齐器。","Qwen ASR recognizes lyrics; only the selected aligner runs.","Qwen ASR で歌詞認識し、選択したアライナーのみ実行。"));
         });
         if config.uses_tifa(){ui.group(|ui|{
