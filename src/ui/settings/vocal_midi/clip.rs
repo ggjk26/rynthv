@@ -10,6 +10,7 @@ pub struct ClipTool {
     track: EntityId,
     path: PathBuf,
     language: String,
+    known_text: String,
     sensitivity: u32,
     preserve_pitch: bool,
     auto_tempo: bool,
@@ -30,7 +31,7 @@ impl Drop for ClipTool {
 
 impl ClipTool {
     pub(crate) fn new(track:EntityId,path:PathBuf,language:String)->Self{
-        Self{track,path,language,sensitivity:50,preserve_pitch:true,auto_tempo:true,vocaloid_profile:false,round:true,job:None,
+        Self{track,path,language,known_text:String::new(),sensitivity:50,preserve_pitch:true,auto_tempo:true,vocaloid_profile:false,round:true,job:None,
             progress:Default::default(),result:None,tempo_edit:Vec::new(),error:None}
     }
     fn poll(&mut self){
@@ -47,6 +48,7 @@ impl ClipTool {
     }
     fn start(&mut self,config:qwen::Config,options:Options,ctx:&Context){
         let path=self.path.clone();
+        let reference=(!self.known_text.trim().is_empty()).then(||self.known_text.clone());
         let (tx,rx)=mpsc::channel();
         let cancel=Arc::new(AtomicBool::new(false));
         let worker_cancel=cancel.clone();
@@ -56,7 +58,7 @@ impl ClipTool {
         self.result=None;
         self.error=None;
         match std::thread::Builder::new().name("clip-vocal-midi".into()).spawn(move||{
-            let outcome=qwen::with_progress(progress,||qwen::transcribe(&config,&path,None,None,options,&worker_cancel));
+            let outcome=qwen::with_progress(progress,||qwen::transcribe(&config,&path,None,reference.as_deref(),options,&worker_cancel));
             let outcome=if worker_cancel.load(Ordering::Relaxed){Err("Cancelled".into())}else{outcome};
             let _=tx.send(outcome);
             ctx.request_repaint();
@@ -140,6 +142,10 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
                     });
                     if old!=tool.language{tool.result=None;}
                 });
+                ui.collapsing(t("已知歌词（可选）","Known lyrics (optional)","既知の歌詞（任意）"),|ui|{
+                    ui.weak(t("填写实际演唱的完整歌词（含重复段），指定中/日/英语言。原生 Qwen 可使用分片参考校正。","Enter the complete sung lyrics including repetitions, and select Mandarin, Japanese or English. Native Qwen supports sliced reference correction.","繰り返しを含む実際の歌詞を入力し、中日英の言語を指定。ネイティブ Qwen は区間参照補正に対応。"));
+                    if ui.add(TextEdit::multiline(&mut tool.known_text).desired_rows(4).desired_width(f32::INFINITY)).changed(){tool.result=None;}
+                });
                 if ui.add(Slider::new(&mut tool.sensitivity,0..=100).suffix("%").text(t("提取敏感度","Extraction sensitivity","抽出感度"))).changed(){tool.result=None;}
                 ui.weak(t("敏感度越高，越容易识别弱声和短音，也可能增加误检。","Higher sensitivity detects weaker and shorter notes but may increase false positives.","感度が高いほど弱い声や短い音を検出しますが、誤検出も増える場合があります。"));
                 if ui.checkbox(&mut tool.auto_tempo,t("自动识别分段 BPM","Detect variable tempo","可変 BPM を検出")).changed(){tool.result=None;}
@@ -153,10 +159,14 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
             let bpm=app.editor.project.time.bpm_at(app.editor.project.time.position_at(origin));
             let (mut config,options)=pipeline(&app.preferences.vocal_midi_qwen,&tool.language,tool.sensitivity,bpm);
             config.auto_tempo=tool.auto_tempo;config.vocaloid_profile=tool.vocaloid_profile;
+            let known=!tool.known_text.trim().is_empty();
+            let reference_ok=!known||(!config.converted_asr&&matches!(tool.language.as_str(),"Chinese"|"Japanese"|"English")&&tool.known_text.len()<=65536);
+            config.sliced_reference=known&&reference_ok;
+            if !reference_ok{ui.colored_label(Color32::LIGHT_RED,t("参考歌词需使用原生 Qwen、中日英指定语言及不超过 65536 字节的文本。","Reference requires native Qwen, explicit Mandarin/Japanese/English and up to 65536 UTF-8 bytes.","参照歌詞にはネイティブ Qwen、中日英の指定、65536 UTF-8 バイト以下が必要です。"));}
             ui.separator();
             ui.weak(format!("RMVPE: {:.3} · {} ms",config.rmvpe_threshold,options.min_ms));
-            let ready=config.environment_ready(false,false);
-            let missing=config.missing_models(false,false);
+            let ready=config.environment_ready(false,known);
+            let missing=config.missing_models(false,known);
             if !ready{
                 if config.converted_asr&&!config.converted_language_ready(){
                     ui.colored_label(Color32::LIGHT_RED,t("Vocal2Midi 转换版 ASR 需要明确指定提取语言。","Converted Vocal2Midi ASR requires an explicit extraction language.","Vocal2Midi 変換版 ASR は抽出言語の指定が必要です。"));
@@ -166,7 +176,7 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
             }
             if !missing.is_empty(){ui.label(format!("{}: {}",if config.auto_download{t("开始时自动下载","Download on start","開始時に取得")}else{t("需要模型","Required models","必要なモデル")},missing.join(", ")));}
             if ui.add_enabled(!busy,Button::new(t("配置模型与 Python…","Configure models and Python…","モデルと Python を設定…"))).clicked(){configure=true;}
-            if ui.add_enabled(!busy&&tool.path.is_file()&&config.pipeline_can_start(false,false),Button::new(t("开始提取","Start extraction","抽出開始"))).clicked(){tool.start(config,options,ctx);}
+            if ui.add_enabled(!busy&&tool.path.is_file()&&reference_ok&&config.pipeline_can_start(false,known),Button::new(t("开始提取","Start extraction","抽出開始"))).clicked(){tool.start(config,options,ctx);}
             if !tool.path.is_file(){ui.colored_label(Color32::LIGHT_RED,t("伴奏文件不存在，请重新导入。","Source audio is missing. Reimport it.","伴奏ファイルがありません。再インポートしてください。"));}
             if let Some((_,cancel))=&tool.job{
                 ui.horizontal(|ui|{ui.spinner();ui.label(t("正在分离并提取…","Separating and transcribing…","分離・抽出中…"));
