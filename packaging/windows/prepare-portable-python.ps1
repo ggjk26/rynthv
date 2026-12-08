@@ -23,13 +23,13 @@ try {
         @($script:assets | Where-Object { $_.name.StartsWith($prefix) -and $_.name.EndsWith($suffix) -and $_.name.Contains("+$tag-") })
     }
     # The release response may truncate asset listings.
-    if ((Find-Asset '3.12').Count -ne 1 -or (Find-Asset '3.14').Count -ne 1) {
+    if (@(Find-Asset '3.12').Count -ne 1 -or @(Find-Asset '3.14').Count -ne 1) {
         $assets = @()
         for ($page = 1; $page -le 30; $page++) {
-            $batch = @(Invoke-RestMethod -Uri "$api/releases/$($release.id)/assets?per_page=100&page=$page" -Headers $headers)
+            $batch = @((Invoke-RestMethod -Uri "$api/releases/$($release.id)/assets?per_page=100&page=$page" -Headers $headers) | ForEach-Object { $_ })
             $assets += $batch
             if ($batch.Count -lt 100) { break }
-            if ((Find-Asset '3.12').Count -eq 1 -and (Find-Asset '3.14').Count -eq 1) { break }
+            if (@(Find-Asset '3.12').Count -eq 1 -and @(Find-Asset '3.14').Count -eq 1) { break }
         }
     }
     foreach ($version in $versions) {
