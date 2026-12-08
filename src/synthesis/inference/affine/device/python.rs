@@ -55,6 +55,18 @@ fn installations(paths: &mut Vec<PathBuf>, root: PathBuf) {
     }
 }
 
+#[cfg(windows)]
+fn portable_candidates(paths: &mut Vec<PathBuf>, root: &Path, mode: &str) {
+    let folders: &[&str] = match mode {
+        "cuda" => &["cuda312", "cuda314", "python312", "python314"],
+        "directml" | "dml" => &["directml312", "python312", "python314"],
+        _ => &["cuda312", "directml312", "cuda314", "python312", "python314"],
+    };
+    for folder in folders {
+        add(paths, root.join(folder).join(EXECUTABLE));
+    }
+}
+
 pub(super) fn candidates(selected: &Path) -> Vec<PathBuf> {
     candidates_for(selected, "inspect")
 }
@@ -64,6 +76,13 @@ pub(super) fn candidates_for(selected: &Path, mode: &str) -> Vec<PathBuf> {
         return vec![normalize(selected)];
     }
     let mut paths = Vec::new();
+    // Search relative to the executable, not cwd (DAW/Explorer may change it).
+    #[cfg(windows)]
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            portable_candidates(&mut paths, &dir.join("runtime"), mode);
+        }
+    }
     // Setup uses isolated environments, discovered before unrelated PATH
     // interpreters. Manual selection remains authoritative.
     #[cfg(windows)]
@@ -141,6 +160,22 @@ mod tests {
     fn manual_selection_never_falls_back_to_other_interpreters() {
         let missing = PathBuf::from("not-an-installed-python");
         assert_eq!(candidates(&missing), vec![missing]);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn portable_candidates_are_relative_to_installation_and_ordered() {
+        let root = env::temp_dir().join(format!("rynthv-portable-discovery-{}", std::process::id()));
+        for folder in ["cuda312", "directml312", "python312", "python314"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join(EXECUTABLE), b"test").unwrap();
+        }
+        let mut paths = Vec::new();
+        portable_candidates(&mut paths, &root, "cuda");
+        assert_eq!(paths, ["cuda312", "python312", "python314"].map(|f| root.join(f).join(EXECUTABLE)));
+        paths.clear();
+        portable_candidates(&mut paths, &root, "directml");
+        assert_eq!(paths[0], root.join("directml312").join(EXECUTABLE));
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn automatic_candidates_are_absolute_existing_files_and_bounded() {
