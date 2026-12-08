@@ -94,6 +94,8 @@ pub struct Config {
     pub enabled: bool,
     pub python: PathBuf,
     pub root: PathBuf,
+    /// Read-only discovery root, e.g. an existing Vocal2Midi installation.
+    pub shared_models: PathBuf,
     pub auto_download:bool,
     pub reuse_models:bool,
     pub reuse_idle_seconds:u32,
@@ -127,7 +129,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), auto_download:true, reuse_models:true, reuse_idle_seconds:300, asr_batch_size:2, asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
+        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), shared_models: PathBuf::new(), auto_download:true, reuse_models:true, reuse_idle_seconds:300, asr_batch_size:2, asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
     }
 }
 impl Config {
@@ -139,6 +141,9 @@ impl Config {
         let mut roots=Vec::new();
         let mut add=|p:PathBuf|{if p.is_absolute()&&!roots.contains(&p){roots.push(p);}};
         if let Ok(p)=self.model_root(){add(p.clone());add(p.join("vocal-midi"));}
+        if let Ok(p)=absolute_path(&self.shared_models){
+            add(p.clone());add(p.join("models"));add(p.join("experiments"));add(p.join("vocal-midi"));
+        }
         if let Ok(p)=installation_models(){add(p.clone());add(p.join("vocal-midi"));}
         if let Ok(p)=crate::platform::config_directory(){add(p.join("models").join("vocal-midi"));}
         roots
@@ -150,11 +155,13 @@ impl Config {
     }
     pub fn model(&self,index:usize)->Result<PathBuf,String>{
         let target=self.qwen_destination(index)?;
-        if !self.overrides[index].as_os_str().is_empty()||model_files_present(&target){return Ok(target);}
+        if !self.overrides[index].as_os_str().is_empty(){
+            return Ok(resolve_qwen_folder(&target,MODELS[index]).unwrap_or(target));
+        }
+        if model_files_present(&target){return Ok(target);}
         let roots=self.roots();
         for root in &roots{
-            let p=root.join(MODELS[index]);
-            if model_files_present(&p){return Ok(p);}
+            if let Some(p)=resolve_qwen_folder(&root.join(MODELS[index]),MODELS[index]){return Ok(p);}
         }
         let repo=format!("models--Qwen--{}",MODELS[index]);
         for cache in cache_roots(&roots){
@@ -182,12 +189,15 @@ impl Config {
     pub fn demucs_name(&self)->&str{if self.demucs_model=="htdemucs_ft"{"htdemucs_ft"}else{"htdemucs"}}
     pub fn demucs_present(&self)->bool{self.demucs_path().is_ok_and(|p|demucs_present_at(&p,self.demucs_name()))}
     pub fn rmvpe_path(&self)->Result<PathBuf,String>{
-        if !self.rmvpe_model.as_os_str().is_empty(){return absolute_path(&self.rmvpe_model);}
+        if !self.rmvpe_model.as_os_str().is_empty(){
+            let path=absolute_path(&self.rmvpe_model)?;
+            return Ok(if path.is_dir(){path.join("rmvpe.onnx")}else{path});
+        }
         let target=self.model_root()?.join("rmvpe").join("rmvpe.onnx");
         if nonempty_file(&target){return Ok(target);}
         let roots=self.roots();
         for root in &roots{
-            for p in [root.join("rmvpe").join("rmvpe.onnx"),root.join("rmvpe.onnx")]{
+            for p in [root.join("rmvpe").join("rmvpe.onnx"),root.join("RMVPE").join("rmvpe.onnx"),root.join("rmvpe.onnx")]{
                 if nonempty_file(&p){return Ok(p);}
             }
         }
@@ -299,6 +309,48 @@ fn demucs_present_at(root:&Path,name:&str)->bool{
             .iter().all(|sig|nonempty_file(&snapshot.join(format!("{sig}.safetensors")))))
 }
 
+/// Resolve only well-known layouts (no arbitrary recursive filesystem scan).
+/// An explicit HF repository directory or snapshots directory is accepted.
+fn resolve_qwen_folder(path:&Path,name:&str)->Option<PathBuf>{
+    for candidate in [path.to_owned(),path.join(name),path.join("models").join(name)]{
+        if model_files_present(&candidate){return Some(candidate);}
+    }
+    let repo=format!("models--Qwen--{name}");
+    for candidate in [path.to_owned(),path.join(&repo),path.join("hub").join(&repo)]{
+        if candidate.file_name().is_some_and(|n|n==repo.as_str()){
+            if let Some(parent)=candidate.parent(){
+                if let Some(p)=main_snapshot(parent,&repo).filter(|p|model_files_present(p)){return Some(p);}
+            }
+        }
+        let snapshots=if candidate.file_name().is_some_and(|n|n=="snapshots"){candidate}else{candidate.join("snapshots")};
+        let mut matches:Vec<_>=fs::read_dir(snapshots).ok().into_iter().flatten().take(256).filter_map(Result::ok)
+            .filter(|e|e.file_name().to_str().is_some_and(|n|n.len()==40&&n.bytes().all(|b|b.is_ascii_hexdigit())))
+            .map(|e|e.path()).filter(|p|model_files_present(p)).collect();
+        if matches.len()==1{return matches.pop();}
+    }
+    None
+}
+
+/// Distinguish a converted inference graph from an incomplete original model.
+pub fn model_status(path:&Path)->String{
+    if model_files_present(path){return "PyTorch weights/config found".into();}
+    if !path.exists(){return "Model directory does not exist".into();}
+    if fs::read_dir(path).ok().into_iter().flatten().take(256).filter_map(Result::ok)
+        .any(|e|e.path().extension().is_some_and(|x|x=="onnx"||x=="gguf")){
+        return "ONNX/GGUF model detected (Vocal2Midi converted runtime); this Qwen PyTorch backend requires original weights".into();
+    }
+    if !path.join("config.json").is_file(){return "Missing config.json; select the actual model directory or HF snapshot".into();}
+    let index=path.join("model.safetensors.index.json");
+    if let Ok(value)=bounded_json(&index){
+        if let Some(weights)=value.get("weight_map").and_then(|v|v.as_object()){
+            let missing:std::collections::BTreeSet<_>=weights.values().filter_map(|v|v.as_str())
+                .filter(|name|Path::new(name).components().count()==1&&!nonempty_file(&path.join(name))).collect();
+            if !missing.is_empty(){return format!("Missing weight shards: {}",missing.into_iter().take(12).collect::<Vec<_>>().join(", "));}
+        }
+    }
+    "Missing model.safetensors or valid weight index".into()
+}
+
 // Presence check, not an integrity or successful inference guarantee.
 pub fn model_files_present(path: &Path) -> bool {
     if !path.join("config.json").is_file() { return false; }
@@ -353,6 +405,7 @@ fn bounded_json(path:&Path)->Result<serde_json::Value,String>{
 }
 fn verify_qwen(path:&Path,cancel:&AtomicBool)->Result<(),String>{
     let check=||{
+        if !model_files_present(path){return Err(model_status(path));}
         bounded_json(&path.join("config.json"))?;
         let single=path.join("model.safetensors");
         if single.is_file(){return check_safetensors(&single);}
@@ -533,10 +586,10 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
             }
         }
         if !config.overrides[index].as_os_str().is_empty(){
-            return Err("Explicit Qwen model path is incomplete; repair manually or clear the override to download a managed copy.".into());
+            return Err(format!("{}: {}. Select a compatible existing model, or choose a managed download folder.",found.display(),model_status(&found)));
         }
         let message = run(config, &[arg("download"),arg(name),path.as_os_str().to_owned()],cancel,Duration::from_secs(7200))?;
-        if !model_files_present(&path) { return Err("Download ended but model weights/config are incomplete".into()); }
+        if !model_files_present(&path) { return Err(format!("Download ended at {}: {}",path.display(),model_status(&path))); }
         publish(&format!("Verify: {name}"),"");
         verify_qwen(&path,cancel)?;
         Ok(message)
@@ -883,6 +936,31 @@ mod tests {
         assert_eq!(c.required_qwen(false,false),vec![0]);
         assert_eq!(Config::default().model_root().unwrap(),std::env::current_exe().unwrap().parent().unwrap().join("models"));
     }
+    #[test]
+    fn shared_vocal2midi_models_and_snapshot_paths_are_read_only(){
+        let scratch=Scratch::new().unwrap();
+        let shared=scratch.0.join("Vocal2Midi");
+        let root=shared.join("models");
+        let original=root.join(MODELS[0]);
+        fs::create_dir_all(&original).unwrap();
+        fs::write(original.join("config.json"),"{}").unwrap();
+        fs::write(original.join("model.safetensors"),"x").unwrap();
+        let onnx=root.join("Qwen3-ASR-1.7B-dml");
+        fs::create_dir_all(&onnx).unwrap();
+        fs::write(onnx.join("encoder.onnx"),"x").unwrap();
+        let pitch=root.join("RMVPE");fs::create_dir_all(&pitch).unwrap();
+        fs::write(pitch.join("rmvpe.onnx"),"x").unwrap();
+        let mut config=Config{root:scratch.0.join("download"),shared_models:shared,..Default::default()};
+        assert_eq!(config.model(0).unwrap(),original);
+        assert_eq!(config.rmvpe_path().unwrap(),pitch.join("rmvpe.onnx"));
+        assert_eq!(config.qwen_destination(0).unwrap(),config.root.join(MODELS[0]));
+        config.overrides[0]=onnx.clone();
+        assert!(model_status(&config.model(0).unwrap()).contains("ONNX/GGUF"));
+        assert!(!model_files_present(&onnx));
+        config.overrides[0]=root.clone();
+        assert_eq!(config.model(0).unwrap(),original);
+    }
+
     #[test]
     fn config_defaults_to_high_quality_and_requires_explicit_enable() {
         let c: Config = serde_json::from_str("{}").unwrap();
