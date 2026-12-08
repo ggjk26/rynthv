@@ -99,7 +99,7 @@ impl PreparedAutomations {
                     CurveGrid {
                         default: parameter.default_value(),
                         baseline: scalar_baseline(&settings, parameter),
-                        range: parameter.range(),
+                        range: parameter.synthesis_range(),
                         begin: acoustic_begin,
                         end: acoustic_end,
                         step: ACOUSTIC_GRID,

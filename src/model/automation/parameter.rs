@@ -71,6 +71,15 @@ impl Parameter {
         }
     }
 
+    /// Rendering accepts offsets across the full MIDI pitch span, independently
+    /// of the narrower editor lane range. Project curves remain unchanged.
+    pub(crate) fn synthesis_range(self) -> (f64, f64) {
+        match self {
+            Self::Pitch => (-12700.0, 12700.0),
+            _ => self.range(),
+        }
+    }
+
     pub fn default_value(self) -> f64 {
         match self {
             Self::Vibrato | Self::Voicing => 1.0,

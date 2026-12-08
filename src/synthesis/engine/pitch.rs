@@ -108,7 +108,11 @@ pub(super) fn apply_pitch_delta(
         pitch.pitch.len(),
     )?;
     for (pitch, cents) in pitch.pitch.iter_mut().zip(values) {
-        *pitch = (f64::from(*pitch) + f64::from(cents) / 100.0) as f32;
+        // Bound the final absolute MIDI pitch, not the editable SVP curve.
+        if pitch.is_finite() {
+            *pitch = (f64::from(*pitch) + f64::from(cents) / 100.0)
+                .clamp(0.0, 127.0) as f32;
+        }
     }
     Ok(())
 }
