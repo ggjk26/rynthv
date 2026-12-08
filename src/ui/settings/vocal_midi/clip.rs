@@ -150,7 +150,7 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
                 ui.weak(t("敏感度越高，越容易识别弱声和短音，也可能增加误检。","Higher sensitivity detects weaker and shorter notes but may increase false positives.","感度が高いほど弱い声や短い音を検出しますが、誤検出も増える場合があります。"));
                 if ui.checkbox(&mut tool.auto_tempo,t("自动识别分段 BPM","Detect variable tempo","可変 BPM を検出")).changed(){tool.result=None;}
                 if ui.checkbox(&mut tool.vocaloid_profile,t("Vocaloid / 速唱优化","Vocaloid / fast vocal profile","Vocaloid・高速歌唱最適化")).changed(){tool.result=None;}
-                ui.weak(t("快唱模式保留有音高证据的短音和同音再发音；无声说唱不会凭空生成音高。","Fast profile preserves short voiced notes and repeated attacks; unvoiced speech is not assigned invented pitches.","高速モードは短い有声音・同音再発音を保持し、無声音に音高を捏造しません。"));
+                ui.weak(t("按局部发声密度自适应切分：慢歌保护长音，快唱保留短音；无声说唱不生成虚假音高。","Local adaptive segmentation protects sustained notes and retains rapid voiced syllables; unvoiced speech is not assigned invented pitches.","局所適応分割は持続音を保護し、高速の有声音を保持します。無声音に音高を付けません。"));
                 ui.checkbox(&mut tool.preserve_pitch,t("保留原唱音高曲线","Retain original pitch contour","原歌唱の音高曲線を保持"));
                 ui.checkbox(&mut tool.round,t("将音符中心舍入至最近半音","Round note centres to nearest semitone","ノート中心を最寄りの半音に丸める"));
                 ui.weak(t("关闭舍入时，在整数 MIDI 音符上保留音分偏移；音高曲线独立控制。","Without rounding, retain cents offsets on integer MIDI notes. Pitch curves are independent.","丸めない場合は整数 MIDI ノートにセント偏差を保持。音高曲線は独立です。"));
