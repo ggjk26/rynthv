@@ -180,12 +180,15 @@ pub(super) fn segment_with_passages(frames:&[Option<f32>],target:usize,time:&Tim
             let center=median(frames[start..initial].iter().flatten().copied().collect()).unwrap();
             let mut cut=end;
             let mut cut_supported=false;
-            let mut j=(start+if supported{short}else{target}).min(end);
-            // Scan from the shorter window too: a new, corroborated attack
-            // can justify a short preceding plateau even if its onset was
-            // not labeled (e.g. first syllable of a melisma).
-            j=j.min((start+short).min(end));
-            while j+short<=end{
+            let mut cut_required=short;
+            // The beginning of a long note may be in a sustained region,
+            // while a later candidate boundary is already in a rapid one.
+            // Scan all possible three-frame boundaries and evaluate the
+            // local window at the boundary, not only at the note start.
+            let mut j=start+3;
+            while j+3<=end{
+                let edge_target=passages.target(j,base);
+                let edge_short=edge_target.div_ceil(2).clamp(3,8).min(short);
                 if j%1024==0&&cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
                 // Same-pitch rearticulation: an isolated strong acoustic
                 // attack with two stable voiced plateaus. Require full
@@ -198,28 +201,28 @@ pub(super) fn segment_with_passages(frames:&[Option<f32>],target:usize,time:&Tim
                 }
                 // Fast synthetic-vocal rearticulation needs both a lyric
                 // onset and an acoustic attack. No split on ASR alone.
-                if j>=start+short&&j+short<=end&&boundary.reattacks[j]
+                if j>=start+edge_short&&j+edge_short<=end&&boundary.reattacks[j]
                     &&boundary.lyrics[j.saturating_sub(3)..=(j+3).min(boundary.lyrics.len()-1)].iter().any(|v|*v){
-                    if let (Some(a),Some(b))=(plateau(&frames[j-short..j],0.75),plateau(&frames[j..j+short],0.75)){
-                        if (a-b).abs()<=0.5&&a.round()==b.round(){cut=j;cut_supported=true;break;}
+                    if let (Some(a),Some(b))=(plateau(&frames[j-edge_short..j],0.75),plateau(&frames[j..j+edge_short],0.75)){
+                        if (a-b).abs()<=0.5&&a.round()==b.round(){cut=j;cut_supported=true;cut_required=edge_short;break;}
                     }
                 }
                 let attack=boundary.near(j,2);
-                if attack&&j-start>=short{
-                    let a=plateau(&frames[j-short..j],0.55);
-                    let b=plateau(&frames[j..j+short],0.55);
+                if attack&&j-start>=edge_short&&j+edge_short<=end{
+                    let a=plateau(&frames[j-edge_short..j],0.55);
+                    let b=plateau(&frames[j..j+edge_short],0.55);
                     if let (Some(a),Some(b))=(a,b){
                         if (a-b).abs()>=0.85{
-                            cut=j;cut_supported=true;break;
+                            cut=j;cut_supported=true;cut_required=edge_short;break;
                         }
                     }
                 }
                 // Fast mode: retain abrupt 30–60 ms stable steps even if ASR
                 // misses a syllable. Smooth vibrato cannot satisfy this step.
-                if (target<=6||passages.at(j)!=Passage::Sustained)&&j>=start+short&&j+short<=end {
-                    if let (Some(a),Some(b))=(plateau(&frames[j-short..j],0.45),plateau(&frames[j..j+short],0.45)){
+                if (target<=6||passages.at(j)!=Passage::Sustained)&&j>=start+edge_short&&j+edge_short<=end {
+                    if let (Some(a),Some(b))=(plateau(&frames[j-edge_short..j],0.45),plateau(&frames[j..j+edge_short],0.45)){
                         if (a-b).abs()>=1.0&&(frames[j].unwrap()-frames[j-1].unwrap()).abs()>=0.9{
-                            cut=j;cut_supported=true;break;
+                            cut=j;cut_supported=true;cut_required=edge_short;break;
                         }
                     }
                 }
@@ -251,7 +254,7 @@ pub(super) fn segment_with_passages(frames:&[Option<f32>],target:usize,time:&Tim
                 j+=1;
             }
             let length=cut-start;
-            let short_supported=(supported||cut_supported)&&length>=short
+            let short_supported=(supported||cut_supported)&&length>=cut_required
                 &&plateau(&frames[start..cut],0.8).is_some();
             if length>=target||short_supported{
                 let pitch=note_center(&frames[start..cut]).round().clamp(0.0,127.0) as i32;
@@ -316,7 +319,17 @@ mod tests{
         assert_eq!(map.target(140,12),12);
         assert_eq!(map.target(440,12),6);
         let notes=segment(&frames,12,&TimeAxis::default(),6.0,&boundary,&AtomicBool::new(false)).unwrap();
-        assert!(notes.iter().filter(|n|TimeAxis::default().seconds_at(n.onset)>3.8).count()>12);
+        // Preserve the long vibrato note and every 50 ms step, including
+        // the very first transition from a sustained to a rapid region.
+        let time=TimeAxis::default();
+        assert_eq!(notes.len(),61,"unexpected segmentation: {notes:?}");
+        assert_eq!(notes[0].pitch,60);
+        assert!((time.seconds_at(notes[0].onset+notes[0].duration)-3.0).abs()<1e-6);
+        for (i,n) in notes[1..].iter().enumerate(){
+            assert_eq!(n.pitch,if i%2==0{62}else{64});
+            assert!((time.seconds_at(n.onset)-(3.0+i as f64*0.05)).abs()<1e-6);
+            assert!((time.seconds_at(n.onset+n.duration)-time.seconds_at(n.onset)-0.05).abs()<1e-6);
+        }
     }
     #[test]
     fn speech_like_voicing_uses_local_short_threshold_without_filling_rests(){
