@@ -113,6 +113,11 @@ impl App {
         error = preferences_error.or(error);
         preferences.apply(&cc.egui_ctx);
         synthesis::tuning::configure(&preferences.tuning);
+        // Scan bundled and external interpreters at startup without importing Torch.
+        // Actual dependency/device checks remain on the background worker.
+        for path in preferences.vocal_midi_qwen.discovered_python_paths() {
+            eprintln!("Discovered vocal MIDI Python: {}", path.display());
+        }
         // Start device discovery while the editor loads, rather than blocking
         // the first large acoustic projection on Python/Torch startup.
         if synthesis::tuning::active().backend != synthesis::tuning::Backend::Cpu {
