@@ -50,9 +50,10 @@ impl VocalTranscription{
         out.allocate_east_asian();
         if let Some(noise)=&cache.consonants{out.estimate_vowel_offsets(noise);}
         if let Some(grid)=&cache.textgrid{out.apply_aligned_phone_boundaries(grid);}
+        out.apply_tempo_map(self.midi.time.clone());
         // Preserve the upstream mixed-stem warning, but regenerate segmentation
         // diagnostics so they never refer to the previous candidate.
-        out.midi.warnings.extend(self.midi.warnings.iter().filter(|s|s.starts_with("Mixed-vocal conditioning")).cloned());
+        out.midi.warnings.extend(self.midi.warnings.iter().filter(|s|s.starts_with("Mixed-vocal conditioning")||s.starts_with("Tempo analysis:")).cloned());
         Ok(out)
     }
     /// Recompute from cached full-song evidence (retaining context), then
