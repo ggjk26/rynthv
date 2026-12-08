@@ -311,6 +311,22 @@ def check_python():
             "Existing Python 3.14 installations can be kept."
         )
 
+# Acquisition is independent of the inference stack; do not import Torch.
+DOWNLOAD_ACTIONS = {"download", "download_demucs", "download_rmvpe",
+                    "install_downloader", "probe_downloader"}
+
+def check_downloader_python():
+    if not (3, 10) <= sys.version_info[:2] <= (3, 14):
+        raise RuntimeError(f"Unsupported downloader Python: {sys.version.split()[0]} ({sys.executable}); use Python 3.10–3.14.")
+
+def probe_downloader(mode):
+    check_downloader_python()
+    if mode == "install":
+        import pip
+    else:
+        from huggingface_hub import snapshot_download, hf_hub_download
+    print("Model downloader Python:", sys.executable, sys.version.split()[0], flush=True)
+
 def device_info(requested):
     import torch
     cuda = torch.cuda.is_available()
@@ -1528,7 +1544,9 @@ def rosvot(root, audio, output, threshold, labels_path):
 
 def main():
     action, *args = sys.argv[1:]
-    if action not in ("rosvot", "rosvot_probe", "rosvot_setup", "rosvot_install_helper"):
+    if action in DOWNLOAD_ACTIONS:
+        check_downloader_python()
+    elif action not in ("rosvot", "rosvot_probe", "rosvot_setup", "rosvot_install_helper"):
         check_python()
     if action == "resident":
         resident_loop(*args)
@@ -1538,9 +1556,12 @@ def main():
         probe(*args)
     elif action == "install":
         install()
+    elif action == "probe_downloader":
+        probe_downloader(*args)
     elif action == "install_downloader":
         import subprocess
-        subprocess.check_call([sys.executable,"-m","pip","install","huggingface_hub"])
+        subprocess.check_call([sys.executable,"-m","pip","--isolated","install","huggingface_hub>=0.34,<2"])
+        probe_downloader("download")
         print("Hugging Face downloader ready",flush=True)
     elif action == "download":
         download(*args)
