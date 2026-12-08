@@ -509,6 +509,24 @@ pub fn export(file: &MidiFile, path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
+    fn corrected_tempo_preserves_seconds_and_cached_segmentation(){
+        let cancel=AtomicBool::new(false);
+        let hz=vec![Some(440.0);100];
+        let mut result=from_f0_with_onsets(Path::new("tempo.wav"),hz,1.0,None,Options::default(),&cancel,None).unwrap();
+        let source=result.midi.tracks[0].notes[0].clone();
+        let start=result.midi.time.seconds_at(source.onset);
+        let end=result.midi.time.seconds_at(source.onset+source.duration);
+        assert!(result.set_tempo_markers(&[(0.0,100.0),(0.5,180.0)]).is_ok());
+        let note=&result.midi.tracks[0].notes[0];
+        assert!((result.midi.time.seconds_at(note.onset)-start).abs()<1e-6);
+        assert!((result.midi.time.seconds_at(note.onset+note.duration)-end).abs()<1e-6);
+        let resegmented=result.resegment(result.segmentation_settings(),&cancel).unwrap();
+        assert_eq!(resegmented.midi.time,result.midi.time);
+        assert!(result.set_tempo_markers(&[(0.0,100.0),(0.5,0.0)]).is_err());
+        assert!(result.set_tempo_markers(&[(0.0,100.0),(0.7,120.0),(0.6,130.0)]).is_err());
+        assert_eq!(result.midi.time,resegmented.midi.time);
+    }
+    #[test]
     fn midi_export_retains_tempo_events_inside_notes(){
         let mut time=TimeAxis::default();
         let change=time.position_at(0.5);
