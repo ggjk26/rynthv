@@ -5,6 +5,65 @@ use super::{Label,MidiNote,TimeAxis,median};
 use std::sync::atomic::{AtomicBool,Ordering};
 
 pub(super) struct Boundaries{flags:Vec<bool>,reattacks:Vec<bool>,lyrics:Vec<bool>}
+/// Local articulation regimes, not a semantic rap/genre classifier.
+/// 10 ms input; analyse overlapping 1.6 s windows every 200 ms.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum Passage{Sustained,Rapid,SpeechLike}
+pub(super) struct PassageMap{blocks:Vec<Passage>}
+impl PassageMap{
+    const STEP:usize=20;
+    pub(super) fn analyze(frames:&[Option<f32>],boundary:&Boundaries,cancel:&AtomicBool)->Result<Self,String>{
+        let mut blocks=Vec::new();
+        for center in (0..frames.len()).step_by(Self::STEP){
+            if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+            let a=center.saturating_sub(80);let b=(center+80).min(frames.len());
+            let n=b-a;
+            if n<40{blocks.push(Passage::Sustained);continue;}
+            let rate=100.0/n as f64;
+            let lyrics=boundary.lyrics[a..b].iter().filter(|&&v|v).count() as f64*rate;
+            let attacks=boundary.reattacks[a..b].iter().filter(|&&v|v).count() as f64*rate;
+            let voiced=frames[a..b].iter().flatten().count() as f64/n as f64;
+            let mut steps=0;let mut motion=0;let mut adjacent=0;
+            for k in (a+3)..b.saturating_sub(3){
+                if let (Some(x),Some(y))=(frames[k-1],frames[k]){
+                    adjacent+=1;
+                    if (x-y).abs()>=0.35{motion+=1;}
+                    if (x-y).abs()>=0.9
+                        &&plateau(&frames[k-3..k],0.45).is_some()
+                        &&plateau(&frames[k..k+3],0.45).is_some(){steps+=1;}
+                }
+            }
+            let step_rate=steps as f64*rate;
+            let rough=motion as f64/adjacent.max(1) as f64;
+            // Require independent acoustic evidence before shortening notes.
+            // A dense text string alone cannot turn a sustained note into rap.
+            let dense=lyrics>=4.0&&(attacks>=1.5||step_rate>=2.5||(rough>=0.20&&voiced>=0.30));
+            let fast=dense||step_rate>=4.0;
+            blocks.push(if dense&&rough>=0.20&&voiced>=0.30&&step_rate<3.0{Passage::SpeechLike}
+                else if fast{Passage::Rapid}else{Passage::Sustained});
+        }
+        // Reject isolated one-block classifications; no forced note cuts.
+        let raw=blocks.clone();
+        for i in 0..raw.len(){
+            if raw[i]!=Passage::Sustained
+                && !i.checked_sub(1).is_some_and(|j|raw[j]!=Passage::Sustained)
+                && !raw.get(i+1).is_some_and(|p|*p!=Passage::Sustained){blocks[i]=Passage::Sustained;}
+        }
+        Ok(Self{blocks})
+    }
+    pub(super) fn at(&self,i:usize)->Passage{
+        self.blocks.get(i/Self::STEP).copied().unwrap_or(Passage::Sustained)
+    }
+    fn target(&self,i:usize,base:usize)->usize{
+        match self.at(i){Passage::Sustained=>base,Passage::Rapid=>base.min(6),Passage::SpeechLike=>base.min(5)}
+    }
+    pub(super) fn rapid_seconds(&self)->f64{
+        self.blocks.iter().filter(|&&p|p!=Passage::Sustained).count() as f64*0.2
+    }
+    pub(super) fn speech_seconds(&self)->f64{
+        self.blocks.iter().filter(|&&p|p==Passage::SpeechLike).count() as f64*0.2
+    }
+}
 impl Boundaries{
     pub(super) fn new(count:usize,labels:&[Label],onsets:Option<&[f32]>)->Self{
         let mut flags=vec![false;count];
@@ -97,10 +156,8 @@ fn returning_excursion(frames:&[Option<f32>],j:usize,end:usize,center:f32,candid
 /// evidence-supported fast path. A minimum note duration is never relaxed
 /// solely because the audio contains fast vibrato.
 pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration:f64,boundary:&Boundaries,cancel:&AtomicBool)->Result<Vec<MidiNote>,String>{
-    let target=target.max(3);
-    let short=target.div_ceil(2).clamp(3,8).min(target);
-    let fast=target.clamp(3,16);
-    let slow=target.clamp(16,24);
+    let base=target.max(3);
+    let passages=PassageMap::analyze(frames,boundary,cancel)?;
     let mut notes=Vec::new();
     let mut i=0;
     while i<frames.len(){
@@ -112,6 +169,10 @@ pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration
         let mut start=island;
         let mut supported=boundary.near(start,2);
         while start<end{
+            let target=passages.target(start,base);
+            let short=target.div_ceil(2).clamp(3,8).min(target);
+            let fast=target.clamp(3,16);
+            let slow=target.clamp(16,24);
             let initial=(start+if supported{short}else{fast}).min(end);
             let center=median(frames[start..initial].iter().flatten().copied().collect()).unwrap();
             let mut cut=end;
@@ -152,7 +213,7 @@ pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration
                 }
                 // Fast mode: retain abrupt 30–60 ms stable steps even if ASR
                 // misses a syllable. Smooth vibrato cannot satisfy this step.
-                if target<=6&&j>=start+short&&j+short<=end {
+                if (target<=6||passages.at(j)!=Passage::Sustained)&&j>=start+short&&j+short<=end {
                     if let (Some(a),Some(b))=(plateau(&frames[j-short..j],0.45),plateau(&frames[j..j+short],0.45)){
                         if (a-b).abs()>=1.0&&(frames[j].unwrap()-frames[j-1].unwrap()).abs()>=0.9{
                             cut=j;cut_supported=true;break;
@@ -237,6 +298,27 @@ pub(super) fn recover_voiced_labels(notes:&mut Vec<MidiNote>,frames:&[Option<f32
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn passage_map_distinguishes_rapid_steps_from_sustained_vibrato(){
+        let mut frames:Vec<_>=(0..300).map(|i|Some(60.0+0.5*(i as f32*std::f32::consts::TAU/20.0).sin())).collect();
+        frames.extend((0..300).map(|i|Some(if (i/5)%2==0{62.0}else{64.0})));
+        let boundary=Boundaries::new(frames.len(),&[],None);
+        let map=PassageMap::analyze(&frames,&boundary,&AtomicBool::new(false)).unwrap();
+        assert_eq!(map.at(140),Passage::Sustained);
+        assert_eq!(map.at(440),Passage::Rapid);
+        assert_eq!(map.target(140,12),12);
+        assert_eq!(map.target(440,12),6);
+        let notes=segment(&frames,12,&TimeAxis::default(),6.0,&boundary,&AtomicBool::new(false)).unwrap();
+        assert!(notes.iter().filter(|n|TimeAxis::default().seconds_at(n.onset)>3.8).count()>12);
+    }
+    #[test]
+    fn dense_text_without_acoustic_evidence_does_not_trigger_rapid_mode(){
+        let frames=vec![Some(60.0);300];
+        let labels:Vec<_>=(0..20).map(|i|Label{start:i as f64*0.12,end:i as f64*0.12+0.1,text:"a".into()}).collect();
+        let boundary=Boundaries::new(frames.len(),&labels,None);
+        let map=PassageMap::analyze(&frames,&boundary,&AtomicBool::new(false)).unwrap();
+        assert_eq!(map.rapid_seconds(),0.0);
+    }
     #[test]
     fn voiced_label_recovery_preserves_silence_and_existing_notes(){
         let time=TimeAxis::default();
