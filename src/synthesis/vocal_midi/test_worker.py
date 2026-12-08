@@ -12,6 +12,17 @@ from slicing import plan_slices, merge_labels
 from lyrics_match import assign_reference,stitch_reference
 
 class WorkerTests(unittest.TestCase):
+    def test_synthetic_octave_filter_keeps_only_supported_octaves(self):
+        import numpy as np
+        import qwen
+        hz=np.array([[440., 493.88, 220., 880.], [330., 392., 0., 0.], [0., 0., 0., 0.]], dtype=np.float32)
+        salience=np.array([[1., .95, .85, .8], [1., .95, 0., 0.], [0., 0., 0., 0.]], dtype=np.float32)
+        qwen.restrict_synthetic_octaves(hz,salience)
+        np.testing.assert_allclose(hz[0], [440., 220., 880., 0.])
+        np.testing.assert_allclose(salience[0], [1., .85, .8, 0.])
+        np.testing.assert_allclose(hz[1], [330., 0., 0., 0.])
+        self.assertFalse(np.any(hz[2]))
+
     def test_downloader_does_not_require_inference_python(self):
         import qwen
         from unittest.mock import patch, Mock
