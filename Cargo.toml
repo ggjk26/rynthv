@@ -49,6 +49,9 @@ eframe = { version = "=0.36.2", default-features = false, features = ["android-n
 wgpu = { version = "=30.0.1", default-features = false, features = ["vulkan", "gles"] }
 android-activity = { version = "=0.6.1", features = ["native-activity"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "=0.2.190"
+
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "=30.0.1", default-features = false, features = ["dx12", "vulkan"] }
 

@@ -1,6 +1,8 @@
 //! Android NativeActivity entry and the landscape touch workspace.
+mod context;
 mod library;
 mod roll;
+mod timing;
 
 use crate::{
     editor::Editor,
@@ -59,13 +61,15 @@ struct Mobile {
     message: String,
     adapter: String,
     pending_open: Option<library::ProjectAction>,
+    model_picker: Option<timing::Picker>,
+    context_files: Vec<PathBuf>,
     draft: PathBuf,
     saved_revision: u64,
 }
 
 impl Mobile {
     fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Result<Self, std::io::Error> {
-        for dir in ["Projects", "SV1", "SV2", "Flat", "Models"] {
+        for dir in ["Projects", "SV1", "SV2", "Flat", "Models", "Contexts"] {
             std::fs::create_dir_all(root.join(dir))?;
         }
         let ctx = &cc.egui_ctx;
@@ -128,6 +132,8 @@ impl Mobile {
             message: errors.join("\n"),
             adapter,
             pending_open: None,
+            model_picker: None,
+            context_files: Vec::new(),
         })
     }
     fn update_lyric(&mut self) {

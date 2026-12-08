@@ -99,126 +99,45 @@ impl VoiceCatalog {
             }
             return Ok(catalog);
         }
-        for path in super::nofs::paths(root)? {
-            match entry_nofs(&path, flat_models, flat_timing) {
-                Ok(entry) => catalog.entries.push(entry),
-                Err(error) => catalog.warnings.push(format!(
-                    "声库文件 {} 解析失败：{error}", path.display()
-                )),
-            }
-        }
         let metadata = MetadataIndex::load(root);
-        // Also accept a standalone, human-named folder containing DNNI
-        // models (common in manually extracted voicebank collections).
-        // Official UUID/revision installations remain handled below.
-        match dnni::scan_named(root, &metadata, sv2_duration) {
-            Ok(Some(entry)) => catalog.entries.push(entry),
-            Ok(None) => {}
-            Err(error) => catalog.warnings.push(format!(
-                "无法检查独立声库目录 {}：{error}", root.display()
-            )),
-        }
-        for database in fs::read_dir(root)? {
-            let database = match database {
-                Ok(database) => database,
+        let mut pending = vec![(root.to_owned(), 0usize)];
+        while let Some((directory, depth)) = pending.pop() {
+            let items = match fs::read_dir(&directory) {
+                Ok(items) => items,
+                Err(error) if directory == root => return Err(error.into()),
                 Err(error) => {
-                    catalog.warnings.push(format!(
-                        "无法枚举声库目录 {}：{error}", root.display()
-                    ));
+                    catalog.warnings.push(format!("无法读取 {}：{error}", directory.display()));
                     continue;
                 }
             };
-            match database.file_type() {
-                Ok(kind) if kind.is_dir() => {}
-                Ok(_) => continue,
-                Err(error) => {
-                    catalog.warnings.push(format!(
-                        "无法访问声库目录 {}：{error}", database.path().display()
-                    ));
-                    continue;
+            let mut has_nofs = false;
+            let mut has_dnni = false;
+            for item in items {
+                let (path, kind) = match item.and_then(|entry| Ok((entry.path(), entry.file_type()?))) {
+                    Ok(item) => item,
+                    Err(error) => {
+                        catalog.warnings.push(format!("无法枚举 {}：{error}", directory.display()));
+                        continue;
+                    }
+                };
+                if kind.is_dir() {
+                    if depth < 8 { pending.push((path, depth + 1)); }
+                } else if super::nofs::is_file(&path) {
+                    has_nofs = true;
+                    match entry_nofs(&path, flat_models, flat_timing) {
+                        Ok(entry) => catalog.entries.push(entry),
+                        Err(error) => catalog.warnings.push(format!("声库文件 {}：{error}", path.display())),
+                    }
+                } else if super::dnni_location::is_model(&path) {
+                    has_dnni = true;
                 }
             }
-            if let Ok(database_id) = uuid::Uuid::parse_str(&database.file_name().to_string_lossy()) {
-                if let Err(error) = dnni::scan(&database.path(), database_id, &mut catalog, &metadata, sv2_duration) {
-                    catalog.warnings.push(format!(
-                        "声库 {} 的模型版本扫描失败：{error}", database.path().display()
-                    ));
-                }
-            } else {
-                match dnni::scan_named(&database.path(), &metadata, sv2_duration) {
+            if has_dnni && !has_nofs {
+                match dnni::scan_named(&directory, &metadata, sv2_duration) {
                     Ok(Some(entry)) => catalog.entries.push(entry),
                     Ok(None) => {}
-                    Err(error) => catalog.warnings.push(format!(
-                        "无法检查独立声库目录 {}：{error}", database.path().display()
-                    )),
+                    Err(error) => catalog.warnings.push(format!("无法检查声库 {}：{error}", directory.display())),
                 }
-            }
-            match super::nofs::paths(&database.path()) {
-                Ok(paths) => {
-                    for path in paths {
-                        match entry_nofs(&path, flat_models, flat_timing) {
-                            Ok(entry) => catalog.entries.push(entry),
-                            Err(error) => catalog.warnings.push(format!(
-                                "声库文件 {} 解析失败：{error}", path.display()
-                            )),
-                        }
-                    }
-                }
-                Err(error) => catalog.warnings.push(format!(
-                    "无法读取声库目录 {}：{error}",
-                    database.path().display()
-                )),
-            }
-            // Flat managers may install a voice in a revision subdirectory,
-            // while SV2 uses the same nesting for DNNI files.
-            // A broken/unreadable Flat subdirectory must not hide every
-            // other installed voicebank from the library catalog.
-            match fs::read_dir(database.path()) {
-                Ok(revisions) => {
-                    for revision in revisions {
-                        let revision = match revision {
-                            Ok(revision) => revision,
-                            Err(error) => {
-                                catalog.warnings.push(format!(
-                                    "无法枚举声库版本目录 {}：{error}",
-                                    database.path().display()
-                                ));
-                                continue;
-                            }
-                        };
-                        match revision.file_type() {
-                            Ok(kind) if kind.is_dir() => {}
-                            Ok(_) => continue,
-                            Err(error) => {
-                                catalog.warnings.push(format!(
-                                    "无法识别声库版本目录 {}：{error}",
-                                    revision.path().display()
-                                ));
-                                continue;
-                            }
-                        }
-                        match super::nofs::paths(&revision.path()) {
-                            Ok(paths) => {
-                                for path in paths {
-                                    match entry_nofs(&path, flat_models, flat_timing) {
-                                        Ok(entry) => catalog.entries.push(entry),
-                                        Err(error) => catalog.warnings.push(format!(
-                                            "声库文件 {} 解析失败：{error}", path.display()
-                                        )),
-                                    }
-                                }
-                            }
-                            Err(error) => catalog.warnings.push(format!(
-                                "无法读取声库版本目录 {}：{error}",
-                                revision.path().display()
-                            )),
-                        }
-                    }
-                }
-                Err(error) => catalog.warnings.push(format!(
-                    "无法枚举声库子目录 {}：{error}",
-                    database.path().display()
-                )),
             }
         }
         catalog.deduplicate_locations();

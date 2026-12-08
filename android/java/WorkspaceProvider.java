@@ -21,7 +21,7 @@ public final class WorkspaceProvider extends DocumentsProvider {
 
     @Override public boolean onCreate() {
         root = new File(getContext().getFilesDir(), "Workspace");
-        for (String dir : new String[]{"Projects", "SV1", "SV2", "Flat", "Models"}) {
+        for (String dir : new String[]{"Projects", "SV1", "SV2", "Flat", "Models", "Contexts"}) {
             File f = new File(root, dir);
             if (!f.mkdirs() && !f.isDirectory()) return false;
         }

@@ -8,7 +8,7 @@ impl Editor {
         &mut self,
         track_id: crate::model::EntityId,
         reference_id: crate::model::EntityId,
-        singer: Option<(&str, &str, u32)>,
+        singer: Option<(&str, &str, &str)>,
     ) -> Result<(), String> {
         let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) else {
             return Err("目标音轨不存在".into());
@@ -53,7 +53,7 @@ impl Editor {
     pub fn set_references_voice(
         &mut self,
         ids: &std::collections::BTreeSet<crate::model::EntityId>,
-        singer: Option<(&str, &str, u32)>,
+        singer: Option<(&str, &str, &str)>,
     ) -> Result<(), String> {
         if ids.is_empty() {
             return Ok(());
@@ -99,7 +99,7 @@ impl Editor {
     pub fn set_tracks_voice(
         &mut self,
         ids: &std::collections::BTreeSet<crate::model::EntityId>,
-        singer: Option<(&str, &str, u32)>,
+        singer: Option<(&str, &str, &str)>,
     ) -> Result<(), String> {
         if ids.is_empty() {
             return Ok(());
@@ -138,7 +138,7 @@ impl Editor {
         Ok(())
     }
 
-    pub fn set_track_voice(&mut self, singer: Option<(&str, &str, u32)>) -> Result<(), String> {
+    pub fn set_track_voice(&mut self, singer: Option<(&str, &str, &str)>) -> Result<(), String> {
         if self.current_track().is_instrumental() {
             return Err("伴奏轨不能设置歌手".into());
         }

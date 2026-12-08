@@ -117,9 +117,10 @@ impl FlatVoice {
             None => self.neutral_style()
                 .ok_or_else(|| VoiceError::new("Flat 声库不包含可使用的唱法向量"))?,
         };
-        let phoneset = self.phoneset.clone()
-            .unwrap_or_else(|| language.phoneme_alphabet().to_owned());
-        if phoneset != language.phoneme_alphabet() {
+        let alphabet = language.phoneme_alphabet();
+        if let Some(phoneset) = self.phoneset.as_deref()
+            && !phoneset.trim().eq_ignore_ascii_case(alphabet)
+            && !phoneset.trim().eq_ignore_ascii_case(language.phone_set()) {
             return Err(VoiceError::new(format!(
                 "Flat 的音素字母表 {phoneset} 与默认语言 {} 不匹配",
                 language.id()
@@ -127,7 +128,7 @@ impl FlatVoice {
         }
         Ok(FlatConditioning {
             language,
-            phoneset,
+            phoneset: alphabet.to_owned(),
             style_name: style.name.clone(),
             acoustic_speaker: speaker.map(|s| s.vector.clone()),
             acoustic_style: style.vector.clone(),
@@ -152,12 +153,13 @@ impl FlatVoice {
     /// Only parses a self-contained text NOFS-JSON file. Model references are
     /// inspectable without reading their contents.
     pub fn open(path: &Path, model_root: Option<&Path>) -> Result<Self> {
-        let inferred_root = model_root.is_none()
-            .then(|| Self::nearby_model_root(path))
-            .flatten();
+        let inferred_root = Self::nearby_model_root(path);
         let local = path.parent().filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let model_root = model_root.or(inferred_root.as_deref()).unwrap_or(local);
+        let mut roots = Vec::new();
+        for root in model_root.into_iter().chain(inferred_root.as_deref()).chain([local]) {
+            if !roots.contains(&root) { roots.push(root); }
+        }
         let value = read_json(path)?;
         let object = value.as_object().ok_or_else(|| {
             VoiceError::new("Flat NOFS-JSON 顶层必须是对象")
@@ -193,19 +195,13 @@ impl FlatVoice {
                 }
                 continue;
             };
-            let path = locate_model(model_root, &id, folder);
+            let path = roots.iter().find_map(|root| locate_model(root, &id, folder));
             models.push(FlatModelReference {
                 role, id, installed: path.is_some(), path,
             });
         }
-        if !model_root.is_dir() {
-            notes.push(format!("Flat 模型目录不存在：{}", model_root.display()));
-        } else {
-            for model in &models {
-                if !model.installed {
-                    notes.push(format!("未定位到 {} 模型 {}", model.role, model.id));
-                }
-            }
+        for model in &models {
+            if !model.installed { notes.push(format!("未定位到 {} 模型 {}", model.role, model.id)); }
         }
 
         let styles = match object.get("styles") {
@@ -281,15 +277,11 @@ impl FlatVoice {
             if ancestor.file_name()
                 .is_some_and(|name| name.eq_ignore_ascii_case("databases"))
             {
-                let root = ancestor.parent()?.join("models");
-                if root.is_dir() {
-                    return Some(root);
-                }
+                if let Some(root) = model_folder(ancestor.parent()?, "models") { return Some(root); }
                 break;
             }
         }
-        let local = path.parent()?.join("models");
-        local.is_dir().then_some(local)
+        model_folder(path.parent()?, "models")
     }
 }
 
@@ -427,6 +419,14 @@ fn verify_model_id(text: &str, field: &str) -> Result<String> {
     Ok(text.to_ascii_lowercase())
 }
 
+fn model_folder(root: &Path, name: &str) -> Option<PathBuf> {
+    let exact = root.join(name);
+    if exact.is_dir() { return Some(exact); }
+    fs::read_dir(root).ok()?.flatten()
+        .find(|entry| entry.file_name().eq_ignore_ascii_case(name) && entry.path().is_dir())
+        .map(|entry| entry.path())
+}
+
 /// Read-only discovery of locally installed model dependencies, not a
 /// statement that any Flat stage can be executed by this synthesizer.
 pub(in crate::synthesis::voice) fn locate_model(
@@ -444,7 +444,7 @@ pub(in crate::synthesis::voice) fn locate_model(
     ];
     let extension_name = format!("{id}.dnni");
     for parent in std::iter::once(root.to_path_buf())
-        .chain(folders.into_iter().map(|folder| root.join(folder)))
+        .chain(folders.into_iter().filter_map(|folder| model_folder(root, folder)))
     {
         for name in [extension_name.as_str(), id] {
             let direct = parent.join(name);

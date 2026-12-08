@@ -75,7 +75,7 @@ pub fn context_menu(app: &mut App, ui: &mut Ui, reference: &GroupRef) {
             .map(|entry| (
                 entry.database_id.clone(),
                 entry.display_name.clone(),
-                entry.revision,
+                entry.project_version(),
             ))
             .collect::<Vec<_>>()
     }).unwrap_or_default();
@@ -121,7 +121,7 @@ pub fn context_menu(app: &mut App, ui: &mut Ui, reference: &GroupRef) {
                 app.commit_lyric();
                 app.commit_phoneme_text();
                 if let Err(error) = app.editor.set_references_voice(
-                    &targets, Some((id, name, *revision))
+                    &targets, Some((id, name, revision))
                 ) {
                     app.error = Some(error);
                 }

@@ -3,6 +3,11 @@ use crate::{model::singer_database, synthesis::settings::VoiceSelection};
 use serde_json::Value;
 
 impl VoiceCatalogEntry {
+    pub fn project_version(&self) -> String {
+        self.version_label.clone().filter(|label| !label.is_empty())
+            .unwrap_or_else(|| self.revision.to_string())
+    }
+
     pub fn selection(&self) -> VoiceSelection {
         VoiceSelection {
             database_id: self.database_id.clone(),
@@ -54,11 +59,16 @@ impl VoiceCatalog {
             Some(version)
         };
         let numeric_revision = requested.and_then(|text| text.parse::<u32>().ok());
+        // Flat and unpacked SV2 identities encode the installation path. A project
+        // copied to another device may keep a now-unresolvable local identity.
+        let portable_family = ["svflat:", "sv2-local:"].into_iter().find(|prefix|
+            id.starts_with(prefix) && !name.is_empty() && !self.entries.iter().any(|e| e.database_id == id)
+        );
         let matches: Vec<_> = self
             .entries
             .iter()
             .filter(|e| {
-                (id.is_empty() || e.database_id == id)
+                (id.is_empty() || e.database_id == id || portable_family.is_some_and(|prefix| e.database_id.starts_with(prefix)))
                     && (name.is_empty() || e.display_name == name)
                     && requested.is_none_or(|text| {
                         // Where available, the manifest's original label is
@@ -70,7 +80,7 @@ impl VoiceCatalog {
                     })
             })
             .collect();
-        if id.is_empty()
+        if (id.is_empty() || portable_family.is_some())
             && matches.iter().any(|e| {
                 matches
                     .first()

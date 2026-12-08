@@ -41,7 +41,7 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, track: &Track) {
     let available_voices = app.synthesis.library.catalog().map(|catalog| {
         catalog.entries.iter()
             .filter(|entry| entry.availability.is_loadable())
-            .map(|entry| (entry.database_id.clone(), entry.display_name.clone(), entry.revision))
+            .map(|entry| (entry.database_id.clone(), entry.display_name.clone(), entry.project_version()))
             .collect::<Vec<_>>()
     }).unwrap_or_default();
     response.context_menu(|ui| {
@@ -80,7 +80,7 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, track: &Track) {
                     if ui.button(format!("{name} · {revision}")).clicked() {
                         app.commit_lyric();
                         app.commit_phoneme_text();
-                        if let Err(error) = app.editor.set_tracks_voice(&targets, Some((id, name, *revision))) {
+                        if let Err(error) = app.editor.set_tracks_voice(&targets, Some((id, name, revision))) {
                             app.error = Some(error);
                         }
                         ui.close();

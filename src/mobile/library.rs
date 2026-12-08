@@ -52,6 +52,7 @@ impl Mobile {
                 }
             });
             ui.collapsing("当前音轨声库", |ui| self.voices(ui));
+            ui.collapsing("共享时长模型", |ui| self.timing_models(ui));
         });
     }
 
@@ -112,21 +113,47 @@ impl Mobile {
             ui.label(err);
         }
         if let Some(catalog) = self.runtime.library.catalog_snapshot() {
+            if !catalog.warnings.is_empty() {
+                ui.collapsing("扫描提示", |ui| {
+                    for warning in &catalog.warnings {
+                        ui.label(warning);
+                    }
+                });
+            }
             for entry in &catalog.entries {
-                let label = format!("{} · {}", entry.display_name, entry.revision);
-                if ui
-                    .add_enabled(entry.availability.is_loadable(), Button::new(label))
-                    .clicked()
+                let label = format!("{} · {}", entry.display_name, entry.project_version());
+                if let crate::synthesis::voice::VoiceAvailability::Unsupported(reason) =
+                    &entry.availability
+                {
+                    ui.collapsing(format!("{label} · 不可用"), |ui| {
+                        ui.label(reason);
+                        for dependency in &entry.model_dependencies {
+                            ui.label(dependency);
+                        }
+                    });
+                    continue;
+                }
+                let key = entry.selection();
+                if self.runtime.can_import_context(&key)
+                    && ui.small_button(format!("导入 {label} 的上下文…")).clicked()
+                {
+                    self.choose_context(key.clone());
+                }
+                if let Some(error) = self.runtime.voice_error(&key) {
+                    ui.label(error);
+                }
+                if ui.button(label).clicked()
                     && let Err(e) = self.editor.set_track_voice(Some((
                         &entry.database_id,
                         &entry.display_name,
-                        entry.revision,
+                        &entry.project_version(),
                     )))
                 {
                     self.message = e;
                 }
             }
         }
+        self.context_ui(ui);
         ui.label(
             "在系统文件管理器的 RynthV 中放入 SV1、SV2 或 Flat 声库。Flat 的共享模型放在 Models。",
         );

@@ -3061,6 +3061,7 @@ dependencies = [
  "egui_extras",
  "find-msvc-tools",
  "image",
+ "libc",
  "midly",
  "num-bigint",
  "num-complex",

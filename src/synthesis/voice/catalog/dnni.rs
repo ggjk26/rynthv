@@ -1,65 +1,9 @@
 use super::{
-    VoiceAvailability, VoiceCatalog, VoiceCatalogEntry, find_artwork, find_background,
+    VoiceAvailability, VoiceCatalogEntry, find_artwork, find_background,
     metadata::MetadataIndex, resource,
 };
 use crate::synthesis::voice::{Result, dnni_location, format::FormatContext};
-use std::{fs, path::Path};
-
-pub(super) fn scan(
-    database: &Path,
-    database_id: uuid::Uuid,
-    catalog: &mut VoiceCatalog,
-    metadata: &MetadataIndex,
-    duration_override: Option<&Path>,
-) -> Result<()> {
-    let revisions = match fs::read_dir(database) {
-        Ok(revisions) => revisions,
-        Err(error) => {
-            catalog
-                .warnings
-                .push(format!("无法读取声库 {database_id}：{error}"));
-            return Ok(());
-        }
-    };
-    for revision in revisions {
-        let revision = match revision.and_then(|entry| Ok((entry.file_type()?, entry))) {
-            Ok((kind, entry)) if kind.is_dir() => entry,
-            Ok(_) => continue,
-            Err(error) => {
-                catalog
-                    .warnings
-                    .push(format!("无法检查声库 {database_id} 的版本目录：{error}"));
-                continue;
-            }
-        };
-        let Ok(version) = revision.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        // A revision containing NOFS is catalogued by its explicit file.
-        match is_dnni_voice_directory(&revision.path()) {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(error) => {
-                catalog.warnings.push(format!(
-                    "无法检查声库版本目录 {}：{error}",
-                    revision.path().display()
-                ));
-                continue;
-            }
-        }
-        if let Some(entry) = entry(
-            &revision.path(),
-            database_id.to_string(),
-            Some(version),
-            metadata,
-            duration_override,
-        ) {
-            catalog.entries.push(entry);
-        }
-    }
-
-    Ok(())
-}
+use std::path::Path;
 
 /// Detect directly extracted SV2 voice folders without requiring an
 /// installer-generated UUID/version directory. A folder with NOFS/Flat data
@@ -69,9 +13,6 @@ pub(super) fn scan_named(
     metadata: &MetadataIndex,
     duration_override: Option<&Path>,
 ) -> Result<Option<VoiceCatalogEntry>> {
-    if !is_dnni_voice_directory(directory)? {
-        return Ok(None);
-    }
     let (id, revision) = dnni_location::identify(directory)?;
     Ok(entry(directory, id, revision, metadata, duration_override))
 }
@@ -194,16 +135,4 @@ fn apply_display_metadata(
             entry.icon_path.clone_from(&display.icon_path);
         }
     }
-}
-
-fn is_dnni_voice_directory(directory: &Path) -> Result<bool> {
-    if !super::super::nofs::paths(directory)?.is_empty() {
-        return Ok(false);
-    }
-    for item in fs::read_dir(directory)? {
-        if dnni_location::is_model(&item?.path()) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }

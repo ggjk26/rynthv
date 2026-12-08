@@ -49,10 +49,11 @@ impl App {
             return;
         }
         let name = entry.display_name.clone();
+        let version = entry.project_version();
         self.commit_lyric();
         if let Err(error) =
             self.editor
-                .set_track_voice(Some((&selection.database_id, &name, selection.revision)))
+                .set_track_voice(Some((&selection.database_id, &name, &version)))
         {
             self.error = Some(error);
             return;
