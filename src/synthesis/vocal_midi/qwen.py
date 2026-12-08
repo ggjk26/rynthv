@@ -301,7 +301,15 @@ def resident_loop(directory, idle_seconds=120):
 
 def check_python():
     if not (3, 10) <= sys.version_info[:2] <= (3, 13):
-        raise RuntimeError("Use a dedicated Python 3.10–3.13 environment (3.12 recommended).")
+        version = ".".join(map(str, sys.version_info[:3]))
+        raise RuntimeError(
+            f"Incompatible Python {version}: {sys.executable}. "
+            "Qwen/ForcedAligner and Demucs require Python 3.10–3.13 (3.12 recommended). "
+            "Choose a Python 3.12 environment in Vocal-to-MIDI settings, or clear "
+            "the selected interpreter to enable automatic discovery. "
+            "On Windows, RynthV Setup provides RynthVRuntime\\cuda312\\Scripts\\python.exe. "
+            "Existing Python 3.14 installations can be kept."
+        )
 
 def device_info(requested):
     import torch
