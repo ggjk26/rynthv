@@ -81,6 +81,8 @@ fn worker_stage(args:&[OsString])->String{
         "rmvpe"=>"RMVPE: pitch analysis".into(),
         "finalize_rmvpe"=>"RMVPE: finalizing pitch".into(),
         "transcribe"=>"Qwen: lyric recognition / alignment".into(),
+        "converted_transcribe"=>"Vocal2Midi: converted Qwen lyric recognition".into(),
+        "align_converted"=>"Qwen ForcedAligner: align converted ASR slices".into(),
         "align_text"=>"Qwen: aligning known lyrics".into(),
         _=>action.into_owned(),
     }
@@ -96,6 +98,13 @@ pub struct Config {
     pub root: PathBuf,
     /// Read-only discovery root, e.g. an existing Vocal2Midi installation.
     pub shared_models: PathBuf,
+    /// Optional, explicitly trusted Vocal2Midi ASR runtime. The original
+    /// Qwen ForcedAligner remains in RynthV's independent Python environment.
+    pub converted_asr: bool,
+    pub converted_root: PathBuf,
+    pub converted_python: PathBuf,
+    pub converted_model: PathBuf,
+    pub converted_device: String,
     pub auto_download:bool,
     pub reuse_models:bool,
     pub reuse_idle_seconds:u32,
@@ -129,7 +138,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), shared_models: PathBuf::new(), auto_download:true, reuse_models:true, reuse_idle_seconds:300, asr_batch_size:2, asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
+        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), shared_models: PathBuf::new(), converted_asr:false, converted_root:PathBuf::new(), converted_python:PathBuf::new(), converted_model:PathBuf::new(), converted_device:"cpu".into(), auto_download:true, reuse_models:true, reuse_idle_seconds:300, asr_batch_size:2, asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
     }
 }
 impl Config {
@@ -217,17 +226,66 @@ impl Config {
             && !self.rosvot_python.as_os_str().is_empty() && self.rosvot_config().python_path().is_ok()
     }
     pub fn rosvot_config(&self) -> Self { let mut c = self.clone(); c.python = self.rosvot_python.clone(); c }
-    pub fn uses_tifa(&self)->bool{self.aligner=="tifa"}
+    pub fn converted_root_path(&self)->Result<PathBuf,String>{
+        let root=if self.converted_root.as_os_str().is_empty(){&self.shared_models}else{&self.converted_root};
+        let root=absolute_path(root)?;
+        let root=if root.join("inference/qwen3asr_dml/runtime.py").is_file(){root}
+            else if let Some(parent)=root.parent().filter(|p|p.join("inference/qwen3asr_dml/runtime.py").is_file()){parent.to_owned()}
+            else{return Err("Select the trusted Vocal2Midi installation containing inference/qwen3asr_dml/runtime.py".into());};
+        Ok(root)
+    }
+    pub fn converted_asr_path(&self)->Result<PathBuf,String>{
+        if !self.converted_model.as_os_str().is_empty(){
+            let path=absolute_path(&self.converted_model)?;
+            return resolve_converted_folder(&path).ok_or_else(||format!("Missing converted ASR graph/decoder files at {}",path.display()));
+        }
+        let mut roots=self.roots();
+        if let Ok(root)=self.converted_root_path(){roots.insert(0,root.join("models"));roots.insert(1,root.join("experiments"));}
+        for root in roots {
+            for candidate in [root.clone(),root.join("Qwen3-ASR-1.7B-dml"),root.join("Qwen3-ASR-0.6B-dml"),root.join("Qwen3-ASR-1.7B"),root.join("Qwen3-ASR-0.6B")]{
+                if let Some(path)=resolve_converted_folder(&candidate){return Ok(path);}
+            }
+        }
+        Err("No complete Vocal2Midi ONNX/GGUF ASR bundle found; select the converted ASR folder".into())
+    }
+    pub fn converted_python_path(&self)->Result<PathBuf,String>{
+        if !self.converted_python.as_os_str().is_empty(){
+            let path=absolute_path(&self.converted_python)?;
+            return if path.is_file(){Ok(path)}else{Err(format!("Vocal2Midi Python not found: {}",path.display()))};
+        }
+        let root=self.converted_root_path()?;
+        for relative in ["python/python.exe","python/python","python/python3",".venv/Scripts/python.exe",".venv/bin/python","venv/Scripts/python.exe","venv/bin/python"]{
+            let path=root.join(relative);if path.is_file(){return Ok(path);}
+        }
+        Err("Select Vocal2Midi's Python interpreter; no bundled or virtual environment was found".into())
+    }
+    pub fn converted_status(&self)->Result<(),String>{
+        self.converted_root_path()?;
+        self.converted_asr_path()?;
+        self.converted_python_path()?;
+        if !matches!(self.converted_device.as_str(),"cpu"|"dml"){return Err("Converted ASR device must be CPU or DirectML".into());}
+        Ok(())
+    }
+    pub fn converted_language_ready(&self)->bool{
+        matches!(self.language.as_str(),"Chinese"|"Cantonese"|"Japanese"|"English"|"Korean"|"Spanish"|"French"|"German"|"Russian"|"Italian"|"Portuguese")
+    }
+    fn converted_config(&self)->Result<Self,String>{
+        let mut c=self.clone();c.python=self.converted_python_path()?;c.device="cpu".into();c.reuse_models=false;Ok(c)
+    }
+    pub fn uses_tifa(&self)->bool{!self.converted_asr&&self.aligner=="tifa"}
     pub fn tifa_config(&self)->Self{let mut c=self.clone();c.python=self.tifa_python.clone();c}
     pub fn tifa_present(&self)->bool{!self.tifa_python.as_os_str().is_empty()&&self.tifa_config().python_path().is_ok()&&self.tifa_root.is_absolute()&&self.tifa_root.join("inference/TiFA/aligner.py").is_file()&&self.tifa_model.is_absolute()&&["config.json","vocabulary.json","spectrogram.onnx","prepare.onnx","score.onnx","select.onnx","model.onnx"].iter().all(|x|self.tifa_model.join(x).metadata().is_ok_and(|m|m.is_file()&&m.len()>0))}
-    pub fn uses_sliced_reference(&self)->bool{!self.uses_tifa()&&self.sliced_reference&&self.language=="English"&&matches!(self.slice_mode.as_str(),"smart"|"energy")}
+    pub fn uses_sliced_reference(&self)->bool{!self.converted_asr&&!self.uses_tifa()&&self.sliced_reference&&self.language=="English"&&matches!(self.slice_mode.as_str(),"smart"|"energy")}
     fn required_qwen(&self,external_labels:bool,known_text:bool)->Vec<usize>{
         if external_labels||!self.enabled{return vec![];}
+        if self.converted_asr{return vec![2];}
         if self.uses_tifa(){return vec![self.selected()];}
         if known_text&&!self.uses_sliced_reference(){vec![2]}else{vec![self.selected(),2]}
     }
     pub fn environment_ready(&self,external_labels:bool,known_text:bool)->bool{
         if known_text&&!external_labels&&(!self.enabled||self.language=="auto"){return false;}
+        if self.enabled&&!external_labels&&!known_text&&self.converted_asr
+            &&(self.converted_status().is_err()||!self.converted_language_ready()){return false;}
         if self.enabled&&!external_labels&&self.uses_tifa()&&
             (!self.tifa_present()||!matches!(self.language.as_str(),"English"|"Chinese"|"Japanese")
                 ||!matches!(self.tifa_device.as_str(),"cpu"|"dml"|"cuda")||(known_text&&self.language!="English")){return false;}
@@ -238,6 +296,7 @@ impl Config {
     }
     pub fn missing_models(&self,external_labels:bool,known_text:bool)->Vec<String>{
         let mut missing=Vec::new();
+        if self.enabled&&!external_labels&&!known_text&&self.converted_asr&&self.converted_asr_path().is_err(){missing.push("Vocal2Midi converted ASR (local bundle)".into());}
         for i in self.required_qwen(external_labels,known_text){
             if !self.model(i).is_ok_and(|p|model_files_present(&p)){missing.push(MODELS[i].into());}
         }
@@ -264,8 +323,10 @@ impl Config {
             .ok_or_else(||"No Python executable found. Select Python 3.10–3.13 or install a dedicated environment.".into())
     }
     pub fn ready(&self) -> bool {
-        self.python_path().is_ok() && self.model(self.selected()).is_ok_and(|p|model_files_present(&p))
-            && if self.uses_tifa(){self.tifa_present()&&matches!(self.language.as_str(),"English"|"Chinese"|"Japanese")&&matches!(self.tifa_device.as_str(),"cpu"|"dml"|"cuda")}else{self.model(2).is_ok_and(|p|model_files_present(&p))}
+        self.python_path().is_ok()
+            && if self.converted_asr{self.converted_status().is_ok()&&self.converted_language_ready()&&self.model(2).is_ok_and(|p|model_files_present(&p))}
+            else if self.model(self.selected()).is_err()||!self.model(self.selected()).is_ok_and(|p|model_files_present(&p)){false}
+            else if self.uses_tifa(){self.tifa_present()&&matches!(self.language.as_str(),"English"|"Chinese"|"Japanese")&&matches!(self.tifa_device.as_str(),"cpu"|"dml"|"cuda")}else{self.model(2).is_ok_and(|p|model_files_present(&p))}
     }
 }
 
@@ -331,9 +392,26 @@ fn resolve_qwen_folder(path:&Path,name:&str)->Option<PathBuf>{
     None
 }
 
+/// Match the actual graph names consumed by Vocal2Midi's Qwen runtime.
+fn resolve_converted_folder(path:&Path)->Option<PathBuf>{
+    let path=if path.is_file(){path.parent()?}else{path};
+    let complete=|p:&Path|{
+        let has=|name:&str|nonempty_file(&p.join(name));
+        let gguf=["qwen3_asr_llm.f16.gguf","qwen3_asr_llm.q4_k.gguf"].iter().any(|x|has(x))
+            && ["fp16","int4"].iter().any(|suffix|has(&format!("qwen3_asr_encoder_frontend.{suffix}.onnx"))&&has(&format!("qwen3_asr_encoder_backend.{suffix}.onnx")));
+        let split=has("embed_tokens.bin")&&has("tokenizer.json")
+            && ["encoder.int4.onnx","encoder.int8.onnx","encoder.fp16.onnx","encoder.onnx"].iter().any(|x|has(x))
+            && ["int4","int8","fp16",""].iter().any(|suffix|has(&format!("decoder_init.{suffix}.onnx"))&&has(&format!("decoder_step.{suffix}.onnx")));
+        gguf||split
+    };
+    let sibling=path.file_name().map(|name|path.with_file_name(format!("{}-dml",name.to_string_lossy())));
+    [Some(path.to_owned()),Some(path.join("dml_cpu")),sibling].into_iter().flatten().find(|p|complete(p))
+}
+
 /// Distinguish a converted inference graph from an incomplete original model.
 pub fn model_status(path:&Path)->String{
     if model_files_present(path){return "PyTorch weights/config found".into();}
+    if resolve_converted_folder(path).is_some(){return "Vocal2Midi ONNX/GGUF ASR bundle found. Select the converted ASR backend to use it.".into();}
     if !path.exists(){return "Model directory does not exist".into();}
     if fs::read_dir(path).ok().into_iter().flatten().take(256).filter_map(Result::ok)
         .any(|e|e.path().extension().is_some_and(|x|x=="onnx"||x=="gguf")){
@@ -784,13 +862,26 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     // release the process, then ASR, then lyric-aware F0 finalization.
     let sliced_reference=known_text.is_some()&&external_labels.is_none()&&config.uses_sliced_reference();
     let tifa=config.enabled&&external_labels.is_none()&&config.uses_tifa();
+    let converted=config.enabled&&config.converted_asr&&external_labels.is_none()&&known_text.is_none();
     let precompute=config.enabled&&(known_text.is_none()||sliced_reference||tifa)&&external_labels.is_none()
-        &&config.rmvpe&&!config.rosvot&&(slice_mode=="smart"||(tifa&&slice_mode=="off"));
+        &&config.rmvpe&&!config.rosvot&&(slice_mode=="smart"||((tifa||converted)&&slice_mode=="off"));
     let threshold=if config.rmvpe_threshold.is_finite(){config.rmvpe_threshold.clamp(0.01,0.99)}else{0.03};
     if precompute{
         cached_rmvpe(config,&source,&f0,&pitch_cache,threshold,cancel)?;
     }
-    let labels = if tifa {
+    let labels = if converted {
+        let manifest=scratch.0.join("converted-asr.json");
+        let runtime=config.converted_config()?;
+        run_once(&runtime,&[arg("converted_transcribe"),config.converted_root_path()?.into_os_string(),
+            config.converted_asr_path()?.into_os_string(),source.as_os_str().to_owned(),
+            manifest.as_os_str().to_owned(),arg(&config.converted_device),arg(&config.language),
+            arg(&slice_min.to_string()),arg(&slice_max.to_string()),
+            if precompute{pitch_cache.as_os_str().to_owned()}else{OsString::new()}],cancel,Duration::from_secs(3600))?;
+        run_once(config,&[arg("align_converted"),config.model(2)?.into_os_string(),
+            source.as_os_str().to_owned(),manifest.into_os_string(),output.as_os_str().to_owned(),
+            arg(&config.device),arg(&config.language)],cancel,Duration::from_secs(3600))?;
+        Some(output.as_path())
+    } else if tifa {
         // Separate processes ensure the ASR model is released before TiFA
         // loads its five graphs. Never initialize Qwen ForcedAligner here.
         let manifest=scratch.0.join("tifa-manifest.json");
@@ -973,6 +1064,21 @@ mod tests {
         assert!(!model_files_present(&onnx));
         config.overrides[0]=root.clone();
         assert_eq!(config.model(0).unwrap(),original);
+    }
+
+    #[test]
+    fn converted_bundle_has_distinct_backend_and_requires_original_aligner_only(){
+        let scratch=Scratch::new().unwrap();let path=scratch.0.join("Qwen3-ASR-1.7B-dml");
+        fs::create_dir_all(&path).unwrap();
+        for name in ["qwen3_asr_llm.q4_k.gguf","qwen3_asr_encoder_frontend.int4.onnx"]{fs::write(path.join(name),"x").unwrap();}
+        assert!(resolve_converted_folder(&path).is_none());
+        fs::write(path.join("qwen3_asr_encoder_backend.int4.onnx"),"x").unwrap();
+        assert_eq!(resolve_converted_folder(&path),Some(path.clone()));
+        assert!(!model_files_present(&path));
+        let config=Config{converted_asr:true,enabled:true,converted_model:path,language:"Japanese".into(),aligner:"tifa".into(),..Default::default()};
+        assert_eq!(config.required_qwen(false,false),vec![2]);
+        assert!(config.converted_language_ready());
+        assert!(!config.uses_tifa());
     }
 
     #[test]
