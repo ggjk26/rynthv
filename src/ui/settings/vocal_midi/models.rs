@@ -150,6 +150,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
             
             ui.group(|ui| {
                 ui.strong(*name);
+                if config.converted_asr&&i!=2{ui.weak(t("可选：当前转换版后端不需要此原版 ASR。","Optional: not required by the converted backend.","任意：変換版バックエンドでは不要。"));}
                 let path = config.model(i);
                 let present = path.as_ref().is_ok_and(|p| qwen::model_files_present(p));
                 if present {ui.colored_label(Color32::LIGHT_GREEN,t("已发现原版权重","Original weights found","元の重みを検出"));}else{ui.colored_label(Color32::YELLOW,t("需要检查路径或格式","Check model path or format","パス・形式を確認"));}
@@ -220,6 +221,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
         let python_ok = config.python_path().is_ok();
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(python_ok,Button::new(t("检测环境","Check environment","環境を確認"))).clicked() { manager.start(config,Action::Probe,ui.ctx()); }
+            if ui.add_enabled(python_ok&&!manager.busy(),Button::new(t("安装模型下载组件","Install model downloader","モデル取得機能を導入"))).clicked(){manager.start(config,Action::InstallDownloader,ui.ctx());}
             if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("安装 Qwen 依赖","Install Qwen dependencies","Qwen 依存関係を導入"))).on_hover_text(t("在所选 Python 环境中执行 pip install qwen-asr==0.0.6","Runs pip install qwen-asr==0.0.6 in the selected environment","選択環境で pip install qwen-asr==0.0.6 を実行")).clicked() { manager.start(config,Action::Install,ui.ctx()); }
         });
         ComboBox::from_id_salt("qwen-device").selected_text(&config.device).show_ui(ui,|ui| {
