@@ -83,7 +83,7 @@ fn worker_key(config:&Config,args:&[OsString])->Option<Key>{
                 "htdemucs_ft"=>"models--adefossez--HTDemucs-ft",
                 _=>return None,
             };
-            let snapshot=main_snapshot(&root.join("hub"),repo)?;
+            let snapshot=main_snapshot(&super::demucs_hub(&root),repo)?;
             (Backend::Demucs,vec![root,snapshot],5)
         }
         _=>return None,

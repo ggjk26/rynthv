@@ -1,6 +1,7 @@
 mod models;
 mod review;
 mod audition;
+mod regions;
 use crate::app::{App, MidiImport, MidiImportMode, MidiImportPhase};
 use crate::synthesis::vocal_midi::{self, Options,VocalTranscription,CalibrationReport,SegmentationSettings};
 use eframe::egui::*;
@@ -9,6 +10,7 @@ use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self
 #[derive(Default)]
 pub struct Tool {
     models: models::Manager,
+    regions: regions::Tool,
     review:review::Review,
     audio: Option<PathBuf>,
     labels: Option<PathBuf>,
@@ -77,12 +79,13 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             match outcome{Ok(report)=>tool.calibration=Some(report),Err(e)=>tool.error=Some(e)}
         }
     }
-    let busy = tool.job.is_some()||tool.calibration_job.is_some();
+    tool.regions.poll();
+    let busy = tool.job.is_some()||tool.calibration_job.is_some()||tool.regions.busy();
     let before = app.preferences.vocal_midi_qwen.clone();
     // ROSVOT is retained on disk but intentionally paused.
     app.preferences.vocal_midi_qwen.rosvot = false;
     models::show(&mut tool.models, &mut app.preferences.vocal_midi_qwen, lang, ui, busy);
-    if before != app.preferences.vocal_midi_qwen { tool.result = None;tool.calibration=None; }
+    if before != app.preferences.vocal_midi_qwen { tool.result = None;tool.calibration=None;tool.regions.clear_result(); }
     let qwen = app.preferences.vocal_midi_qwen.clone();
     let model_busy = tool.models.busy();
     ui.separator();
@@ -92,6 +95,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         if ui.button(t("选择人声音频…","Choose vocal audio…","歌声音声を選択…")).clicked() {
             if let Some(path) = rfd::FileDialog::new().add_filter("Audio", &["wav","mp3","flac","ogg","aiff","aif"]).pick_file() {
                 tool.audio = Some(path);
+                tool.regions.clear_result();
                 tool.reference_midi=None;tool.reference_f0=None;tool.evaluation=None;
                 tool.labels = None;
                 tool.known_text.clear();
@@ -106,15 +110,16 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             if ui.button(t("选择对齐文件…","Choose alignment…","アラインメントを選択…")).clicked() {
                 if let Some(path) = rfd::FileDialog::new().add_filter("Alignment",&["json","TextGrid","textgrid"]).pick_file() {
                     tool.labels = Some(path);
+                    tool.regions.clear_result();
                     tool.result = None;
                 }
             }
-            if ui.button(t("清除","Clear","クリア")).clicked() { tool.labels = None; tool.result = None; }
+            if ui.button(t("清除","Clear","クリア")).clicked() { tool.labels = None; tool.result = None; tool.regions.clear_result(); }
         });
         if let Some(path) = &tool.labels { ui.label(path.display().to_string()); }
         ui.weak(r#"[{"start":0.12,"end":0.42,"text":"la"}]"#);
         ui.weak(t("支持 Vocal2Midi 导出的 UTF-8 长格式全曲 TextGrid；选英语可匹配部分音素边界。不要选单独切片的 TextGrid。","Supports Vocal2Midi full-song UTF-8 long-format TextGrid; select English for validated phone timing. Do not select a chunk TextGrid.","Vocal2Midi の UTF-8 長形式全曲 TextGrid に対応。英語を選択すると一部の音素境界を照合。切片単体は不可。"));
-        ui.add_enabled_ui(qwen.enabled && tool.labels.is_none(),|ui|{
+        ui.add_enabled_ui(qwen.enabled && tool.labels.is_none() && !tool.regions.enabled,|ui|{
             ui.label(t("已知歌词（可选）","Known lyrics (optional)","既知の歌詞（任意）"));
             if qwen.uses_tifa(){ui.weak(t("TiFA 已知歌词模式仅支持英语：先进行纯文本 ASR 匹配，再由 TiFA 分片对齐，不运行 ForcedAligner。","TiFA reference mode: English only, text-only ASR matching followed by TiFA alignment; no ForcedAligner.","TiFA 参照歌詞は英語のみ。テキスト ASR 照合後に TiFA。ForcedAligner は不使用。"));}else if qwen.uses_sliced_reference(){ui.weak(t("按演唱顺序输入完整英语歌词（含重复副歌）；先 ASR 匹配，再分片对齐，最长 15 分钟。","Enter complete English lyrics in sung order, including repeats; ASR matching then sliced alignment, up to 15 minutes.","繰り返しを含む歌唱順の英語歌詞を入力。ASR 照合後に分割アラインメント。最大15分。"));}else{ui.weak(t("填写正确歌词并指定语言，跳过 ASR；限 280 秒。","Enter correct lyrics and select a language to bypass ASR; up to 280 seconds.","正しい歌詞と言語を指定すると ASR を省略。最大280秒。"));}
             if ui.add(TextEdit::multiline(&mut tool.known_text).desired_rows(4).desired_width(f32::INFINITY)).changed(){tool.result=None;}
@@ -128,8 +133,10 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         changed |= ui.add(Slider::new(&mut tool.options.min_ms,30..=500).suffix(" ms").text(t("最短音符","Minimum note","最短ノート"))).changed();
         changed |= ui.add(Slider::new(&mut tool.options.gap_ms,0..=40).step_by(10.0).suffix(" ms").text(t("最大音高断续桥接","Maximum F0 gap bridge","最大 F0 欠落補間"))).changed();
         changed |= ui.add(Slider::new(&mut tool.options.confidence,0.5..=0.99).step_by(0.01).text(t("周期性阈值","Periodicity threshold","周期性しきい値"))).changed();
-        if changed { tool.result = None; }
-        if ui.add_enabled(tool.audio.is_some() && qwen.pipeline_can_start(tool.labels.is_some(),known), Button::new(t("开始识别","Transcribe","解析開始"))).clicked() {
+        if changed { tool.result = None; tool.regions.clear_result(); }
+        tool.regions.controls(ui,lang,&qwen,tool.audio.as_deref(),tool.labels.as_deref(),tool.options);
+        if tool.regions.enabled { tool.result=None; }
+        if ui.add_enabled(!tool.regions.enabled && tool.audio.is_some() && qwen.pipeline_can_start(tool.labels.is_some(),known), Button::new(t("开始识别","Transcribe","解析開始"))).clicked() {
             if let Some(path) = tool.audio.clone() {
                 let labels = tool.labels.clone();
                 let options = tool.options;
@@ -179,7 +186,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
     }
     let mut apply_calibration=false;
-    let mut import = None;
+    let mut import = tool.regions.output(ui,lang,tool.audio.as_deref(),&app.editor.project.time,app.midi_import.is_none()&&!busy&&!model_busy);
     let mut native_import = None;
     if let Some(result)=&mut tool.result{
         let review=CollapsingHeader::new(t("转换校对与局部修正","Review and correct transcription","変換結果の確認・局所修正")).default_open(true).show(ui,|ui|{

@@ -3,6 +3,7 @@ use crate::{midi::{MidiFile, MidiNote, MidiTrack}, model::TimeAxis};
 use std::{path::Path, sync::atomic::{AtomicBool, Ordering}};
 use serde::{Deserialize,Serialize};
 pub mod qwen;
+pub mod regions;
 mod syllables;
 mod expression;
 mod timing;
@@ -465,27 +466,55 @@ pub fn at_project_time(file: &MidiFile, target: &TimeAxis) -> MidiFile {
 
 pub fn export(file: &MidiFile, path: &Path) -> Result<(), String> {
     use midly::{Format, Header, Timing, Smf, TrackEvent, TrackEventKind, MetaMessage, MidiMessage};
-    let track = file.tracks.first().ok_or("No vocal track")?;
-    let bpm = file.time.tempo[0].bpm;
-    let tick = |blick: i64| (crate::model::beats(blick) * 480.0).round() as u32;
-    let mut events = vec![TrackEvent { delta: 0.into(), kind: TrackEventKind::Meta(MetaMessage::Tempo(((60_000_000.0/bpm).round() as u32).into())) },
-        TrackEvent { delta: 0.into(), kind: TrackEventKind::Meta(MetaMessage::TrackName(track.name.as_bytes())) }];
-    let mut previous = 0;
-    for note in &track.notes {
-        let start = tick(note.onset).max(previous);
-        let end = tick(note.onset+note.duration).max(start+1);
-        let mut delta = start-previous;
-        if let Some(lyric) = &note.lyrics {
-            events.push(TrackEvent { delta: delta.into(), kind: TrackEventKind::Meta(MetaMessage::Lyric(lyric.as_bytes())) });
-            delta = 0;
-        }
-        let key = (note.pitch as u8).into();
-        events.push(TrackEvent { delta: delta.into(), kind: TrackEventKind::Midi { channel: 0.into(), message: MidiMessage::NoteOn { key, vel: 80.into() } } });
-        events.push(TrackEvent { delta: (end-start).into(), kind: TrackEventKind::Midi { channel: 0.into(), message: MidiMessage::NoteOff { key, vel: 0.into() } } });
-        previous = end;
+    if file.tracks.is_empty() || file.tracks.len() > 64 || file.time.tempo.is_empty() {
+        return Err("Expected 1–64 vocal tracks and a tempo map".into());
     }
-    events.push(TrackEvent { delta: 0.into(), kind: TrackEventKind::Meta(MetaMessage::EndOfTrack) });
-    let smf = Smf { header: Header::new(Format::SingleTrack, Timing::Metrical(480.into())), tracks: vec![events] };
+    let tick = |blick: i64| -> u32 { (crate::model::beats(blick) * 480.0).round() as u32 };
+    let mut tempo = Vec::new();
+    let mut previous = 0;
+    for point in &file.time.tempo {
+        let position = tick(point.position);
+        if position < previous || !point.bpm.is_finite() || !(30.0..=300.0).contains(&point.bpm) {
+            return Err("Invalid vocal MIDI tempo map".into());
+        }
+        tempo.push(TrackEvent { delta: (position-previous).into(), kind: TrackEventKind::Meta(MetaMessage::Tempo(((60_000_000.0/point.bpm).round() as u32).into())) });
+        previous = position;
+    }
+    let single = file.tracks.len() == 1 && file.time.tempo.len() == 1 && file.time.tempo[0].position == 0;
+    let mut tracks = Vec::new();
+    if !single {
+        tempo.push(TrackEvent { delta: 0.into(), kind: TrackEventKind::Meta(MetaMessage::EndOfTrack) });
+        tracks.push(tempo);
+    } else {
+        tracks.push(tempo);
+    }
+    for (index, track) in file.tracks.iter().enumerate() {
+        let mut events = if single { tracks.pop().unwrap_or_default() } else { Vec::new() };
+        events.push(TrackEvent { delta: 0.into(), kind: TrackEventKind::Meta(MetaMessage::TrackName(track.name.as_bytes())) });
+        let channel = ((index % 15 + usize::from(index % 15 >= 9)) as u8).into();
+        let mut previous = 0;
+        for note in &track.notes {
+            if !(0..=127).contains(&note.pitch) || note.onset < 0 || note.duration <= 0 {
+                return Err("Invalid vocal MIDI note".into());
+            }
+            let stop = note.onset.checked_add(note.duration).ok_or("MIDI note time overflow")?;
+            let start = tick(note.onset).max(previous);
+            let end = tick(stop).max(start.saturating_add(1));
+            if end <= start || end > 0x0fff_ffff { return Err("MIDI time exceeds supported range".into()); }
+            let mut delta = start-previous;
+            if let Some(lyric) = &note.lyrics {
+                events.push(TrackEvent { delta: delta.into(), kind: TrackEventKind::Meta(MetaMessage::Lyric(lyric.as_bytes())) });
+                delta = 0;
+            }
+            let key = (note.pitch as u8).into();
+            events.push(TrackEvent { delta: delta.into(), kind: TrackEventKind::Midi { channel, message: MidiMessage::NoteOn { key, vel: 80.into() } } });
+            events.push(TrackEvent { delta: (end-start).into(), kind: TrackEventKind::Midi { channel, message: MidiMessage::NoteOff { key, vel: 0.into() } } });
+            previous = end;
+        }
+        events.push(TrackEvent { delta: 0.into(), kind: TrackEventKind::Meta(MetaMessage::EndOfTrack) });
+        tracks.push(events);
+    }
+    let smf = Smf { header: Header::new(if single { Format::SingleTrack } else { Format::Parallel }, Timing::Metrical(480.into())), tracks };
     smf.save(path).map_err(|e| e.to_string())
 }
 

@@ -52,7 +52,7 @@ fn record_metric(stage:String,started:Instant,cache_hit:Option<bool>,success:boo
         }
     });
 }
-fn publish(stage:&str,detail:&str){
+pub(super) fn publish(stage:&str,detail:&str){
     PROGRESS.with(|p|{
         if let Some(sink)=p.borrow().as_ref(){
             if let Ok(mut state)=sink.lock(){
@@ -140,7 +140,7 @@ impl Config {
         let mut add=|p:PathBuf|{if p.is_absolute()&&!roots.contains(&p){roots.push(p);}};
         if let Ok(p)=self.model_root(){add(p.clone());add(p.join("vocal-midi"));}
         if let Ok(p)=installation_models(){add(p.clone());add(p.join("vocal-midi"));}
-        if let Ok(p)=crate::platform::config_directory(){add(p.join("models").join("vocal-midi"));}
+        if let Ok(p)=crate::platform::config_directory(){let p=p.join("models");add(p.clone());add(p.join("vocal-midi"));}
         roots
     }
     fn qwen_destination(&self,index:usize)->Result<PathBuf,String>{
@@ -150,13 +150,25 @@ impl Config {
     }
     pub fn model(&self,index:usize)->Result<PathBuf,String>{
         let target=self.qwen_destination(index)?;
-        if !self.overrides[index].as_os_str().is_empty()||model_files_present(&target){return Ok(target);}
+        if model_files_present(&target){return Ok(target);}
+        let repo=format!("models--Qwen--{}",MODELS[index]);
+        if !self.overrides[index].as_os_str().is_empty(){
+            for candidate in [target.join(MODELS[index]), target.clone()] {
+                if model_files_present(&candidate){return Ok(candidate);}
+            }
+            for cache in [target.clone(),target.join("hub")] {
+                if let Some(p)=main_snapshot(&cache,&repo).filter(|p|model_files_present(p)){return Ok(p);}
+            }
+            if target.file_name().is_some_and(|n|n==repo.as_str()){
+                if let Some(p)=snapshot_in_repo(&target).filter(|p|model_files_present(p)){return Ok(p);}
+            }
+            return Ok(target);
+        }
         let roots=self.roots();
         for root in &roots{
             let p=root.join(MODELS[index]);
             if model_files_present(&p){return Ok(p);}
         }
-        let repo=format!("models--Qwen--{}",MODELS[index]);
         for cache in cache_roots(&roots){
             if let Some(p)=main_snapshot(&cache,&repo).filter(|p|model_files_present(p)){return Ok(p);}
         }
@@ -173,16 +185,17 @@ impl Config {
             }
         }
         for cache in cache_roots(&roots){
-            if cache.file_name().is_some_and(|n|n=="hub"){
-                if let Some(p)=cache.parent().filter(|p|demucs_present_at(p,self.demucs_name())){return Ok(p.to_owned());}
-            }
+            if demucs_present_at(&cache,self.demucs_name()){return Ok(cache);}
         }
         Ok(target)
     }
     pub fn demucs_name(&self)->&str{if self.demucs_model=="htdemucs_ft"{"htdemucs_ft"}else{"htdemucs"}}
     pub fn demucs_present(&self)->bool{self.demucs_path().is_ok_and(|p|demucs_present_at(&p,self.demucs_name()))}
     pub fn rmvpe_path(&self)->Result<PathBuf,String>{
-        if !self.rmvpe_model.as_os_str().is_empty(){return absolute_path(&self.rmvpe_model);}
+        if !self.rmvpe_model.as_os_str().is_empty(){
+            let p=absolute_path(&self.rmvpe_model)?;
+            return Ok(if p.is_dir(){p.join("rmvpe.onnx")}else{p});
+        }
         let target=self.model_root()?.join("rmvpe").join("rmvpe.onnx");
         if nonempty_file(&target){return Ok(target);}
         let roots=self.roots();
@@ -271,7 +284,7 @@ fn nonempty_file(path:&Path)->bool{path.metadata().is_ok_and(|m|m.is_file()&&m.l
 fn cache_roots(roots:&[PathBuf])->Vec<PathBuf>{
     let mut out=Vec::new();
     let mut add=|p:PathBuf|{if p.is_absolute()&&!out.contains(&p){out.push(p);}};
-    for r in roots{add(r.clone());add(r.join("hub"));}
+    for r in roots{add(r.clone());add(r.join("hub"));add(r.join("huggingface").join("hub"));}
     for key in ["HF_HUB_CACHE","HUGGINGFACE_HUB_CACHE"]{
         if let Some(p)=std::env::var_os(key){add(PathBuf::from(p));}
     }
@@ -283,7 +296,9 @@ fn cache_roots(roots:&[PathBuf])->Vec<PathBuf>{
     out
 }
 fn main_snapshot(cache:&Path,repo:&str)->Option<PathBuf>{
-    let root=cache.join(repo);
+    snapshot_in_repo(&cache.join(repo))
+}
+fn snapshot_in_repo(root:&Path)->Option<PathBuf>{
     let mut data=String::new();
     fs::File::open(root.join("refs/main")).ok()?.take(128).read_to_string(&mut data).ok()?;
     let hash=data.trim();
@@ -291,9 +306,15 @@ fn main_snapshot(cache:&Path,repo:&str)->Option<PathBuf>{
     let snapshot=root.join("snapshots").join(hash);
     snapshot.is_dir().then_some(snapshot)
 }
+pub(super) fn demucs_hub(root:&Path)->PathBuf{
+    if root.file_name().is_some_and(|n|n=="hub")
+        || ["models--adefossez--HTDemucs","models--adefossez--HTDemucs-ft"].iter().any(|n|root.join(n).is_dir()){
+        root.to_owned()
+    }else{root.join("hub")}
+}
 fn demucs_present_at(root:&Path,name:&str)->bool{
     let repo=if name=="htdemucs_ft"{"models--adefossez--HTDemucs-ft"}else{"models--adefossez--HTDemucs"};
-    main_snapshot(&root.join("hub"),repo).is_some_and(|snapshot|
+    main_snapshot(&demucs_hub(root),repo).is_some_and(|snapshot|
         snapshot.join(format!("{name}.yaml")).is_file()
         &&(if name=="htdemucs_ft"{&["f7e0c4bc","d12395a8","92cfc3b6","04573f0d"][..]}else{&["955717e8"][..]})
             .iter().all(|sig|nonempty_file(&snapshot.join(format!("{sig}.safetensors")))))
@@ -301,7 +322,7 @@ fn demucs_present_at(root:&Path,name:&str)->bool{
 
 // Presence check, not an integrity or successful inference guarantee.
 pub fn model_files_present(path: &Path) -> bool {
-    if !path.join("config.json").is_file() { return false; }
+    if !nonempty_file(&path.join("config.json")) { return false; }
     if nonempty_file(&path.join("model.safetensors")) { return true; }
     let Ok(index) = fs::read(path.join("model.safetensors.index.json")) else { return false; };
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&index) else { return false; };
@@ -386,9 +407,9 @@ fn verify_required(config:&Config,external_labels:bool,known_text:bool,cancel:&A
 #[derive(Clone, Copy, Debug)]
 pub enum Action { ReleaseResident, PrepareEnabled, TifaProbe, Probe, Install, Download(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, InstallRmvpe, DownloadRmvpe, RosvotSource, RosvotWeights, RosvotHelper, RosvotProbe }
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 impl Scratch {
-    fn new() -> Result<Self, String> {
+    pub(super) fn new() -> Result<Self, String> {
         let path = std::env::temp_dir().join(format!("rynthv-qwen-{}",uuid::Uuid::new_v4()));
         fs::create_dir(&path).map_err(|e| e.to_string())?;
         Ok(Self(path))
@@ -472,7 +493,9 @@ fn requirements(config:&Config, external_labels:bool,known_text:bool)->String{
     if config.separation{req.push("demucs");}
     if config.rmvpe&&!config.rosvot{req.push("rmvpe_onnx");}
     if config.mixed_vocals||config.separation||config.rmvpe{req.extend(["soundfile","scipy"]);}
-    if config.auto_download&&(!config.required_qwen(external_labels,known_text).is_empty()||config.separation||(config.rmvpe&&!config.rosvot)){req.push("huggingface_hub");}
+    if config.auto_download&&(!config.required_qwen(external_labels,known_text).is_empty()||config.separation||
+        (config.rmvpe&&!config.rosvot&&(!config.rmvpe_present()||
+            (config.rmvpe_model.as_os_str().is_empty()&&config.rmvpe_path().ok()==config.model_root().ok().map(|r|r.join("rmvpe").join("rmvpe.onnx")))))){req.push("huggingface_hub");}
     req.join(",")
 }
 fn resolve_runtime(config:&Config,required:&str,cancel:&AtomicBool)->Result<Config,String>{
@@ -559,7 +582,7 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
         Action::DownloadDemucs => run(config,&[arg("download_demucs"),config.demucs_path()?.into_os_string(),arg(config.demucs_name())],cancel,Duration::from_secs(7200)),
         Action::DownloadRmvpe => {
             let path=config.rmvpe_path()?;
-            if !config.rmvpe_model.as_os_str().is_empty()&&!path.is_file(){return Err("Explicit RMVPE model path is missing; clear the override to download a managed copy.".into());}
+            if !config.rmvpe_model.as_os_str().is_empty()&&!nonempty_file(&path){return Err("Explicit RMVPE model path is missing; clear the override to download a managed copy.".into());}
             let managed=config.rmvpe_model.as_os_str().is_empty()&&path==config.model_root()?.join("rmvpe").join("rmvpe.onnx");
             if path.is_file(){
                 publish("Verify: RMVPE ONNX","Checking SHA-256 locally");

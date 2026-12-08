@@ -648,10 +648,12 @@ DEMUCS_REPOS = {"htdemucs": "adefossez/HTDemucs", "htdemucs_ft": "adefossez/HTDe
 def demucs_cache(root, offline):
     root = pathlib.Path(root)
     root.mkdir(parents=True, exist_ok=True)
+    hub = root if root.name == "hub" or any((root / ("models--" + repo.replace("/", "--"))).is_dir() for repo in DEMUCS_REPOS.values()) else root / "hub"
     os.environ["HF_HOME"] = str(root)
-    os.environ["HF_HUB_CACHE"] = str(root / "hub")
+    os.environ["HF_HUB_CACHE"] = str(hub)
     os.environ["TORCH_HOME"] = str(root / "torch")
     os.environ["HF_HUB_OFFLINE"] = "1" if offline else "0"
+    return hub
 
 def demucs_version():
     import importlib.metadata
@@ -660,11 +662,11 @@ def demucs_version():
         raise RuntimeError("Demucs 4.1.0 required; installed: " + version)
 
 def download_demucs(root, name):
-    demucs_cache(root, False)
+    hub = demucs_cache(root, False)
     demucs_version()
     from huggingface_hub import snapshot_download
     print("Downloading Demucs:", name, flush=True)
-    path = tracked_snapshot(DEMUCS_REPOS[name], pathlib.Path(root) / "hub",
+    path = tracked_snapshot(DEMUCS_REPOS[name], hub,
                             ["*.safetensors", "*.yaml", "*.json", "README.md"], hub=True)
     # Explicit revision downloads do not necessarily populate refs/main.
     # Resolve main through HF too, before testing the offline loader.
