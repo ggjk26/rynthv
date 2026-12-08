@@ -1,7 +1,8 @@
 param(
     [string]$BinDir = 'target/release',
     [string]$OutDir = 'dist/windows',
-    [string]$PluginDir = ''
+    [string]$PluginDir = '',
+    [string]$RuntimeSource = ''
 )
 $ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $PSCommandPath
@@ -18,7 +19,9 @@ try {
     foreach ($name in @('README.md','LICENSE','MOZC-DICTIONARY-LICENSE.txt')) {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination "$stage/app"
     }
-    Copy-Item -LiteralPath (Join-Path $scriptDir 'install-runtime.ps1') -Destination $stage
+    if (!$RuntimeSource) { $RuntimeSource = Join-Path $stage 'runtime-source'; & "$scriptDir/prepare-portable-python.ps1" -Destination $RuntimeSource }
+    Copy-Item -LiteralPath $RuntimeSource -Destination "$stage/runtime" -Recurse
+    Copy-Item -LiteralPath (Join-Path $scriptDir 'install-runtime.ps1') -Destination "$stage/app"
     $cargo = Get-Content -Raw "$root/Cargo.toml"
     if ($cargo -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { throw 'Missing Cargo version' }
     $version = $Matches[1]
