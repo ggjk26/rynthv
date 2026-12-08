@@ -126,7 +126,7 @@ impl VocalTranscription {
             if let Some(centre)=super::median(values){
                 let key=centre.round() as i32;
                 note.pitch=key;
-                note.extensions.insert("detune".into(),serde_json::json!(f64::from(centre-key as f32)*100.0));
+                note.extra.insert("detune".into(),serde_json::json!(f64::from(centre-key as f32)*100.0));
             }
         }
         Ok(())
@@ -243,8 +243,8 @@ mod tests{
         let mut notes:Vec<_>=r.midi.tracks[0].notes.iter().map(|n|Note::new(n.onset,n.duration,n.pitch)).collect();
         r.apply_fractional_centres(&mut notes).unwrap();
         assert_eq!(notes[0].pitch,60);
-        assert!((notes[0].extensions["detune"].as_f64().unwrap()-40.0).abs()<0.001);
-        assert!((notes[2].extensions["detune"].as_f64().unwrap()+20.0).abs()<0.001);
+        assert!((notes[0].extra["detune"].as_f64().unwrap()-40.0).abs()<0.001);
+        assert!((notes[2].extra["detune"].as_f64().unwrap()+20.0).abs()<0.001);
         let mut target=TimeAxis::default();target.start_time_seconds=2.0;
         target.tempo[0].bpm=90.0;
         let start=target.position_at(5.1);
