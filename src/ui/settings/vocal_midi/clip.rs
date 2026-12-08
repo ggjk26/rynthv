@@ -18,6 +18,7 @@ pub struct ClipTool {
     job: Option<(Receiver<Result<VocalTranscription,String>>,Arc<AtomicBool>)>,
     progress: qwen::ProgressSink,
     result: Option<VocalTranscription>,
+    tempo_edit: Vec<(f64,f64)>,
     error: Option<String>,
 }
 
@@ -30,7 +31,7 @@ impl Drop for ClipTool {
 impl ClipTool {
     pub(crate) fn new(track:EntityId,path:PathBuf,language:String)->Self{
         Self{track,path,language,sensitivity:50,preserve_pitch:true,auto_tempo:true,vocaloid_profile:false,round:true,job:None,
-            progress:Default::default(),result:None,error:None}
+            progress:Default::default(),result:None,tempo_edit:Vec::new(),error:None}
     }
     fn poll(&mut self){
         let Some((rx,cancel))=&self.job else{return;};
@@ -41,7 +42,7 @@ impl ClipTool {
         };
         if let Some(outcome)=outcome{
             self.job=None;
-            match outcome{Ok(result)=>{self.result=Some(result);self.error=None;},Err(e)=>self.error=Some(e)}
+            match outcome{Ok(result)=>{self.tempo_edit=result.midi.time.tempo.iter().map(|t|(result.midi.time.seconds_at(t.position)-result.midi.time.start_time_seconds,t.bpm)).collect();self.result=Some(result);self.error=None;},Err(e)=>self.error=Some(e)}
         }
     }
     fn start(&mut self,config:qwen::Config,options:Options,ctx:&Context){
@@ -106,6 +107,7 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
     let mut close=false;
     let mut configure=false;
     let mut import=false;
+    let mut apply_tempo=false;
     let busy=tool.job.is_some();
     let modal=Modal::new(Id::new("instrumental-vocal-midi")).show(ctx,|ui|{
         ui.set_width((ctx.content_rect().width()-48.0).clamp(260.0,580.0));
@@ -178,6 +180,25 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
                 let count=result.midi.tracks.first().map_or(0,|track|track.notes.len());
                 ui.separator();ui.strong(format!("{}: {count}",t("识别音符","Detected notes","検出ノート")));
                 for tempo in &result.midi.time.tempo{ui.monospace(format!("{:7.2}s  {:.1} BPM",result.midi.time.seconds_at(tempo.position),tempo.bpm));}
+                ui.collapsing(t("校对速度变化","Correct tempo map","テンポマップを修正"),|ui|{
+                    let mut remove=None;
+                    for (i,(seconds,bpm)) in tool.tempo_edit.iter_mut().enumerate(){
+                        ui.horizontal(|ui|{
+                            ui.add_enabled(i>0,DragValue::new(seconds).range(0.0..=900.0).speed(0.05).suffix(" s"));
+                            ui.add(DragValue::new(bpm).range(30.0..=300.0).speed(0.1).suffix(" BPM"));
+                            if ui.add_enabled(i>0,Button::new("−")).clicked(){remove=Some(i);}
+                        });
+                    }
+                    if let Some(i)=remove{tool.tempo_edit.remove(i);}
+                    ui.horizontal(|ui|{
+                        if ui.add_enabled(tool.tempo_edit.len()<256,Button::new(t("添加速度点","Add marker","テンポ点を追加"))).clicked(){
+                            let (s,b)=tool.tempo_edit.last().copied().unwrap_or((0.0,120.0));
+                            tool.tempo_edit.push((s+1.0,b));
+                        }
+                        if ui.button(t("应用校对","Apply corrections","修正を適用")).clicked(){apply_tempo=true;}
+                    });
+                    ui.weak(t("时间使用音频秒数，修改速度不改变音符发声时间。","Use audio seconds; tempo edits do not change note playback timing.","音声の秒数で指定し、ノートの発音時刻は維持します。"));
+                });
                 ui.weak(t("导入新轨保留现有工程速度；导出 MIDI 包含检测的速度变化。","Import preserves the project tempo; MIDI export includes detected changes.","トラック追加は既存テンポを維持し、MIDI 出力には検出した変化を含めます。"));
                 if ui.button(t("导出含速度变化的 MIDI…","Export MIDI with tempo map…","テンポ付き MIDI を出力…")).clicked(){
                     if let Some(path)=rfd::FileDialog::new().add_filter("MIDI",&["mid"]).set_file_name("vocals.mid").save_file(){
@@ -196,6 +217,11 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
         ui.separator();
         if ui.button(t("关闭","Close","閉じる")).clicked(){close=true;}
     });
+    if apply_tempo {
+        if let Some(result)=tool.result.as_mut(){
+            match result.set_tempo_markers(&tool.tempo_edit){Ok(())=>tool.error=None,Err(e)=>tool.error=Some(e)}
+        }
+    }
     if import{
         if let Some(result)=&tool.result{
             crate::ui::phonemes::phoneme_deactivate(app);
