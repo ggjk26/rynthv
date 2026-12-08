@@ -12,6 +12,23 @@ from slicing import plan_slices, merge_labels
 from lyrics_match import assign_reference,stitch_reference
 
 class WorkerTests(unittest.TestCase):
+    def test_downloader_does_not_require_inference_python(self):
+        import qwen
+        from unittest.mock import patch, Mock
+        for action in qwen.DOWNLOAD_ACTIONS:
+            with patch.object(qwen.sys, "version_info", (3, 14, 0)):
+                qwen.check_downloader_python()
+        with patch.object(qwen.sys, "version_info", (3, 14, 0)), \
+             patch.object(qwen.sys, "argv", ["qwen.py", "download", "test", "target"]), \
+             patch.object(qwen, "download") as download, \
+             patch.object(qwen, "check_python", side_effect=AssertionError("inference guard")):
+            qwen.main()
+            download.assert_called_once_with("test", "target")
+        with patch.object(qwen.sys, "version_info", (3, 14, 0)), \
+             patch.object(qwen.sys, "argv", ["qwen.py", "transcribe"]):
+            with self.assertRaisesRegex(RuntimeError, "Incompatible Python"):
+                qwen.main()
+
     def test_python_version_guard_reports_selected_interpreter(self):
         import qwen
         from unittest.mock import patch
