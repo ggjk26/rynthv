@@ -12,6 +12,17 @@ from slicing import plan_slices, merge_labels
 from lyrics_match import assign_reference,stitch_reference
 
 class WorkerTests(unittest.TestCase):
+    def test_python_version_guard_reports_selected_interpreter(self):
+        import qwen
+        from unittest.mock import patch
+        for version in [(3, 10, 0), (3, 12, 0), (3, 13, 0)]:
+            with patch.object(qwen.sys, "version_info", version):
+                qwen.check_python()
+        for version in [(3, 9, 0), (3, 14, 0)]:
+            with patch.object(qwen.sys, "version_info", version), patch.object(qwen.sys, "executable", "test-python"):
+                with self.assertRaisesRegex(RuntimeError, r"Incompatible Python .*test-python"):
+                    qwen.check_python()
+
     def test_qwen_components_independently_reused(self):
         import qwen
         from unittest.mock import patch, Mock
