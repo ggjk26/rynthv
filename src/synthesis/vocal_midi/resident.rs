@@ -382,7 +382,7 @@ pub(super) fn run(config:&Config,args:&[OsString],cancel:&AtomicBool,timeout:Dur
     // Package updates can change both workers' imports. Model updates only
     // invalidate the corresponding backend. RMVPE verification is frequent.
     match action{
-        "install"|"install_extra"=>pool.clear(),
+        "install"|"install_extra"|"install_downloader"=>pool.clear(),
         "download"|"transcribe_for_tifa"|"tifa_align"=>{pool.qwen.take();pool.labels.take();},
         "download_demucs"=>{pool.demucs.take();pool.stem.take();},
         "rosvot"|"rosvot_setup"|"rosvot_install_helper"=>pool.clear(),
