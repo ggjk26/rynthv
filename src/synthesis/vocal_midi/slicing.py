@@ -103,6 +103,15 @@ def _overlap(a,b):
     return max(0.0,min(a["end"],b["end"])-max(a["start"],b["start"]))
 
 
+def japanese_key(text):
+    text=normalized(text)
+    # Orthographic kana differences are not different sung syllables.
+    return "".join(chr(ord(c)-0x60) if 0x30a1<=ord(c)<=0x30f6 else c
+                   for c in text if not c.isspace() and not unicodedata.category(c).startswith("P"))
+
+def _is_japanese(text):
+    return any(0x3041<=ord(c)<=0x30fa for c in text)
+
 def _boundary_pairs(left,right):
     """Maximum-weight monotone one-to-one matches. Repeated words remain
     distinct unless their actual time intervals overlap substantially."""
@@ -120,7 +129,11 @@ def _boundary_pairs(left,right):
             overlap=_overlap(a,b)
             shortest=min(a["end"]-a["start"],b["end"]-b["start"])
             centers=abs((a["start"]+a["end"]-b["start"]-b["end"])*.5)
-            if (normalized(a["text"])==normalized(b["text"]) and overlap>=.5*shortest
+            same=normalized(a["text"])==normalized(b["text"])
+            if not same and (_is_japanese(a["text"]) or _is_japanese(b["text"])):
+                k=japanese_key(a["text"])
+                same=bool(k) and k==japanese_key(b["text"])
+            if (same and overlap>=.5*shortest
                     and centers<=.18):
                 score=cost[i-1][j-1]+overlap/max(shortest,1e-9)
                 if score>=best:
@@ -138,6 +151,38 @@ def _boundary_pairs(left,right):
         else:j-=1
     return pairs[::-1]
 
+
+def _group_matches(left,right,consumed):
+    """Reconcile a whole Japanese token with 2–4 adjacent smaller tokens.
+    Require exact kana/character sequence, substantial temporal overlap
+    and a unique counterpart. Never split or estimate timestamps."""
+    candidates=[]
+    def scan(whole,parts):
+        for item in whole:
+            if id(item) in consumed or not _is_japanese(item["text"]):continue
+            key=japanese_key(item["text"])
+            if len(key)<2:continue
+            matches=[]
+            for j,first in enumerate(parts):
+                if id(first) in consumed or _overlap(item,first)<=0:continue
+                for end in range(j+2,min(len(parts),j+4)+1):
+                    group=parts[j:end]
+                    if any(id(x) in consumed for x in group):break
+                    if any(b["start"]-a["end"]>.05 for a,b in zip(group,group[1:])):break
+                    combined="".join(japanese_key(x["text"]) for x in group)
+                    if combined!=key:continue
+                    a,b=group[0]["start"],group[-1]["end"]
+                    overlap=max(0,min(item["end"],b)-max(item["start"],a))
+                    longest=max(b-a,item["end"]-item["start"])
+                    if overlap>=.8*longest and abs((a+b-item["start"]-item["end"])*.5)<=.08:
+                        matches.append(group)
+            if len(matches)==1:candidates.append((item,matches[0]))
+    scan(left,right);scan(right,left)
+    counts={}
+    for item,group in candidates:
+        for x in [item,*group]:counts[id(x)]=counts.get(id(x),0)+1
+    return [(item,group) for item,group in candidates
+            if all(counts[id(x)]==1 for x in [item,*group])]
 
 def merge_labels(parts,total_samples,rate=16000,with_owners=False):
     """Reconcile boundary observations before core ownership filtering.
@@ -163,6 +208,16 @@ def merge_labels(parts,total_samples,rate=16000,with_owners=False):
             item["part"]=i if (item["start"]+item["end"])*.5<b/rate else i+1
             item["owned"]=True
             merged.append(item)
+        for whole,group in _group_matches(left_items,right_items,consumed):
+            consumed.update(id(x) for x in [whole,*group])
+            # Prefer finer measured timings only when all pieces have
+            # complete context. Otherwise keep the full observation.
+            chosen=group if all(x["complete"] for x in group) else [whole]
+            for x in chosen:
+                item=dict(x)
+                item["part"]=i if (item["start"]+item["end"])*.5<b/rate else i+1
+                item["owned"]=True
+                merged.append(item)
     owned=merged+[x for g in groups for x in g if id(x) not in consumed and x["owned"]]
     # Rescue a complete token which crosses a core boundary but whose center
     # falls in the neighboring core. Never rescue a wholly context-only word.
