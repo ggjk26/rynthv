@@ -301,7 +301,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
                     ui.weak(t("CUDA 显存不足时自动缩小批次；CPU 与未切片模式保持单条。1 为原有逐片行为。","CUDA allocation failures reduce batch size; CPU and unsliced mode use one item. 1 preserves single-slice behavior.","CUDA メモリ不足時はバッチ縮小。CPU・非分割時は1件。1は従来の逐次処理。"));
                 });
                 ui.weak(t("智能模式复用 RMVPE 有声掩码；关闭 RMVPE 时回退到能量切片。保留绝对时间轴、短片段和 250 ms 边界上下文。","Smart mode reuses the RMVPE voiced mask, falling back to energy without RMVPE. Preserves absolute time, short slices and 250 ms edge context.","スマート分割は RMVPE の有声マスクを再利用し、無効時はエネルギー分割。絶対時刻・短区間・250 ms の文脈を保持。"));
-                ui.add_enabled(!config.uses_tifa()&&config.slice_mode!="off",Checkbox::new(&mut config.sliced_reference,t("已知英语歌词：ASR 匹配后分片强制对齐（实验性）","Known English lyrics: match ASR then align slices (experimental)","既知の英語歌詞：ASR 照合後に区間アラインメント（実験的）")));
+                ui.add_enabled(!config.uses_tifa()&&!config.converted_asr&&(config.slice_mode!="off"||config.vocaloid_profile),Checkbox::new(&mut config.sliced_reference,t("已知中日英歌词：ASR 匹配后分片强制对齐（实验性）","Known Mandarin/Japanese/English lyrics: match ASR then align slices (experimental)","既知の中日英歌詞：ASR 照合後に区間アラインメント（実験的）")));
                 ui.weak(t("仅英语且启用切片时生效；需完整 ASR 与对齐器模型，匹配不明确则停止。","English and slicing only; requires ASR and aligner models. Ambiguous reference matching stops.","英語・分割有効時のみ。ASR とアライナーが必要。曖昧な照合は中止。"));
             });
         });
