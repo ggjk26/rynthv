@@ -39,7 +39,7 @@ impl Manager {
             Err(e) => {self.adopt=None;self.message = Some(Err(e.to_string()));},
         }
     }
-    fn poll(&mut self,config:&mut Config) {
+    pub(super) fn poll(&mut self,config:&mut Config) {
         if let Some((rx,_)) = &self.job {
             let result = match rx.try_recv() {
                 Ok(r) => Some(r),
