@@ -92,10 +92,14 @@ jobs:
           Copy-Item vst3sdk/LICENSE.txt "$resources/Steinberg-SDK-LICENSE.txt"
           Copy-Item LICENSE "$resources/RynthV-LICENSE.txt"
           Copy-Item MOZC-DICTIONARY-LICENSE.txt "$resources/MOZC-DICTIONARY-LICENSE.txt"
+      - name: Prepare relocatable Python 3.12 and 3.14
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/windows/prepare-portable-python.ps1 -Destination dist/portable-python
       - name: Package and validate portable Windows ZIP
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./packaging/windows/build-portable.ps1
+        run: ./packaging/windows/build-portable.ps1 -RuntimeSource dist/portable-python
       - name: Install NSIS compiler
         if: runner.os == 'Windows'
         shell: pwsh
@@ -112,7 +116,7 @@ jobs:
           RYNTHV_SIGN_PFX_BASE64: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.RYNTHV_SIGN_PFX_BASE64 || '' }}
           RYNTHV_SIGN_PFX_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.RYNTHV_SIGN_PFX_PASSWORD || '' }}
         run: |
-          ./packaging/windows/build-nsis.ps1 -PluginDir dist/plugin -OutDir dist/windows
+          ./packaging/windows/build-nsis.ps1 -PluginDir dist/plugin -OutDir dist/windows -RuntimeSource dist/portable-python
           Copy-Item dist/windows/RynthV-Setup.exe .
       - name: Smoke test NSIS install upgrade and uninstall
         if: runner.os == 'Windows'
