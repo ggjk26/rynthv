@@ -151,7 +151,7 @@ mod vocal_tests{
         let summary=editor.import_vocal_transcription_at(&result,0.0,false,5.0,false).unwrap();
         assert_eq!(summary.tracks,1);
         let first=editor.group().unwrap().notes.first().unwrap();
-        assert!(first.extensions.contains_key("detune"));
+        assert!(first.extra.contains_key("detune"));
         assert!(editor.group().unwrap().pitch_controls.is_empty());
         let original_onset=result.midi.time.seconds_at(result.midi.tracks[0].notes[0].onset);
         let actual=editor.project.time.seconds_at(editor.active_ref().unwrap().blick_offset+first.onset);
