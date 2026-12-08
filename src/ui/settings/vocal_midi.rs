@@ -12,6 +12,7 @@ use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self
 #[derive(Default)]
 pub struct Tool {
     models: models::Manager,
+    show_advanced_tool: bool,
     review:review::Review,
     audio: Option<PathBuf>,
     labels: Option<PathBuf>,
@@ -36,6 +37,7 @@ pub struct Tool {
 impl Tool{
     pub(crate) fn stop_review_audio(&mut self){self.review.stop_audio();}
     pub(crate) fn busy(&self)->bool{self.job.is_some()||self.calibration_job.is_some()||self.models.busy()}
+    pub(crate) fn poll_downloads(&mut self,config:&mut vocal_midi::qwen::Config){self.models.poll(config);}
 
 }
 
@@ -91,6 +93,9 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     let qwen = app.preferences.vocal_midi_qwen.clone();
     let model_busy = tool.models.busy();
     ui.separator();
+    ui.weak(t("日常转换请右键伴奏轨，选择“人声转 MIDI”。","For normal conversion, right-click an instrumental track and choose Vocal to MIDI.","通常の変換は伴奏トラックを右クリックし、歌声 MIDI 変換を選択。"));
+    ui.add_enabled(!busy,Checkbox::new(&mut tool.show_advanced_tool,t("显示高级转换与校对工具","Show advanced transcription and review","詳細変換・校正ツールを表示")));
+    if !tool.show_advanced_tool&&!busy{tool.review.stop_audio();return;}
     ui.heading(t("音频转 MIDI", "Audio transcription", "音声変換"));
     ui.label(t("内置离线单人声识别；推荐无伴奏、无混响的干声。", "Offline monophonic pitch detection. Use isolated dry vocals.", "内蔵の単旋律音高検出。伴奏や残響のない歌声を推奨します。"));
     ui.add_enabled_ui(!busy && !model_busy, |ui| {
