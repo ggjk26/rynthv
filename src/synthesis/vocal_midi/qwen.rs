@@ -277,7 +277,7 @@ impl Config {
     pub fn uses_tifa(&self)->bool{!self.converted_asr&&self.aligner=="tifa"}
     pub fn tifa_config(&self)->Self{let mut c=self.clone();c.python=self.tifa_python.clone();c}
     pub fn tifa_present(&self)->bool{!self.tifa_python.as_os_str().is_empty()&&self.tifa_config().python_path().is_ok()&&self.tifa_root.is_absolute()&&self.tifa_root.join("inference/TiFA/aligner.py").is_file()&&self.tifa_model.is_absolute()&&["config.json","vocabulary.json","spectrogram.onnx","prepare.onnx","score.onnx","select.onnx","model.onnx"].iter().all(|x|self.tifa_model.join(x).metadata().is_ok_and(|m|m.is_file()&&m.len()>0))}
-    pub fn uses_sliced_reference(&self)->bool{!self.converted_asr&&!self.uses_tifa()&&self.sliced_reference&&self.language=="English"&&matches!(self.slice_mode.as_str(),"smart"|"energy")}
+    pub fn uses_sliced_reference(&self)->bool{!self.converted_asr&&!self.uses_tifa()&&self.sliced_reference&&matches!(self.language.as_str(),"English"|"Chinese"|"Japanese")&&(matches!(self.slice_mode.as_str(),"smart"|"energy")||self.vocaloid_profile)}
     fn required_qwen(&self,external_labels:bool,known_text:bool)->Vec<usize>{
         if external_labels||!self.enabled{return vec![];}
         if self.converted_asr{return vec![2];}
