@@ -81,7 +81,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
         ui.separator();
         match manager.page{
             ModelPage::Library=>{
-        let python_ok=config.python_path().is_ok();
+        let python_ok=!config.downloader_python_paths().is_empty();
         ui.group(|ui|{
             ui.strong(t("下载保存位置","Download location","ダウンロード保存先"));
             ui.horizontal_wrapped(|ui|{
@@ -210,13 +210,14 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
 
             },
             ModelPage::Runtime=>{
-        ui.weak(t("建议使用独立 Python 3.12 环境（软件目录 runtime/cuda312），预装对应 CPU/CUDA 版 PyTorch。Python 3.14 仅用于其他用途；不会修改原环境。","Use dedicated Python 3.12 (runtime/cuda312) with CPU/CUDA PyTorch. Python 3.14 is not supported by this worker; existing environments are preserved.","専用 Python 3.12 環境（Setup: cuda312）に CPU/CUDA PyTorch を導入してください。Python 3.14 はこのワーカーの対象外です。"));
+        ui.weak(t("建议使用独立 Python 3.12 环境（软件目录 runtime/cuda312），预装对应 CPU/CUDA 版 PyTorch。模型下载独立使用 Python 3.10–3.14，优先内置 3.14；不会修改推理环境。","Use dedicated Python 3.12 (runtime/cuda312) with CPU/CUDA PyTorch. Model downloads use Python 3.10–3.14 independently, preferring bundled 3.14.","専用 Python 3.12 環境（Setup: cuda312）に CPU/CUDA PyTorch を導入してください。モデル取得は独立した Python 3.10–3.14（同梱 3.14 優先）を使用します。"));
         ui.horizontal(|ui| {
             if ui.button(t("选择 Python…","Choose Python…","Python を選択…")).clicked() {
                 if let Some(path) = rfd::FileDialog::new().pick_file() { config.python = path; manager.message = None; }
             }
             if ui.button(t("清除","Clear","クリア")).clicked() { config.python = PathBuf::new(); manager.message = None; }
         });
+        ui.weak(t("模型下载环境独立于下方推理环境。","Model downloader is independent of the inference environment below.","モデル取得環境は下の推論環境から独立しています。"));
         ui.label(if config.python.as_os_str().is_empty() { t("自动发现 Python（开始任务时检查兼容性）","Auto-discover Python (check compatibility on job start)","Python 自動検出（ジョブ開始時に互換性を確認）").to_owned() } else { config.python.display().to_string() });
         if config.python.as_os_str().is_empty() {
             ui.collapsing(t("发现的 Python 环境","Discovered Python environments","検出した Python 環境"), |ui| {
@@ -226,7 +227,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
         let python_ok = config.python_path().is_ok();
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(python_ok,Button::new(t("检测环境","Check environment","環境を確認"))).clicked() { manager.start(config,Action::Probe,ui.ctx()); }
-            if ui.add_enabled(python_ok&&!manager.busy(),Button::new(t("安装模型下载组件","Install model downloader","モデル取得機能を導入"))).clicked(){manager.start(config,Action::InstallDownloader,ui.ctx());}
+            if ui.add_enabled(!config.downloader_python_paths().is_empty()&&!manager.busy(),Button::new(t("安装模型下载组件","Install model downloader","モデル取得機能を導入"))).clicked(){manager.start(config,Action::InstallDownloader,ui.ctx());}
             if ui.add_enabled(python_ok && !manager.busy(),Button::new(t("安装 Qwen 依赖","Install Qwen dependencies","Qwen 依存関係を導入"))).on_hover_text(t("在所选 Python 环境中执行 pip install qwen-asr==0.0.6","Runs pip install qwen-asr==0.0.6 in the selected environment","選択環境で pip install qwen-asr==0.0.6 を実行")).clicked() { manager.start(config,Action::Install,ui.ctx()); }
         });
         ComboBox::from_id_salt("qwen-device").selected_text(&config.device).show_ui(ui,|ui| {
