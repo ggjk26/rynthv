@@ -750,8 +750,8 @@ def demucs_version():
         raise RuntimeError("Demucs 4.1.0 required; installed: " + version)
 
 def download_demucs(root, name):
+    # Model acquisition must not require an installed GPU/inference runtime.
     demucs_cache(root, False)
-    demucs_version()
     from huggingface_hub import snapshot_download
     print("Downloading Demucs:", name, flush=True)
     path = tracked_snapshot(DEMUCS_REPOS[name], pathlib.Path(root) / "hub",
@@ -759,12 +759,8 @@ def download_demucs(root, name):
     # Explicit revision downloads do not necessarily populate refs/main.
     # Resolve main through HF too, before testing the offline loader.
     retry_download(lambda: snapshot_download(repo_id=DEMUCS_REPOS[name], cache_dir=str(pathlib.Path(root) / "hub"), allow_patterns=["*.safetensors", "*.yaml", "*.json", "README.md"], max_workers=4))
-    # Check that the actual selected model loads from the cached snapshot.
-    from demucs.api import Separator
-    Separator(model="hf://" + DEMUCS_REPOS[name], device="cpu")
-    marker = pathlib.Path(root) / (name + ".ready")
-    marker.write_text(path, encoding="utf-8")
-    print("Demucs 4.1.0:", path)
+    print("Demucs weights downloaded:", path, flush=True)
+    print("Runtime validation takes place when the separation model is loaded.", flush=True)
 
 def separate(root, name, audio, output, device):
     demucs_cache(root, True)
@@ -1534,6 +1530,10 @@ def main():
         probe(*args)
     elif action == "install":
         install()
+    elif action == "install_downloader":
+        import subprocess
+        subprocess.check_call([sys.executable,"-m","pip","install","huggingface_hub"])
+        print("Hugging Face downloader ready",flush=True)
     elif action == "download":
         download(*args)
     elif action == "transcribe":
