@@ -54,7 +54,7 @@ impl PassageMap{
     pub(super) fn at(&self,i:usize)->Passage{
         self.blocks.get(i/Self::STEP).copied().unwrap_or(Passage::Sustained)
     }
-    fn target(&self,i:usize,base:usize)->usize{
+    pub(super) fn target(&self,i:usize,base:usize)->usize{
         match self.at(i){Passage::Sustained=>base,Passage::Rapid=>base.min(6),Passage::SpeechLike=>base.min(5)}
     }
     pub(super) fn rapid_seconds(&self)->f64{
@@ -156,8 +156,11 @@ fn returning_excursion(frames:&[Option<f32>],j:usize,end:usize,center:f32,candid
 /// evidence-supported fast path. A minimum note duration is never relaxed
 /// solely because the audio contains fast vibrato.
 pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration:f64,boundary:&Boundaries,cancel:&AtomicBool)->Result<Vec<MidiNote>,String>{
-    let base=target.max(3);
     let passages=PassageMap::analyze(frames,boundary,cancel)?;
+    segment_with_passages(frames,target,time,duration,boundary,&passages,cancel)
+}
+pub(super) fn segment_with_passages(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration:f64,boundary:&Boundaries,passages:&PassageMap,cancel:&AtomicBool)->Result<Vec<MidiNote>,String>{
+    let base=target.max(3);
     let mut notes=Vec::new();
     let mut i=0;
     while i<frames.len(){
@@ -266,6 +269,9 @@ pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration
 /// Recover only short, otherwise-unrepresented voiced lyric intervals.
 /// Never synthesize a MIDI pitch for fully unvoiced speech or a rest.
 pub(super) fn recover_voiced_labels(notes:&mut Vec<MidiNote>,frames:&[Option<f32>],labels:&[Label],time:&TimeAxis,duration:f64,cancel:&AtomicBool)->Result<usize,String>{
+    recover_local_voiced_labels(notes,frames,labels,time,duration,None,cancel)
+}
+pub(super) fn recover_local_voiced_labels(notes:&mut Vec<MidiNote>,frames:&[Option<f32>],labels:&[Label],time:&TimeAxis,duration:f64,passages:Option<&PassageMap>,cancel:&AtomicBool)->Result<usize,String>{
     let mut added=Vec::new();
     for label in labels{
         if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
@@ -273,6 +279,7 @@ pub(super) fn recover_voiced_labels(notes:&mut Vec<MidiNote>,frames:&[Option<f32
         let a=((label.start*100.0).ceil() as usize).min(frames.len());
         let b=((label.end*100.0).floor() as usize).min(frames.len());
         if b<a+3{continue;}
+        if passages.is_some_and(|p|p.at(a+(b-a)/2)==Passage::Sustained){continue;}
         let mut best=(a,a);let mut i=a;
         while i<b{
             if frames[i].is_none(){i+=1;continue;}
