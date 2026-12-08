@@ -102,10 +102,12 @@ Section "$(MainName)" SecMain
   SetOutPath "$INSTDIR"
   ClearErrors
   File /r "${STAGE}\app\*"
+  IfErrors installFailed
   SetOutPath "$INSTDIR\runtime"
   ; Do not overwrite packages or existing interpreter files on upgrade.
   SetOverwrite off
   File /r "${STAGE}\runtime\*"
+  IfErrors installFailed
   SetOverwrite on
   SetOutPath "$INSTDIR"
   IfErrors installFailed
