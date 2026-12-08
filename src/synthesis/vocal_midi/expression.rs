@@ -42,6 +42,31 @@ impl VocalTranscription {
         self.manual_pitch=std::mem::take(&mut self.manual_pitch).into_iter().map(convert).collect();
         self.midi.time=target;
     }
+    /// Edit the exported beat grid by absolute audio seconds. The source
+    /// pitch contour and every lyric/phoneme association remain unchanged.
+    pub fn set_tempo_markers(&mut self,markers:&[(f64,f64)])->Result<(),String>{
+        if markers.is_empty()||markers.len()>256||markers[0].0!=0.0{
+            return Err("Tempo map must start at 0 seconds and contain 1–256 markers".into());
+        }
+        let max_time=self.analysis.as_ref().map(|a|a.duration).unwrap_or_else(||
+            self.midi.tracks.iter().flat_map(|t|&t.notes)
+                .map(|n|self.midi.time.seconds_at(n.onset+n.duration)-self.midi.time.start_time_seconds)
+                .fold(0.0,f64::max));
+        if markers.iter().any(|&(s,b)|!s.is_finite()||s<0.0||s>max_time+1e-6||!b.is_finite()||!(30.0..=300.0).contains(&b))
+            ||markers.windows(2).any(|w|w[1].0-w[0].0<0.05){
+            return Err("Tempo markers must be increasing, at least 50 ms apart, within the source duration, and 30–300 BPM".into());
+        }
+        let mut time=TimeAxis::default();
+        time.tempo[0].bpm=markers[0].1;
+        for &(seconds,bpm) in &markers[1..]{
+            let position=time.position_at(seconds);
+            time.tempo.push(crate::model::Tempo{position,bpm,extra:Default::default()});
+        }
+        self.apply_tempo_map(time);
+        self.midi.warnings.retain(|w|!w.starts_with("Tempo analysis:"));
+        self.midi.warnings.push(format!("Tempo analysis: {} manually corrected segment(s); absolute note timing preserved.",markers.len()));
+        Ok(())
+    }
     pub(super) fn set_language(&mut self,name:&str){
         self.language=match name{
             "Chinese"=>Some(Language::Mandarin),
