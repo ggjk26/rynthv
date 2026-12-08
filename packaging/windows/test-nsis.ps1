@@ -15,6 +15,11 @@ function Install {
     foreach ($name in @('rynthv.exe','rynthv-synth.exe','rynthv-flat-inspect.exe','rynthv-daw-render.exe','Uninstall.exe')) {
         if (!(Test-Path -LiteralPath (Join-Path $dir $name))) { throw "Missing $name" }
     }
+    foreach ($version in @('312','314')) {
+        $python = Join-Path $dir "runtime/python$version/python.exe"
+        & $python -I -c "import sys,ssl,pip; assert sys.version_info[:2] == (3,$($version.Substring(1)))"
+        if ($LASTEXITCODE -ne 0) { throw "Bundled Python $version failed" }
+    }
     if ((Get-ItemProperty -LiteralPath $key).InstallDir -ne $dir) { throw 'Incorrect DAW renderer registration' }
     if (!(Test-Path -LiteralPath $unkey)) { throw 'Missing Add/Remove Programs entry' }
     if (!(Test-Path "$plugin/Contents/x86_64-win/RynthV.vst3")) { throw 'VST3 not installed' }
