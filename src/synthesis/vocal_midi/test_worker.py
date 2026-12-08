@@ -189,6 +189,57 @@ qwen.resident_loop(sys.argv[1], 5)
         out=protect_pitch_tails(rejected,f,c,onsets,.03)
         self.assertTrue(out[5:].all())
 
+    def test_optional_download_metadata_falls_back_to_selected_location(self):
+        import qwen
+        from unittest.mock import Mock, patch
+        import sys
+        api=SimpleNamespace(model_info=Mock(side_effect=TypeError("older client")))
+        snapshot=Mock(return_value="local-snapshot")
+        hub=SimpleNamespace(HfApi=lambda:api,snapshot_download=snapshot)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules,{"huggingface_hub":hub}):
+            self.assertEqual(qwen.tracked_snapshot("Qwen/test",pathlib.Path(tmp),["*.json"]),"local-snapshot")
+            snapshot.assert_called_once_with(repo_id="Qwen/test",allow_patterns=["*.json"],max_workers=4,local_dir=tmp)
+
+    def test_converted_asr_manifest_alignment_preserves_slice_offsets(self):
+        import json
+        import sys
+        import contextlib
+        import numpy as np
+        import qwen
+        from unittest.mock import Mock, patch
+        from types import ModuleType
+        # Exercise the actual integration functions with deterministic
+        # substitutes for expensive third-party models and audio IO.
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)
+            runtime=root/"inference/qwen3asr_dml/runtime.py"
+            runtime.parent.mkdir(parents=True)
+            runtime.touch()
+            manifest=root/"parts.json"
+            output=root/"labels.json"
+            mono=np.ones(32000,dtype=np.float32)
+            asr=SimpleNamespace(encoder_provider_name="CPU",decoder_backend="test",
+                                transcribe=Mock(side_effect=[SimpleNamespace(text="one"),SimpleNamespace(text="two")]),
+                                shutdown=Mock())
+            converted=ModuleType("inference.qwen3asr_dml.runtime")
+            converted.Qwen3ASRDmlModel=SimpleNamespace(from_model_path=Mock(return_value=asr))
+            fake_sf=SimpleNamespace(write=Mock())
+            modules={"inference":ModuleType("inference"),"inference.qwen3asr_dml":ModuleType("inference.qwen3asr_dml"),
+                     "inference.qwen3asr_dml.runtime":converted,"soundfile":fake_sf}
+            aligner=SimpleNamespace(align=Mock(side_effect=[[SimpleNamespace(items=[SimpleNamespace(text="one",start_time=.1,end_time=.4)])],
+                                                         [SimpleNamespace(items=[SimpleNamespace(text="two",start_time=.2,end_time=.6)])]]))
+            modules["qwen_asr"]=SimpleNamespace(Qwen3ForcedAligner=SimpleNamespace(from_pretrained=Mock(return_value=aligner)))
+            with patch.dict(sys.modules,modules), patch.object(qwen,"read_mono_16k",return_value=mono), patch("slicing.plan_slices",return_value=[(0,16000,"test"),(16000,32000,"test")]), patch.object(sys,"path",list(sys.path)), patch.dict(qwen.os.environ):
+                qwen.converted_transcribe(str(root),"model","audio",str(manifest),"cpu","English","2","22")
+                asr.shutdown.assert_called_once()
+                self.assertEqual([p["text"] for p in json.loads(manifest.read_text())],["one","two"])
+                with patch.object(qwen,"device_info",return_value=(SimpleNamespace(inference_mode=contextlib.nullcontext),"cpu",None)):
+                    qwen.align_converted("aligner","audio",str(manifest),str(output),"cpu","English")
+                labels=json.loads(output.read_text())
+                self.assertEqual([p["text"] for p in labels],["one","two"])
+                self.assertAlmostEqual(labels[1]["start"],1.2)
+                self.assertAlmostEqual(labels[1]["end"],1.6)
+
     def test_download_retry_only_transient(self):
         from qwen import retry_download, transient_download_error
         attempts, waits = [], []
