@@ -53,9 +53,9 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "RynthV contributors"
 LangString MainName ${LANG_ENGLISH} "RynthV editor (required)"
 LangString MainName ${LANG_SIMPCHINESE} "RynthV 编辑器（必选）"
 LangString MainName ${LANG_JAPANESE} "RynthV エディター（必須）"
-LangString PyName ${LANG_ENGLISH} "Python 3.14 + 3.12 x64"
-LangString PyName ${LANG_SIMPCHINESE} "Python 3.14 + 3.12 x64"
-LangString PyName ${LANG_JAPANESE} "Python 3.14 + 3.12 x64"
+LangString PyName ${LANG_ENGLISH} "Python 3.14 + 3.12 x64 (bundled)"
+LangString PyName ${LANG_SIMPCHINESE} "Python 3.14 + 3.12 x64 (bundled)"
+LangString PyName ${LANG_JAPANESE} "Python 3.14 + 3.12 x64 (bundled)"
 LangString CudaName ${LANG_ENGLISH} "PyTorch CUDA 12.8"
 LangString CudaName ${LANG_SIMPCHINESE} "PyTorch CUDA 12.8（NVIDIA）"
 LangString CudaName ${LANG_JAPANESE} "PyTorch CUDA 12.8（NVIDIA）"
@@ -71,9 +71,9 @@ LangString DesktopName ${LANG_JAPANESE} "デスクトップのショートカッ
 LangString MainDesc ${LANG_ENGLISH} "Editor, synthesis and DAW renderer. No commercial voicebanks are bundled."
 LangString MainDesc ${LANG_SIMPCHINESE} "编辑器、合成工具及 DAW 渲染器。不包含商业声库。"
 LangString MainDesc ${LANG_JAPANESE} "エディター、合成ツール、DAW レンダラー。商用歌声データベースは含みません。"
-LangString PyDesc ${LANG_ENGLISH} "Download official CPython into a separate RynthV runtime directory."
-LangString PyDesc ${LANG_SIMPCHINESE} "从官方服务器下载 CPython 到 RynthV 独立运行环境。"
-LangString PyDesc ${LANG_JAPANESE} "公式 CPython を専用ランタイムにダウンロードします。"
+LangString PyDesc ${LANG_ENGLISH} "Bundled portable CPython 3.12 and 3.14, extracted into the RynthV directory."
+LangString PyDesc ${LANG_SIMPCHINESE} "内置便携 CPython 3.12 和 3.14，自动解压到 RynthV 目录。"
+LangString PyDesc ${LANG_JAPANESE} "同梱のポータブル CPython 3.12 と 3.14 を RynthV フォルダーに展開します。"
 LangString CudaDesc ${LANG_ENGLISH} "Includes Python 3.12, CUDA-enabled Torch and NumPy. Several GB of downloads."
 LangString CudaDesc ${LANG_SIMPCHINESE} "自动安装 Python 3.12、CUDA 版 Torch 和 NumPy。需要数 GB 下载空间。"
 LangString CudaDesc ${LANG_JAPANESE} "Python 3.12、CUDA 版 Torch、NumPy を導入します。数 GB の通信が必要です。"
@@ -102,6 +102,12 @@ Section "$(MainName)" SecMain
   SetOutPath "$INSTDIR"
   ClearErrors
   File /r "${STAGE}\app\*"
+  SetOutPath "$INSTDIR\runtime"
+  ; Do not overwrite packages or existing interpreter files on upgrade.
+  SetOverwrite off
+  File /r "${STAGE}\runtime\*"
+  SetOverwrite on
+  SetOutPath "$INSTDIR"
   IfErrors installFailed
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   IfErrors installFailed
@@ -127,9 +133,8 @@ SectionEnd
 !macro RuntimeSection COMPONENT
   DetailPrint "Installing optional ${COMPONENT} runtime..."
   InitPluginsDir
-  SetOutPath "$PLUGINSDIR"
-  File /oname=install-runtime.ps1 "${STAGE}\install-runtime.ps1"
-  nsExec::ExecToLog '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\install-runtime.ps1" -Component ${COMPONENT}'
+  SetOutPath "$INSTDIR"
+  nsExec::ExecToLog '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\install-runtime.ps1" -Component ${COMPONENT} -InstallDir "$INSTDIR"'
   Pop $0
   ${If} $0 != "0"
     DetailPrint "Optional component ${COMPONENT} failed: $0"
@@ -137,7 +142,8 @@ SectionEnd
   ${EndIf}
 !macroend
 
-Section /o "$(PyName)" SecPython
+Section "$(PyName)" SecPython
+  SectionIn RO
   !insertmacro RuntimeSection python
 SectionEnd
 Section /o "$(CudaName)" SecCuda
@@ -267,6 +273,7 @@ Section "Uninstall"
   Delete "$INSTDIR\rynthv-synth.exe"
   Delete "$INSTDIR\rynthv-flat-inspect.exe"
   Delete "$INSTDIR\rynthv-daw-render.exe"
+  Delete "$INSTDIR\install-runtime.ps1"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\MOZC-DICTIONARY-LICENSE.txt"
