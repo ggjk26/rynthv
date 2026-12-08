@@ -46,7 +46,26 @@ public final class Launcher extends Activity {
             int index = Math.max(0, group.getCheckedRadioButtonId() - 1);
             try { Files.write(file.toPath(), values[index].getBytes(StandardCharsets.UTF_8)); }
             catch (IOException e) { Toast.makeText(this, e.toString(), Toast.LENGTH_LONG).show(); return; }
-            startActivity(new Intent(this, NativeActivity.class));
+            start.setEnabled(false);
+            start.setText("正在准备编辑器…");
+            new Thread(() -> {
+                try {
+                    StarterContent.install(getAssets(), getFilesDir());
+                    runOnUiThread(() -> {
+                        if (!isDestroyed() && !isFinishing()) {
+                            start.setEnabled(true);
+                            start.setText("进入编辑器");
+                            startActivity(new Intent(this, NativeActivity.class));
+                        }
+                    });
+                } catch (IOException e) {
+                    runOnUiThread(() -> {
+                        start.setEnabled(true);
+                        start.setText("重新进入编辑器");
+                        Toast.makeText(this, "内置资源读取失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                    });
+                }
+            }, "starter-content").start();
         });
     }
 }

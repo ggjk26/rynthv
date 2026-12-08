@@ -4,6 +4,14 @@ set -euo pipefail
 base=$(cd "$(dirname "$0")" && pwd)
 so=$(realpath "${1:?pass the ARM64 librynthv.so}")
 apk=$(realpath -m "${2:?pass the output APK path}")
+starter_args=()
+if [[ $# -gt 2 ]]; then
+    starter=$(realpath "${3:?pass the starter assets directory}")
+    for file in voice.nofs example.svp profile.png background.png license.txt package-config; do
+        [[ -s "$starter/starter/$file" ]] || { echo "Missing starter/$file" >&2; exit 1; }
+    done
+    starter_args=(-A "$starter")
+fi
 sdk=${ANDROID_HOME:?set ANDROID_HOME}
 bt=${ANDROID_BUILD_TOOLS:-$sdk/build-tools/35.0.1}
 platform=${ANDROID_PLATFORM_JAR:-$sdk/platforms/android-35/android.jar}
@@ -14,7 +22,7 @@ cd "$stage"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$platform:$bt/core-lambda-stubs.jar" -d classes "$base"/java/*.java
 (cd classes && zip -qr "$stage/classes.jar" .)
 "$bt/d8" --min-api 28 --lib "$platform" --output dex classes.jar
-"$bt/aapt2" link -I "$platform" --manifest "$base/AndroidManifest.xml" -o unsigned.apk
+"$bt/aapt2" link "${starter_args[@]}" -I "$platform" --manifest "$base/AndroidManifest.xml" -o unsigned.apk
 cp dex/classes.dex .
 cp "$so" lib/arm64-v8a/librynthv.so
 zip -q unsigned.apk classes.dex lib/arm64-v8a/librynthv.so

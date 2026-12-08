@@ -189,6 +189,10 @@ impl SynthesisSettings {
                 }
             }
         }
+        #[cfg(target_os = "android")]
+        if let Some(root) = crate::platform::android_starter() {
+            roots.push(("内置声库", root));
+        }
         roots.into_iter()
     }
 

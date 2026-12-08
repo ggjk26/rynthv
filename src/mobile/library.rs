@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone)]
 pub(super) enum ProjectAction {
     New,
+    Example,
     Open(PathBuf),
 }
 
@@ -28,6 +29,13 @@ impl Mobile {
                         self.pending_open = None;
                     }
                 });
+            }
+            if crate::platform::android_starter().is_some()
+                && ui
+                    .button(format!("打开示例 · {}", starter::TITLE))
+                    .clicked()
+            {
+                self.request_project(ProjectAction::Example);
             }
             ui.collapsing("打开工程（Projects）", |ui| self.projects(ui));
             ui.collapsing("音轨", |ui| {
@@ -170,7 +178,14 @@ impl Mobile {
     fn change_project(&mut self, action: ProjectAction) {
         self.pending_open = None;
         let (project, name) = match action {
-            ProjectAction::New => (Project::default(), "Untitled".into()),
+            ProjectAction::New => (starter::blank(), "Untitled".into()),
+            ProjectAction::Example => match starter::example() {
+                Ok(project) => (project, starter::TITLE.into()),
+                Err(e) => {
+                    self.message = e;
+                    return;
+                }
+            },
             ProjectAction::Open(path) => match storage::load(&path) {
                 Ok(project) => (
                     project,

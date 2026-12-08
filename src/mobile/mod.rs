@@ -2,6 +2,7 @@
 mod context;
 mod library;
 mod roll;
+pub(crate) mod starter;
 mod timing;
 
 use crate::{
@@ -108,14 +109,17 @@ impl Mobile {
             .unwrap_or("Unknown")
             .to_string();
         let draft = root.parent().unwrap().join("session.rvp");
-        let mut editor = Editor::new(if draft.exists() {
-            storage::load(&draft).unwrap_or_else(|e| {
-                errors.push(e);
-                Project::default()
-            })
+        let (initial, name) = if draft.exists() {
+            (storage::load(&draft), "Untitled")
+        } else if platform::android_starter().is_some() {
+            (starter::example(), starter::TITLE)
         } else {
-            Project::default()
-        });
+            (Ok(starter::blank()), "Untitled")
+        };
+        let mut editor = Editor::new(initial.unwrap_or_else(|error| {
+            errors.push(error);
+            starter::blank()
+        }));
         editor.transport.return_on_pause = false;
         let mut roll = roll::Roll::default();
         roll.focus(&editor);
@@ -125,7 +129,7 @@ impl Mobile {
             saved_revision: 0,
             runtime,
             root,
-            name: "Untitled".into(),
+            name: name.into(),
             lyrics: String::new(),
             roll,
             library: false,

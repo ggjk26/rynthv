@@ -87,3 +87,11 @@ fn config_root() -> Result<PathBuf, String> {
 fn config_root() -> Result<PathBuf, String> {
     Err("当前平台尚未支持用户配置目录。".into())
 }
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_starter() -> Option<&'static std::path::Path> {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let files = ANDROID_FILES.get()?;
+    let root = ROOT.get_or_init(|| files.join("starter-v1"));
+    root.is_dir().then_some(root.as_path())
+}
