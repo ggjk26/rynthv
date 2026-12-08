@@ -537,8 +537,8 @@ def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", 
             batch_size=1
     model.max_inference_batch_size=1
     selected_language=None if language=="auto" else language
-    if reference_path and (language!="English" or slice_mode=="off"):
-        raise ValueError("Sliced reference alignment requires English and enabled slicing")
+    if reference_path and (language not in ("English","Japanese","Chinese") or slice_mode=="off"):
+        raise ValueError("Sliced reference alignment requires English, Japanese or Mandarin and enabled slicing")
     if slice_mode=="off":
         with torch.inference_mode():
             result=model.transcribe(audio=audio,language=selected_language,return_time_stamps=True)[0]
@@ -576,7 +576,7 @@ def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", 
             from lyrics_match import assign_reference,stitch_reference
             reference=pathlib.Path(reference_path).read_text(encoding="utf-8")
             owned=merge_labels(parts,len(mono),with_owners=True)
-            assigned,anchors,edits=assign_reference(reference,owned,len(parts))
+            assigned,anchors,edits=assign_reference(reference,owned,len(parts),language)
             print("Reference anchors:",anchors,"| Token edits:",edits,flush=True)
             aligned={}
             assignments=sorted(assigned.items())
@@ -584,11 +584,11 @@ def transcribe(asr, aligner, audio, output, device, language, slice_mode="off", 
                 print("Reference alignment batch",len(items),flush=True)
                 return model.forced_aligner.align(
                     audio=[(mono[parts[i][2]:parts[i][3]],16000) for i,_ in items],
-                    text=[text for _,text in items], language="English")
+                    text=[text for _,text in items], language=language)
             with torch.inference_mode():
                 for (i,_),result in zip(assignments,qwen_batch_call(torch,batch_size,assignments,align_batch)):
                     aligned[i]=intervals(result)
-            labels=stitch_reference(parts,assigned,aligned,len(mono))
+            labels=stitch_reference(parts,assigned,aligned,len(mono),language=language)
         else:
             labels=merge_labels(parts,len(mono))
         print("ASR slices:",len(slices),"| RMVPE-assisted:",voiced is not None)
