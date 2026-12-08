@@ -110,7 +110,9 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
         ui.heading(t("人声转 MIDI","Vocal to MIDI","歌声 MIDI 変換"));
         ui.label(tool.path.display().to_string());
         ui.weak(format!("{}: {:.3} s",t("片段起点","Clip start","クリップ開始"),origin));
-        ui.strong("Demucs → RMVPE + Qwen3-ASR / ForcedAligner → MIDI");
+        ui.strong(if app.preferences.vocal_midi_qwen.converted_asr{
+            "Demucs → RMVPE + Vocal2Midi Qwen ASR → Qwen3-ForcedAligner → MIDI"
+        }else{"Demucs → RMVPE + Qwen3-ASR / ForcedAligner → MIDI"});
         ScrollArea::vertical().max_height((ctx.content_rect().height()-190.0).max(140.0)).show(ui,|ui|{
             ui.add_enabled_ui(!busy,|ui|{
                 ui.horizontal(|ui|{
@@ -147,7 +149,13 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
             ui.weak(format!("RMVPE: {:.3} · {} ms",config.rmvpe_threshold,options.min_ms));
             let ready=config.environment_ready(false,false);
             let missing=config.missing_models(false,false);
-            if !ready{ui.colored_label(Color32::LIGHT_RED,t("未找到可用 Python 环境，请先配置模型与运行环境。","No usable Python environment found. Configure models and runtime first.","利用可能な Python 環境がありません。モデルと実行環境を設定してください。"));}
+            if !ready{
+                if config.converted_asr&&!config.converted_language_ready(){
+                    ui.colored_label(Color32::LIGHT_RED,t("Vocal2Midi 转换版 ASR 需要明确指定提取语言。","Converted Vocal2Midi ASR requires an explicit extraction language.","Vocal2Midi 変換版 ASR は抽出言語の指定が必要です。"));
+                }else if config.converted_asr&&config.converted_status().is_err(){
+                    ui.colored_label(Color32::LIGHT_RED,config.converted_status().unwrap_err());
+                }else{ui.colored_label(Color32::LIGHT_RED,t("未找到可用 Python 环境，请先配置模型与运行环境。","No usable Python environment found. Configure models and runtime first.","利用可能な Python 環境がありません。モデルと実行環境を設定してください。"));}
+            }
             if !missing.is_empty(){ui.label(format!("{}: {}",if config.auto_download{t("开始时自动下载","Download on start","開始時に取得")}else{t("需要模型","Required models","必要なモデル")},missing.join(", ")));}
             if ui.add_enabled(!busy,Button::new(t("配置模型与 Python…","Configure models and Python…","モデルと Python を設定…"))).clicked(){configure=true;}
             if ui.add_enabled(!busy&&tool.path.is_file()&&config.pipeline_can_start(false,false),Button::new(t("开始提取","Start extraction","抽出開始"))).clicked(){tool.start(config,options,ctx);}
