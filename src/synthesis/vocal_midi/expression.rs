@@ -25,6 +25,23 @@ impl VocalTranscription {
     pub(super) fn plain(midi:MidiFile)->Self {
         Self{midi,pitch_frames:vec![],syllables:BTreeMap::new(),language:None,vowel_offsets:BTreeMap::new(),analysis:None,manual_pitch:Default::default(),options:super::Options::default()}
     }
+    /// Change the musical grid without changing source audio timing.
+    pub(super) fn apply_tempo_map(&mut self,target:TimeAxis){
+        let old=self.midi.time.clone();
+        if old==target{return;}
+        let convert=|p:i64|target.position_at(target.start_time_seconds+old.seconds_at(p)-old.start_time_seconds);
+        for track in &mut self.midi.tracks{
+            for note in &mut track.notes{
+                let start=convert(note.onset);
+                let end=convert(note.onset+note.duration);
+                note.onset=start;note.duration=(end-start).max(1);
+            }
+        }
+        self.syllables=std::mem::take(&mut self.syllables).into_iter().map(|(p,v)|(convert(p),v)).collect();
+        self.vowel_offsets=std::mem::take(&mut self.vowel_offsets).into_iter().map(|(p,v)|(convert(p),v)).collect();
+        self.manual_pitch=std::mem::take(&mut self.manual_pitch).into_iter().map(convert).collect();
+        self.midi.time=target;
+    }
     pub(super) fn set_language(&mut self,name:&str){
         self.language=match name{
             "Chinese"=>Some(Language::Mandarin),
