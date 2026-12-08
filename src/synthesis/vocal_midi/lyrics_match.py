@@ -1,4 +1,4 @@
-"""Conservative global English reference matching for sliced ASR.
+"""Conservative global English, Japanese and Mandarin reference matching for sliced ASR.
 
 Inspired by Vocal2Midi's sequence alignment, but does not implement its
 pronunciation-language processors. Text tokens are aligned monotonically;
@@ -11,12 +11,45 @@ from array import array
 _WORD=re.compile(r"[^\W_]+(?:['’][^\W_]+)*",re.UNICODE)
 
 
-def words(text):
-    return _WORD.findall(unicodedata.normalize("NFKC",text))
+def is_cjk(c):
+    p=ord(c)
+    return (0x3400<=p<=0x9fff or 0xf900<=p<=0xfaff or
+            0x20000<=p<=0x323af or 0x3041<=p<=0x309f or
+            0x30a1<=p<=0x30ff)
 
+def words(text,language="English"):
+    text=unicodedata.normalize("NFKC",text)
+    if language=="English":
+        return _WORD.findall(text)
+    if language not in ("Japanese","Chinese"):
+        raise ValueError("Unsupported reference language")
+    result=[]
+    for word in _WORD.findall(text):
+        pending=""
+        for c in word:
+            if is_cjk(c):
+                if pending:result.append(pending);pending=""
+                result.append(c)
+            else:
+                pending+=c
+        if pending:result.append(pending)
+    return result
 
-def key(word):
-    return word.casefold().replace("’","'")
+def key(word,language="English"):
+    word=word.casefold().replace("’","'")
+    if language=="Japanese":
+        # Compare kana scripts without replacing kanji with guessed readings.
+        word="".join(chr(ord(c)-0x60) if 0x30a1<=ord(c)<=0x30f6 else c for c in word)
+    return word
+
+def join_words(tokens,language):
+    if language=="English":return " ".join(tokens)
+    result=""
+    for token in tokens:
+        if result and not is_cjk(result[-1]) and not is_cjk(token[0]):
+            result+=" "
+        result+=token
+    return result
 
 
 def _table(a,b):
@@ -31,20 +64,20 @@ def _table(a,b):
     return rows
 
 
-def assign_reference(reference,labels,part_count):
-    """Return a complete partition of English reference words by slice.
+def assign_reference(reference,labels,part_count,language="English"):
+    """Return a complete partition of reference tokens by slice.
     Refuse weak/ambiguous anchors rather than assigning a repeated chorus
     to the wrong occurrence. A missed word inside a confidently bounded
     slice may be restored by the forced aligner; no times are invented."""
-    ref=words(reference)
+    ref=words(reference,language)
     obs=[]
     for item in labels:
         owner=item["part"]
         if not 0<=owner<part_count:
             raise ValueError("Invalid ASR slice owner")
-        for word in words(item["text"]):
-            obs.append((key(word),owner))
-    a=[x[0] for x in obs];b=[key(x) for x in ref]
+        for word in words(item["text"],language):
+            obs.append((key(word,language),owner))
+    a=[x[0] for x in obs];b=[key(x,language) for x in ref]
     if not a or not b or len(a)>4096 or len(b)>4096 or len(a)*len(b)>2_000_000:
         raise ValueError("Reference alignment is empty or exceeds the bounded matching budget")
     if any(x[1]>y[1] for x,y in zip(obs,obs[1:])):
@@ -92,6 +125,8 @@ def assign_reference(reference,labels,part_count):
         last=by_part[p][-1][1];first=by_part[q][0][1]
         if first!=last+1:
             raise ValueError("Uncertain lyric assignment at a slice boundary; try longer slices")
+        if language=="Japanese" and key(ref[first],language) in "ぁぃぅぇぉゃゅょゎっー":
+            raise ValueError("Reference slice boundary cuts a Japanese mora; use longer slices")
         cuts.append(first)
     cuts.append(m)
     output={}
@@ -105,21 +140,21 @@ def assign_reference(reference,labels,part_count):
         points=[j for _,j in by_part[p]]
         if points[0]-lo>2 or hi-1-points[-1]>2 or any(y-x>3 for x,y in zip(points,points[1:])):
             raise ValueError("Unanchored reference phrase; review the supplied lyrics")
-        output[p]=" ".join(ref[lo:hi])
-    if sum(len(words(v)) for v in output.values())!=m:
+        output[p]=join_words(ref[lo:hi],language)
+    if sum(len(words(v,language)) for v in output.values())!=m:
         raise ValueError("Reference partition lost words")
     return output,len(anchors),optimum
 
 
-def stitch_reference(parts,assigned,local_results,total_samples,rate=16000):
+def stitch_reference(parts,assigned,local_results,total_samples,rate=16000,language="English"):
     """Keep measured aligner times, reject substantial overlap and verify
     the complete reference token sequence. No interpolation is performed."""
     expected=[];result=[]
     for i,text in sorted(assigned.items()):
         a,b,left,right,_=parts[i]
         labels=local_results[i]
-        tokens=[key(w) for w in words(text)]
-        observed=[key(w) for item in labels for w in words(item["text"])]
+        tokens=[key(w,language) for w in words(text,language)]
+        observed=[key(w,language) for item in labels for w in words(item["text"],language)]
         if tokens!=observed:
             raise ValueError(f"Reference aligner lost or changed words in slice {i+1}")
         expected.extend(tokens)
@@ -138,6 +173,6 @@ def stitch_reference(parts,assigned,local_results,total_samples,rate=16000):
             if end<=start:
                 raise ValueError("Reference word has no usable duration")
             result.append(dict(start=start,end=end,text=item["text"]))
-    if [key(w) for item in result for w in words(item["text"])]!=expected:
+    if [key(w,language) for item in result for w in words(item["text"],language)]!=expected:
         raise ValueError("Reference alignment lost words")
     return result
