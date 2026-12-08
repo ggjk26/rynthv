@@ -147,7 +147,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
         let download_label=if config.converted_asr{t("下载原版 ForcedAligner","Download original ForcedAligner","元の ForcedAligner を取得")}else if config.uses_tifa(){t("下载所选 ASR（TiFA 使用本地模型）","Download selected ASR (local TiFA model)","ASR を取得（TiFA はローカル）")}else{t("一键下载所选 ASR + 对齐器","Download selected ASR + aligner","ASR とアライナーを一括取得")};
         if ui.add_enabled(python_ok && !manager.busy(),Button::new(download_label)).clicked() { manager.start(config,if config.converted_asr{Action::DownloadManaged(2)}else{Action::DownloadPair},ui.ctx()); }
         for (i,name) in MODELS.iter().enumerate() {
-            
+
             ui.group(|ui| {
                 ui.strong(*name);
                 if config.converted_asr&&i!=2{ui.weak(t("可选：当前转换版后端不需要此原版 ASR。","Optional: not required by the converted backend.","任意：変換版バックエンドでは不要。"));}
