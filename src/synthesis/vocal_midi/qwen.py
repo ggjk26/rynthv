@@ -307,7 +307,7 @@ def check_python():
             "Qwen/ForcedAligner and Demucs require Python 3.10–3.13 (3.12 recommended). "
             "Choose a Python 3.12 environment in Vocal-to-MIDI settings, or clear "
             "the selected interpreter to enable automatic discovery. "
-            "On Windows, RynthV Setup provides RynthVRuntime\\cuda312\\Scripts\\python.exe. "
+            "Windows RynthV packages provide runtime\\python312\\python.exe and optional runtime\\cuda312\\python.exe. "
             "Existing Python 3.14 installations can be kept."
         )
 
