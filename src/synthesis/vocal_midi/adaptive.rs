@@ -4,15 +4,16 @@
 use super::{Label,MidiNote,TimeAxis,median};
 use std::sync::atomic::{AtomicBool,Ordering};
 
-pub(super) struct Boundaries{flags:Vec<bool>,reattacks:Vec<bool>}
+pub(super) struct Boundaries{flags:Vec<bool>,reattacks:Vec<bool>,lyrics:Vec<bool>}
 impl Boundaries{
     pub(super) fn new(count:usize,labels:&[Label],onsets:Option<&[f32]>)->Self{
         let mut flags=vec![false;count];
         let mut reattacks=vec![false;count];
+        let mut lyrics=vec![false;count];
         for label in labels{
             if label.end-label.start>=0.03{
                 let i=(label.start*100.0).round() as usize;
-                if let Some(flag)=flags.get_mut(i){*flag=true;}
+                if let Some(flag)=flags.get_mut(i){*flag=true;lyrics[i]=true;}
             }
         }
         if let Some(onsets)=onsets{
@@ -30,7 +31,7 @@ impl Boundaries{
                 i=peak+4;
             }
         }
-        Self{flags,reattacks}
+        Self{flags,reattacks,lyrics}
     }
     pub(super) fn between(&self,a:usize,b:usize)->bool{
         if a>=self.flags.len()||a>b{return false;}
@@ -129,6 +130,14 @@ pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration
                 if j>=start+target&&j+target<=end&&boundary.reattacks[j]{
                     if let (Some(a),Some(b))=(plateau(&frames[j-target..j],0.65),plateau(&frames[j..j+target],0.65)){
                         if (a-b).abs()<=0.45&&a.round()==b.round(){cut=j;cut_supported=true;break;}
+                    }
+                }
+                // Fast synthetic-vocal rearticulation needs both a lyric
+                // onset and an acoustic attack. No split on ASR alone.
+                if j>=start+short&&j+short<=end&&boundary.reattacks[j]
+                    &&boundary.lyrics[j.saturating_sub(3)..=(j+3).min(boundary.lyrics.len()-1)].iter().any(|v|*v){
+                    if let (Some(a),Some(b))=(plateau(&frames[j-short..j],0.75),plateau(&frames[j..j+short],0.75)){
+                        if (a-b).abs()<=0.5&&a.round()==b.round(){cut=j;cut_supported=true;break;}
                     }
                 }
                 let attack=boundary.near(j,2);
