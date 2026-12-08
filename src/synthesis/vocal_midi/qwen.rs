@@ -515,7 +515,7 @@ fn verify_required(config:&Config,external_labels:bool,known_text:bool,cancel:&A
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Action { ReleaseResident, PrepareEnabled, TifaProbe, Probe, Install, Download(usize), DownloadManaged(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, DownloadDemucsManaged, InstallRmvpe, DownloadRmvpe, DownloadRmvpeManaged, RosvotSource, RosvotWeights, RosvotHelper, RosvotProbe }
+pub enum Action { ReleaseResident, PrepareEnabled, TifaProbe, Probe, Install, InstallDownloader, Download(usize), DownloadManaged(usize), DownloadPair, ProbeExtra, InstallDemucs, DownloadDemucs, DownloadDemucsManaged, InstallRmvpe, DownloadRmvpe, DownloadRmvpeManaged, RosvotSource, RosvotWeights, RosvotHelper, RosvotProbe }
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -629,8 +629,9 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
             Action::ReleaseResident|Action::TifaProbe|Action::RosvotSource|Action::RosvotWeights|Action::RosvotHelper|Action::RosvotProbe=>None,
             Action::Probe=>Some("qwen"),
             Action::Install|Action::InstallDemucs=>Some("torch"),
+            Action::InstallDownloader=>Some(""),
             Action::Download(_)|Action::DownloadManaged(_)|Action::DownloadPair|Action::DownloadRmvpe|Action::DownloadRmvpeManaged=>Some("huggingface_hub"),
-            Action::DownloadDemucs|Action::DownloadDemucsManaged=>Some("demucs,huggingface_hub"),
+            Action::DownloadDemucs|Action::DownloadDemucsManaged=>Some("huggingface_hub"),
             Action::ProbeExtra=>Some(""),
             Action::InstallRmvpe=>Some(""),
         };
@@ -687,6 +688,7 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
         Action::TifaProbe => run(&config.tifa_config(),&[arg("tifa_probe"),config.tifa_root.as_os_str().to_owned(),config.tifa_model.as_os_str().to_owned(),arg(&config.tifa_device)],cancel,Duration::from_secs(600)),
         Action::Probe => run(config,&[arg("probe"),arg(&config.device)],cancel,Duration::from_secs(120)),
         Action::Install => run(config,&[arg("install")],cancel,Duration::from_secs(1800)),
+        Action::InstallDownloader => run(config,&[arg("install_downloader")],cancel,Duration::from_secs(600)),
         Action::Download(i) => download(i,false),
         Action::DownloadManaged(i) => download(i,true),
         Action::DownloadPair => if config.uses_tifa(){download(config.selected(),true)}else{Ok(format!("{}\n{}",download(config.selected(),true)?,download(2,true)?))},
@@ -696,8 +698,10 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
         Action::DownloadDemucs|Action::DownloadDemucsManaged => {
             let path=if matches!(action,Action::DownloadDemucsManaged){config.model_root()?.join("demucs-4.1.0")}else{config.demucs_path()?};
             fs::create_dir_all(&path).map_err(|e|format!("Cannot create Demucs download folder {}: {e}",path.display()))?;
-            run(config,&[arg("download_demucs"),path.as_os_str().to_owned(),arg(config.demucs_name())],cancel,Duration::from_secs(7200))
-                .map_err(|e|format!("Demucs download to {} failed: {e}",path.display()))
+            let message=run(config,&[arg("download_demucs"),path.as_os_str().to_owned(),arg(config.demucs_name())],cancel,Duration::from_secs(7200))
+                .map_err(|e|format!("Demucs download to {} failed: {e}",path.display()))?;
+            if !demucs_present_at(&path,config.demucs_name()){return Err(format!("Demucs download ended but required YAML / safetensors files are missing at {}",path.display()));}
+            Ok(message)
         },
         Action::DownloadRmvpe|Action::DownloadRmvpeManaged => {
             let force=matches!(action,Action::DownloadRmvpeManaged);
