@@ -802,7 +802,7 @@ pub fn prepare_models(config:&Config,external_labels:bool,known_text:bool,cancel
 // Cache just one immutable raw RMVPE result, not resident GPU models.
 #[derive(PartialEq, Eq)]
 struct PitchKey{
-    audio:[u8;32], model:[u8;32], python:PathBuf, provider:String, threshold:u32, mixed:bool,
+    audio:[u8;32], model:[u8;32], python:PathBuf, provider:String, threshold:u32, mixed:bool, synthetic:bool,
 }
 static PITCH_CACHE:std::sync::Mutex<Option<(PitchKey,Vec<u8>)>>=std::sync::Mutex::new(None);
 fn fingerprint(path:&Path,cancel:&AtomicBool)->Result<[u8;32],String>{
@@ -828,7 +828,7 @@ fn cached_rmvpe(config:&Config,source:&Path,f0:&Path,cache:&Path,threshold:f32,c
 fn cached_rmvpe_inner(config:&Config,source:&Path,f0:&Path,cache:&Path,threshold:f32,cancel:&AtomicBool)->Result<bool,String>{
     let model=config.rmvpe_path()?;
     let key=PitchKey{audio:fingerprint(source,cancel)?,model:fingerprint(&model,cancel)?,python:config.python_path()?,
-        provider:config.rmvpe_device.clone(),threshold:threshold.to_bits(),mixed:config.mixed_vocals};
+        provider:config.rmvpe_device.clone(),threshold:threshold.to_bits(),mixed:config.mixed_vocals,synthetic:config.vocaloid_profile};
     if let Ok(slot)=PITCH_CACHE.lock(){
         if let Some((old,bytes))=slot.as_ref(){
             if old==&key{
@@ -841,7 +841,7 @@ fn cached_rmvpe_inner(config:&Config,source:&Path,f0:&Path,cache:&Path,threshold
     }
     run(config,&[arg("rmvpe"),model.into_os_string(),source.as_os_str().to_owned(),f0.as_os_str().to_owned(),
         arg(&config.rmvpe_device),arg(&threshold.to_string()),arg(if config.mixed_vocals{"1"}else{"0"}),
-        OsString::new(),cache.as_os_str().to_owned()],cancel,Duration::from_secs(3600))?;
+        OsString::new(),cache.as_os_str().to_owned(),arg(if config.vocaloid_profile{"1"}else{"0"})],cancel,Duration::from_secs(3600))?;
     if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
     // 90k frames, four candidates and five evidence arrays are below this bound.
     let mut bytes=Vec::new();
