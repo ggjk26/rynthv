@@ -168,6 +168,9 @@ impl Config {
         for root in &roots{
             let p=root.join(MODELS[index]);
             if model_files_present(&p){return Ok(p);}
+            for cache in [root.clone(),root.join("hub"),root.join("huggingface").join("hub")]{
+                if let Some(p)=main_snapshot(&cache,&repo).filter(|p|model_files_present(p)){return Ok(p);}
+            }
         }
         for cache in cache_roots(&roots){
             if let Some(p)=main_snapshot(&cache,&repo).filter(|p|model_files_present(p)){return Ok(p);}
@@ -556,7 +559,7 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
             }
         }
         if !config.overrides[index].as_os_str().is_empty(){
-            return Err("Explicit Qwen model path is incomplete; repair manually or clear the override to download a managed copy.".into());
+            return Err(format!("Explicit {name} path is incomplete: {}. Select a complete model/snapshot or clear the override to download a managed copy.",path.display()));
         }
         let message = run(config, &[arg("download"),arg(name),path.as_os_str().to_owned()],cancel,Duration::from_secs(7200))?;
         if !model_files_present(&path) { return Err("Download ended but model weights/config are incomplete".into()); }
@@ -582,7 +585,7 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
         Action::DownloadDemucs => run(config,&[arg("download_demucs"),config.demucs_path()?.into_os_string(),arg(config.demucs_name())],cancel,Duration::from_secs(7200)),
         Action::DownloadRmvpe => {
             let path=config.rmvpe_path()?;
-            if !config.rmvpe_model.as_os_str().is_empty()&&!nonempty_file(&path){return Err("Explicit RMVPE model path is missing; clear the override to download a managed copy.".into());}
+            if !config.rmvpe_model.as_os_str().is_empty()&&!nonempty_file(&path){return Err(format!("Explicit RMVPE model is missing or empty: {}. Select an existing ONNX model or clear the override.",path.display()));}
             let managed=config.rmvpe_model.as_os_str().is_empty()&&path==config.model_root()?.join("rmvpe").join("rmvpe.onnx");
             if path.is_file(){
                 publish("Verify: RMVPE ONNX","Checking SHA-256 locally");
@@ -906,6 +909,46 @@ mod tests {
         assert_eq!(c.required_qwen(false,false),vec![0]);
         assert_eq!(Config::default().model_root().unwrap(),std::env::current_exe().unwrap().parent().unwrap().join("models"));
     }
+    #[test]
+    fn manual_cache_and_model_paths_resolve_to_worker_inputs() {
+        let scratch=Scratch::new().unwrap();
+        let root=scratch.0.join("custom-cache");
+        let repo=root.join("models--Qwen--Qwen3-ForcedAligner-0.6B");
+        let hash="0123456789abcdef0123456789abcdef01234567";
+        let snapshot=repo.join("snapshots").join(hash);
+        fs::create_dir_all(&snapshot).unwrap();
+        fs::create_dir_all(repo.join("refs")).unwrap();
+        fs::write(repo.join("refs/main"),hash).unwrap();
+        fs::write(snapshot.join("config.json"),"{}").unwrap();
+        fs::write(snapshot.join("model.safetensors"),"x").unwrap();
+        let mut config=Config{root:root.clone(),..Config::default()};
+        assert_eq!(config.model(2).unwrap(),snapshot);
+        for path in [&root,&repo,&snapshot] {
+            config.overrides[2]=path.to_owned();
+            assert_eq!(config.model(2).unwrap(),snapshot);
+        }
+        config.overrides[2]=root.join("missing");
+        assert_eq!(config.model(2).unwrap(),root.join("missing")); // explicit override never searches unrelated caches
+        let demucs=root.join("models--adefossez--HTDemucs");
+        let dm=demucs.join("snapshots").join(hash);
+        fs::create_dir_all(&dm).unwrap();fs::create_dir_all(demucs.join("refs")).unwrap();
+        fs::write(demucs.join("refs/main"),hash).unwrap();
+        fs::write(dm.join("htdemucs.yaml"),"model").unwrap();
+        fs::write(dm.join("955717e8.safetensors"),"weights").unwrap();
+        config.demucs_cache=root.clone();
+        assert_eq!(demucs_hub(&root),root);
+        assert!(config.demucs_present());
+        let folder=root.join("rmvpe");
+        fs::create_dir_all(&folder).unwrap();
+        config.rmvpe_model=folder.clone();
+        assert_eq!(config.rmvpe_path().unwrap(),folder.join("rmvpe.onnx"));
+        assert!(!config.rmvpe_present());
+        fs::write(folder.join("rmvpe.onnx"),"x").unwrap();
+        assert!(config.rmvpe_present());
+        config.enabled=false;config.rmvpe=true;
+        assert!(!requirements(&config,false,false).contains("huggingface_hub"));
+    }
+
     #[test]
     fn config_defaults_to_high_quality_and_requires_explicit_enable() {
         let c: Config = serde_json::from_str("{}").unwrap();

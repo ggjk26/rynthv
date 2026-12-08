@@ -102,7 +102,7 @@ pub fn transcribe(config: &qwen::Config, path: &Path, labels: Option<&Path>, reg
             std::fs::write(&label_path,serde_json::to_vec(&local).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
             Some(label_path.as_path())
         } else { None };
-        let known=if external.is_none() && !r.lyrics.trim().is_empty() { Some(r.lyrics.trim()) } else { None };
+        let known=if config.enabled && external.is_none() && !r.lyrics.trim().is_empty() { Some(r.lyrics.trim()) } else { None };
         let mut local=options;
         local.bpm=r.bpm;
         local.min_ms=r.min_ms;
@@ -140,9 +140,10 @@ mod tests {
         let p=scratch.0.join("regions.mid");
         super::super::export(&file,&p).unwrap();
         let loaded=crate::midi::load(&p).unwrap();
-        assert_eq!(loaded.tracks.len(),2);
+        let vocals:Vec<_>=loaded.tracks.iter().filter(|t|!t.notes.is_empty()).collect();
+        assert_eq!(vocals.len(),2); // Format 1 also has a conductor-only track.
         assert_eq!(loaded.time.tempo.len(),2);
-        assert!((loaded.time.seconds_at(loaded.tracks[1].notes[0].onset)-6.5).abs()<0.005);
+        assert!((loaded.time.seconds_at(vocals[1].notes[0].onset)-6.5).abs()<0.005);
     }
     #[test]
     fn invalid_regions_and_boundary_lyrics() {

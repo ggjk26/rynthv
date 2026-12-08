@@ -62,8 +62,45 @@ impl Tool {
         }
         if changed{self.clear_result();}
         let validation=regions::validate(&self.regions);
+        if validation.is_ok(){
+            // Click any selected region to split it at that original song time.
+            // This is a time ruler, not a decoded waveform.
+            let duration=self.regions.last().map_or(1.0,|r|r.end).max(1.0);
+            ui.weak(t("时间轴：点击区段内部进行分割","Timeline: click inside a region to split it","タイムライン：区間内をクリックして分割"));
+            let (rect,response)=ui.allocate_exact_size(vec2(ui.available_width().max(1.0),46.0),Sense::click());
+            let painter=ui.painter_at(rect);
+            painter.rect_filled(rect,3.0,ui.visuals().extreme_bg_color);
+            let colors=[Color32::from_rgb(60,126,158),Color32::from_rgb(132,95,166),Color32::from_rgb(61,135,106)];
+            let x=|sec:f64|rect.left()+rect.width()*(sec/duration) as f32;
+            for (i,r) in self.regions.iter().enumerate(){
+                let rr=Rect::from_min_max(pos2(x(r.start),rect.top()+2.0),pos2(x(r.end),rect.bottom()-13.0));
+                painter.rect_filled(rr,2.0,colors[i%colors.len()]);
+                if rr.width()>48.0{
+                    painter.text(rr.center(),Align2::CENTER_CENTER,format!("#{} · {}",i+1,r.bpm),FontId::proportional(11.0),Color32::WHITE);
+                }
+            }
+            painter.text(rect.left_bottom(),Align2::LEFT_BOTTOM,"0 s",FontId::proportional(10.0),ui.visuals().text_color());
+            painter.text(rect.right_bottom(),Align2::RIGHT_BOTTOM,format!("{duration:.2} s"),FontId::proportional(10.0),ui.visuals().text_color());
+            if self.regions.len()<64 && response.clicked(){
+                if let Some(p)=response.interact_pointer_pos(){
+                    let sec=(((p.x-rect.left())/rect.width()).clamp(0.0,1.0) as f64*duration*1000.0).round()/1000.0;
+                    if let Some(i)=self.regions.iter().position(|r|sec-r.start>=0.05&&r.end-sec>=0.05){
+                        // Existing known lyrics cannot be partitioned reliably at an arbitrary click.
+                        // Keep text intact and require the user to edit it before splitting.
+                        if self.regions[i].lyrics.trim().is_empty(){
+                            let mut right=self.regions[i].clone();
+                            right.start=sec;self.regions[i].end=sec;
+                            self.regions.insert(i+1,right);
+                            self.clear_result();
+                        }else{
+                            self.error=Some(t("请先清空该段已知歌词，再分割并分别填写。","Clear the region's known lyrics before splitting, then enter them separately.","分割前に区間の既知歌詞を消去し、個別に入力してください。").into());
+                        }
+                    }
+                }
+            }
+        }
         if let Err(e)=&validation{ui.colored_label(Color32::LIGHT_RED,e);}
-        let ready=validation.is_ok()&&self.regions.iter().all(|r|config.pipeline_can_start(labels.is_some(),labels.is_none()&&!r.lyrics.trim().is_empty()));
+        let ready=validation.is_ok()&&self.regions.iter().all(|r|config.pipeline_can_start(labels.is_some(),config.enabled&&labels.is_none()&&!r.lyrics.trim().is_empty()));
         if ui.add_enabled(ready&&audio.is_some()&&!self.busy(),Button::new(t("开始分段识别","Recognize regions","区間認識を開始"))).clicked(){
             let Some(audio)=audio.map(Path::to_owned) else{return;};
             let labels=labels.map(Path::to_owned);let config=config.clone();let regions=self.regions.clone();

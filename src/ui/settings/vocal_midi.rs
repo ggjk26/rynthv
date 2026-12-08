@@ -162,10 +162,10 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             }
         }
     });
-    let known=qwen.enabled&&tool.labels.is_none()&&!tool.known_text.trim().is_empty();
-    if !qwen.environment_ready(tool.labels.is_some(),known){
+    let known=!tool.regions.enabled&&qwen.enabled&&tool.labels.is_none()&&!tool.known_text.trim().is_empty();
+    if !tool.regions.enabled && !qwen.environment_ready(tool.labels.is_some(),known){
         ui.weak(t("请配置所需 Python 环境、语言及手动管理的后端。","Configure required Python, language and manually managed backend.","必要な Python・言語・手動管理バックエンドを設定。"));
-    }else{
+    }else if !tool.regions.enabled {
         let missing=qwen.missing_models(tool.labels.is_some(),known);
         if !missing.is_empty(){ui.label(format!("{}: {}",if qwen.auto_download{t("开始识别时将自动下载","Will download on transcription","解析開始時に取得")}else{t("需要下载模型","Models required","モデル取得が必要")},missing.join(", ")));}
     }
