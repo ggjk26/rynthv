@@ -210,7 +210,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
 
             },
             ModelPage::Runtime=>{
-        ui.weak(t("建议使用独立 Python 3.12 环境（新版安装器的 cuda312），预装对应 CPU/CUDA 版 PyTorch。Python 3.14 仅用于其他用途；不会修改原环境。","Use dedicated Python 3.12 (Setup: cuda312) with CPU/CUDA PyTorch. Python 3.14 is not supported by this worker; existing environments are preserved.","専用 Python 3.12 環境（Setup: cuda312）に CPU/CUDA PyTorch を導入してください。Python 3.14 はこのワーカーの対象外です。"));
+        ui.weak(t("建议使用独立 Python 3.12 环境（软件目录 runtime/cuda312），预装对应 CPU/CUDA 版 PyTorch。Python 3.14 仅用于其他用途；不会修改原环境。","Use dedicated Python 3.12 (runtime/cuda312) with CPU/CUDA PyTorch. Python 3.14 is not supported by this worker; existing environments are preserved.","専用 Python 3.12 環境（Setup: cuda312）に CPU/CUDA PyTorch を導入してください。Python 3.14 はこのワーカーの対象外です。"));
         ui.horizontal(|ui| {
             if ui.button(t("选择 Python…","Choose Python…","Python を選択…")).clicked() {
                 if let Some(path) = rfd::FileDialog::new().pick_file() { config.python = path; manager.message = None; }
@@ -218,6 +218,11 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
             if ui.button(t("清除","Clear","クリア")).clicked() { config.python = PathBuf::new(); manager.message = None; }
         });
         ui.label(if config.python.as_os_str().is_empty() { t("自动发现 Python（开始任务时检查兼容性）","Auto-discover Python (check compatibility on job start)","Python 自動検出（ジョブ開始時に互換性を確認）").to_owned() } else { config.python.display().to_string() });
+        if config.python.as_os_str().is_empty() {
+            ui.collapsing(t("发现的 Python 环境","Discovered Python environments","検出した Python 環境"), |ui| {
+                for path in config.discovered_python_paths() { ui.weak(path.display().to_string()); }
+            });
+        }
         let python_ok = config.python_path().is_ok();
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(python_ok,Button::new(t("检测环境","Check environment","環境を確認"))).clicked() { manager.start(config,Action::Probe,ui.ctx()); }
