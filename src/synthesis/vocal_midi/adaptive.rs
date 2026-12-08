@@ -238,6 +238,18 @@ pub(super) fn recover_voiced_labels(notes:&mut Vec<MidiNote>,frames:&[Option<f32
 mod tests{
     use super::*;
     #[test]
+    fn voiced_label_recovery_preserves_silence_and_existing_notes(){
+        let time=TimeAxis::default();
+        let frames=vec![Some(60.0),Some(60.4),Some(60.7),Some(61.1),None,None,None,None];
+        let labels=[Label{start:0.0,end:0.04,text:"a".into()},Label{start:0.04,end:0.08,text:"b".into()}];
+        let mut notes=vec![];
+        let cancel=AtomicBool::new(false);
+        assert_eq!(recover_voiced_labels(&mut notes,&frames,&labels,&time,0.08,&cancel).unwrap(),1);
+        assert_eq!(notes.len(),1);
+        assert_eq!(recover_voiced_labels(&mut notes,&frames,&labels,&time,0.08,&cancel).unwrap(),0);
+        assert!(time.seconds_at(notes[0].onset+notes[0].duration)<=0.040001);
+    }
+    #[test]
     fn fast_profile_retains_short_stepped_notes_and_same_key_attacks(){
         let mut f=vec![Some(60.0);4];
         f.extend([Some(62.0);4]);f.extend([Some(64.0);4]);f.extend([Some(64.0);4]);
