@@ -852,7 +852,7 @@ fn cached_rmvpe_inner(config:&Config,source:&Path,f0:&Path,cache:&Path,threshold
     Ok(false)
 }
 pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, known_text: Option<&str>, mut options: super::Options, cancel: &AtomicBool) -> Result<super::VocalTranscription,String> {
-    if config.vocaloid_profile {options.adaptive=true;options.stabilize=true;options.min_ms=options.min_ms.min(60);options.gap_ms=options.gap_ms.min(10);}
+    if config.vocaloid_profile {options.adaptive=true;options.stabilize=true;options.gap_ms=options.gap_ms.min(10);}
     if !config.pipeline_can_start(external_labels.is_some(),known_text.is_some()) { return Err("Configure the required environment/models first.".into()); }
     if !path.is_file(){return Err("Input audio file is missing".into());}
     let resolved;
