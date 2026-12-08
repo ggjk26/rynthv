@@ -12,6 +12,8 @@ pub struct ClipTool {
     language: String,
     sensitivity: u32,
     preserve_pitch: bool,
+    auto_tempo: bool,
+    vocaloid_profile: bool,
     round: bool,
     job: Option<(Receiver<Result<VocalTranscription,String>>,Arc<AtomicBool>)>,
     progress: qwen::ProgressSink,
@@ -27,7 +29,7 @@ impl Drop for ClipTool {
 
 impl ClipTool {
     pub(crate) fn new(track:EntityId,path:PathBuf,language:String)->Self{
-        Self{track,path,language,sensitivity:50,preserve_pitch:true,round:true,job:None,
+        Self{track,path,language,sensitivity:50,preserve_pitch:true,auto_tempo:true,vocaloid_profile:false,round:true,job:None,
             progress:Default::default(),result:None,error:None}
     }
     fn poll(&mut self){
@@ -138,13 +140,16 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
                 });
                 if ui.add(Slider::new(&mut tool.sensitivity,0..=100).suffix("%").text(t("提取敏感度","Extraction sensitivity","抽出感度"))).changed(){tool.result=None;}
                 ui.weak(t("敏感度越高，越容易识别弱声和短音，也可能增加误检。","Higher sensitivity detects weaker and shorter notes but may increase false positives.","感度が高いほど弱い声や短い音を検出しますが、誤検出も増える場合があります。"));
+                if ui.checkbox(&mut tool.auto_tempo,t("自动识别分段 BPM","Detect variable tempo","可変 BPM を検出")).changed(){tool.result=None;}
+                if ui.checkbox(&mut tool.vocaloid_profile,t("Vocaloid / 速唱优化","Vocaloid / fast vocal profile","Vocaloid・高速歌唱最適化")).changed(){tool.result=None;}
                 ui.checkbox(&mut tool.preserve_pitch,t("保留原唱音高曲线","Retain original pitch contour","原歌唱の音高曲線を保持"));
                 ui.checkbox(&mut tool.round,t("将音符中心舍入至最近半音","Round note centres to nearest semitone","ノート中心を最寄りの半音に丸める"));
                 ui.weak(t("关闭舍入时，在整数 MIDI 音符上保留音分偏移；音高曲线独立控制。","Without rounding, retain cents offsets on integer MIDI notes. Pitch curves are independent.","丸めない場合は整数 MIDI ノートにセント偏差を保持。音高曲線は独立です。"));
                 if tool.language=="Russian"{ui.weak(t("俄语可用于识别歌词，但当前歌声引擎没有俄语音素集。","Russian lyrics can be recognized, but the singing engine has no Russian phoneme set.","ロシア語歌詞は認識できますが、歌声エンジンにはロシア語音素セットがありません。"));}
             });
             let bpm=app.editor.project.time.bpm_at(app.editor.project.time.position_at(origin));
-            let (config,options)=pipeline(&app.preferences.vocal_midi_qwen,&tool.language,tool.sensitivity,bpm);
+            let (mut config,options)=pipeline(&app.preferences.vocal_midi_qwen,&tool.language,tool.sensitivity,bpm);
+            config.auto_tempo=tool.auto_tempo;config.vocaloid_profile=tool.vocaloid_profile;
             ui.separator();
             ui.weak(format!("RMVPE: {:.3} · {} ms",config.rmvpe_threshold,options.min_ms));
             let ready=config.environment_ready(false,false);
@@ -171,6 +176,13 @@ pub(crate) fn show(app:&mut App,ctx:&Context){
             if let Some(result)=&tool.result{
                 let count=result.midi.tracks.first().map_or(0,|track|track.notes.len());
                 ui.separator();ui.strong(format!("{}: {count}",t("识别音符","Detected notes","検出ノート")));
+                for tempo in &result.midi.time.tempo{ui.monospace(format!("{:7.2}s  {:.1} BPM",result.midi.time.seconds_at(tempo.position),tempo.bpm));}
+                ui.weak(t("导入新轨保留现有工程速度；导出 MIDI 包含检测的速度变化。","Import preserves the project tempo; MIDI export includes detected changes.","トラック追加は既存テンポを維持し、MIDI 出力には検出した変化を含めます。"));
+                if ui.button(t("导出含速度变化的 MIDI…","Export MIDI with tempo map…","テンポ付き MIDI を出力…")).clicked(){
+                    if let Some(path)=rfd::FileDialog::new().add_filter("MIDI",&["mid"]).set_file_name("vocals.mid").save_file(){
+                        if let Err(e)=crate::synthesis::vocal_midi::export(&result.midi_for_export(false),&path){tool.error=Some(e);}
+                    }
+                }
                 for warning in &result.midi.warnings{ui.weak(warning);}
                 if let Some(track)=result.midi.tracks.first(){
                     ScrollArea::vertical().id_salt("clip-vocal-notes").max_height(150.0).show_rows(ui,20.0,track.notes.len(),|ui,rows|{
