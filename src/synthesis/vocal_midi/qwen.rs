@@ -94,6 +94,8 @@ pub const MODELS: [&str; 3] = ["Qwen3-ASR-1.7B", "Qwen3-ASR-0.6B", "Qwen3-Forced
 #[serde(default)]
 pub struct Config {
     pub enabled: bool,
+    pub auto_tempo: bool,
+    pub vocaloid_profile: bool,
     pub python: PathBuf,
     pub root: PathBuf,
     /// Read-only discovery root, e.g. an existing Vocal2Midi installation.
@@ -138,7 +140,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, python: PathBuf::new(), root: PathBuf::new(), shared_models: PathBuf::new(), converted_asr:false, converted_root:PathBuf::new(), converted_python:PathBuf::new(), converted_model:PathBuf::new(), converted_device:"cpu".into(), auto_download:true, reuse_models:true, reuse_idle_seconds:300, asr_batch_size:2, asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
+        Self { enabled: false, auto_tempo: true, vocaloid_profile: false, python: PathBuf::new(), root: PathBuf::new(), shared_models: PathBuf::new(), converted_asr:false, converted_root:PathBuf::new(), converted_python:PathBuf::new(), converted_model:PathBuf::new(), converted_device:"cpu".into(), auto_download:true, reuse_models:true, reuse_idle_seconds:300, asr_batch_size:2, asr: 0, device: "auto".into(), language: "auto".into(), overrides: Default::default(), separation: false, demucs_model: "htdemucs".into(), demucs_cache: PathBuf::new(), rmvpe: false, rmvpe_model: PathBuf::new(), rmvpe_device: "cpu".into(), rmvpe_threshold: 0.03, mixed_vocals: false, center_strength: 0.65, slice_mode:"off".into(), slice_min:8, slice_max:22, sliced_reference:false, aligner:"qwen".into(), tifa_python:PathBuf::new(), tifa_root:PathBuf::new(), tifa_model:PathBuf::new(), tifa_device:"cpu".into(), rosvot: false, rosvot_python: PathBuf::new(), rosvot_root: PathBuf::new(), rosvot_threshold: 0.85 }
     }
 }
 impl Config {
@@ -849,7 +851,8 @@ fn cached_rmvpe_inner(config:&Config,source:&Path,f0:&Path,cache:&Path,threshold
     }
     Ok(false)
 }
-pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, known_text: Option<&str>, options: super::Options, cancel: &AtomicBool) -> Result<super::VocalTranscription,String> {
+pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, known_text: Option<&str>, mut options: super::Options, cancel: &AtomicBool) -> Result<super::VocalTranscription,String> {
+    if config.vocaloid_profile {options.adaptive=true;options.stabilize=true;options.min_ms=options.min_ms.min(60);options.gap_ms=options.gap_ms.min(10);}
     if !config.pipeline_can_start(external_labels.is_some(),known_text.is_some()) { return Err("Configure the required environment/models first.".into()); }
     if !path.is_file(){return Err("Input audio file is missing".into());}
     let resolved;
@@ -869,6 +872,11 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     publish("Decode input audio","");
     if !config.separation && !config.rmvpe && !config.rosvot && !config.mixed_vocals && (!config.enabled || external_labels.is_some()) {
         let mut result=super::transcribe(path,external_labels,options,cancel)?;
+        if config.auto_tempo {
+            let asset=super::super::instrumental::load_for_analysis(path)?;
+            let env=super::tempo::onset_envelope(asset.audio.samples(),asset.audio.layout().channels(),cancel)?;
+            apply_detected_tempo(&mut result,&env,options.bpm,cancel)?;
+        }
         result.set_language(&config.language);
         if let Some(grid)=grid{result.attach_textgrid(grid)?;}
         return Ok(result);
@@ -879,6 +887,10 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     if let Some(grid)=&grid{grid.validate_duration(duration)?;}
     if duration > 900.0 { return Err("Vocal transcription supports up to 15 minutes per job".into()); }
     if config.rosvot && duration > 150.0 { return Err("ROSVOT supports up to 150 seconds per file; split the audio or select RMVPE.".into()); }
+    let tempo_env=if config.auto_tempo {
+        publish("Analyze source tempo","Estimating beat periodicity from original mix");
+        Some(super::tempo::onset_envelope(asset.audio.samples(),asset.audio.layout().channels(),cancel)?)
+    }else{None};
     let source = scratch.0.join("input.wav");
     super::super::audio::save_wav(&source,&asset.audio).map_err(|e|e.to_string())?;
     drop(asset);
@@ -898,8 +910,8 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     let f0=scratch.0.join("f0.json");
     let pitch_cache=scratch.0.join("pitch.npz");
     let slice_mode=match config.slice_mode.as_str(){"smart"=>"smart","energy"=>"energy",_=>"off"};
-    let slice_min=config.slice_min.clamp(2,30);
-    let slice_max=config.slice_max.clamp(slice_min,30);
+    let slice_min=if config.vocaloid_profile{config.slice_min.clamp(2,6)}else{config.slice_min.clamp(2,30)};
+    let slice_max=if config.vocaloid_profile{config.slice_max.clamp(slice_min,14)}else{config.slice_max.clamp(slice_min,30)};
     let batch=config.asr_batch_size.clamp(1,4).to_string();
     // Smart slicing reuses the actual RMVPE voiced mask. Run ONNX once,
     // release the process, then ASR, then lyric-aware F0 finalization.
@@ -991,10 +1003,23 @@ pub fn transcribe(config: &Config, path: &Path, external_labels: Option<&Path>, 
     if let Some(evidence)=consonant_evidence{file.attach_consonants(evidence);}
     if let Some(grid)=grid{file.attach_textgrid(grid)?;}
     if config.mixed_vocals {file.midi.warnings.push("Mixed-vocal conditioning enabled; centered harmonies may remain. Review the extracted melody.".into());}
+    if let Some(env)=tempo_env{apply_detected_tempo(&mut file,&env,options.bpm,cancel)?;}
     if let Some(track) = file.midi.tracks.first_mut() {
         track.name = path.file_stem().map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Vocal transcription".into());
     }
     Ok(file)
+}
+
+fn apply_detected_tempo(file:&mut super::VocalTranscription,env:&[f32],fallback:f64,cancel:&AtomicBool)->Result<(),String>{
+    match super::tempo::estimate(env,fallback,cancel)?{
+        Some(map)=>{
+            let n=map.tempo.len();
+            file.apply_tempo_map(map);
+            file.midi.warnings.push(format!("Tempo analysis: {n} estimated tempo segment(s); verify beat grid and half/double-time ambiguity. Absolute note timing preserved."));
+        },
+        None=>file.midi.warnings.push("Tempo analysis: insufficient periodic evidence; retained manual BPM.".into()),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
