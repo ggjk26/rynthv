@@ -12,6 +12,26 @@ from slicing import plan_slices, merge_labels
 from lyrics_match import assign_reference,stitch_reference
 
 class WorkerTests(unittest.TestCase):
+    def test_japanese_reference_recovers_interior_omission(self):
+        # Unique surrounding characters restore a missing kana through
+        # reference alignment; do not synthesize timestamps in this step.
+        ref="君の声を聞いて明日へ進む"
+        labels=[dict(text="君の声をいて",part=0),dict(text="明日へ進む",part=1)]
+        assigned,anchors,edits=assign_reference(ref,labels,2,"Japanese")
+        self.assertEqual(assigned,{0:"君の声を聞いて",1:"明日へ進む"})
+        self.assertEqual(edits,1)
+    def test_japanese_kana_scripts_and_chinese_tokenization(self):
+        ref="きみのこえ"
+        assigned,_,edits=assign_reference(ref,[dict(text="キミノコエ",part=0)],1,"Japanese")
+        self.assertEqual(assigned,{0:ref})
+        self.assertEqual(edits,0)
+        ref="今天一起唱歌"
+        assigned,_,_=assign_reference(ref,[dict(text="今天",part=0),dict(text="一起唱歌",part=1)],2,"Chinese")
+        self.assertEqual(assigned,{0:"今天",1:"一起唱歌"})
+    def test_japanese_mora_boundary_is_rejected(self):
+        with self.assertRaisesRegex(ValueError,"mora"):
+            assign_reference("きゃくのこえ",[dict(text="き",part=0),dict(text="ゃくのこえ",part=1)],2,"Japanese")
+
     def test_synthetic_octave_filter_keeps_only_supported_octaves(self):
         import numpy as np
         import qwen
