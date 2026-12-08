@@ -210,7 +210,7 @@ pub(super) fn show(manager: &mut Manager, config: &mut Config, lang: UiLanguage,
 
             },
             ModelPage::Runtime=>{
-        ui.weak(t("建议使用独立 Python 3.12 环境，预装对应 CPU/CUDA 版 PyTorch。不会修改歌声合成环境。","Use a dedicated Python 3.12 environment with CPU/CUDA PyTorch installed. Keep it separate from synthesis.","合成環境とは別の Python 3.12 環境に CPU/CUDA PyTorch を導入してください。"));
+        ui.weak(t("建议使用独立 Python 3.12 环境（新版安装器的 cuda312），预装对应 CPU/CUDA 版 PyTorch。Python 3.14 仅用于其他用途；不会修改原环境。","Use dedicated Python 3.12 (Setup: cuda312) with CPU/CUDA PyTorch. Python 3.14 is not supported by this worker; existing environments are preserved.","専用 Python 3.12 環境（Setup: cuda312）に CPU/CUDA PyTorch を導入してください。Python 3.14 はこのワーカーの対象外です。"));
         ui.horizontal(|ui| {
             if ui.button(t("选择 Python…","Choose Python…","Python を選択…")).clicked() {
                 if let Some(path) = rfd::FileDialog::new().pick_file() { config.python = path; manager.message = None; }
