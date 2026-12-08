@@ -70,12 +70,16 @@ pub(super) fn candidates_for(selected: &Path, mode: &str) -> Vec<PathBuf> {
     if let Some(local) = env::var_os("LOCALAPPDATA") {
         let root = PathBuf::from(local).join("RynthVRuntime");
         let folders: &[&str] = match mode {
-            "cuda" => &["cuda"],
+            "cuda" => &["cuda312", "cuda"],
             "directml" => &["directml"],
-            _ => &["cuda", "directml"],
+            _ => &["cuda312", "cuda", "directml"],
         };
         for folder in folders {
             add(&mut paths, root.join(folder).join("Scripts").join(EXECUTABLE));
+        }
+        // Also discover the standalone interpreters installed by Setup.
+        for folder in ["python312", "python314"] {
+            add(&mut paths, root.join(folder).join(EXECUTABLE));
         }
     }
     #[cfg(not(windows))]
