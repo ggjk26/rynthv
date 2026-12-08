@@ -54,7 +54,7 @@ impl Manager {
                     // the user-requested managed download succeeded.
                     match adopt{
                         Some(Action::DownloadManaged(i))=>config.overrides[i]=PathBuf::new(),
-                        Some(Action::DownloadPair)=>{config.overrides[config.selected()]=PathBuf::new();if !config.uses_tifa(){config.overrides[2]=PathBuf::new();}},
+                        Some(Action::DownloadPair)=>{let selected=config.selected();config.overrides[selected]=PathBuf::new();if !config.uses_tifa(){config.overrides[2]=PathBuf::new();}},
                         Some(Action::DownloadDemucsManaged)=>config.demucs_cache=PathBuf::new(),
                         Some(Action::DownloadRmvpeManaged)=>config.rmvpe_model=PathBuf::new(),
                         _=>{}
