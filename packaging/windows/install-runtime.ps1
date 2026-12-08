@@ -49,23 +49,32 @@ function Install-Runtime([string]$Version,[string]$Folder) {
 }
 try {
     New-Item -ItemType Directory -Force -Path $root | Out-Null
+    if ($Component -eq 'python') {
+        # Keep the general-purpose 3.14 runtime, but also provision the
+        # compatible interpreter for Qwen/ForcedAligner and Demucs.
+        $null = Install-Runtime '3.14' 'python314'
+        $null = Install-Runtime '3.12' 'python312'
+        exit 0
+    }
     if ($Component -eq 'directml') {
         $python = Install-Runtime '3.12' 'python312'
         $package = 'torch-directml==0.2.5.dev240914'
         $index = 'https://pypi.org/simple'
         $numpy = 'numpy==1.26.4'
     } else {
-        $python = Install-Runtime '3.14' 'python314'
+        $python = Install-Runtime '3.12' 'python312'
         $package = 'torch==2.10.0+cu128'
         $index = 'https://download.pytorch.org/whl/cu128'
         $numpy = 'numpy'
     }
-    if ($Component -eq 'python') { exit 0 }
-    $venv = Join-Path $root $Component
+    # Do not mutate or delete a previous Python 3.14 CUDA virtualenv.
+    $venvFolder = if ($Component -eq 'cuda') { 'cuda312' } else { $Component }
+    $venv = Join-Path $root $venvFolder
     $exe = Join-Path $venv 'Scripts\python.exe'
     if (!(Test-Path -LiteralPath $exe)) {
         Invoke-Checked $python @('-E','-m','venv',$venv)
     }
+    Invoke-Checked $exe @('-E','-c',"import sys; assert sys.version_info[:2] == (3,12), sys.version")
     Write-Host "Downloading $Component packages from official index $index"
     Invoke-Checked $exe @('-E','-m','pip','--isolated','install','--disable-pip-version-check','--no-input','--only-binary=:all:','--index-url',$index,$package)
     Invoke-Checked $exe @('-E','-m','pip','--isolated','install','--disable-pip-version-check','--no-input','--only-binary=:all:','--index-url','https://pypi.org/simple',$numpy)
