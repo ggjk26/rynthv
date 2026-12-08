@@ -172,22 +172,24 @@ fn finish_cached(name:&str,evidence:&calibration::Evidence,options:Options,cance
     let mut time = TimeAxis::default();
     time.tempo[0].bpm = options.bpm;
     let min_frames = options.min_ms.div_ceil(10) as usize;
-    let mut notes = if let Some(b)=boundary.as_ref(){
-        adaptive::segment(&smooth,min_frames,&time,duration,b,cancel)?
+    let passages=boundary.as_ref().map(|b|adaptive::PassageMap::analyze(&evidence.frames,b,cancel)).transpose()?;
+    let mut notes = if let (Some(b),Some(p))=(boundary.as_ref(),passages.as_ref()){
+        adaptive::segment_with_passages(&smooth,min_frames,&time,duration,b,p,cancel)?
     } else if options.stabilize {
         stable_segment(&smooth,min_frames,&time,duration)
     } else { segment(&smooth,min_frames,&time,duration) };
-    let recovered=if options.adaptive&&options.min_ms<=60 {
-        adaptive::recover_voiced_labels(&mut notes,&smooth,labels.unwrap_or(&[]),&time,duration,cancel)?
+    let recovered=if let Some(p)=passages.as_ref(){
+        adaptive::recover_local_voiced_labels(&mut notes,&evidence.frames,labels.unwrap_or(&[]),&time,duration,if options.min_ms<=60{None}else{Some(p)},cancel)?
     }else{0};
     if notes.is_empty() { return Err("No stable pitched notes detected; try a lower confidence or minimum duration".into()); }
     let mut warnings = Vec::new();
+    if let Some(p)=passages.as_ref(){if p.rapid_seconds()>0.0{warnings.push(format!("Local articulation: approximately {:.1}s rapid/ speech-like, including {:.1}s speech-like; note timing remains evidence-based.",p.rapid_seconds().min(duration),p.speech_seconds().min(duration)));}}
     if recovered>0{warnings.push(format!("{recovered} short voiced lyric intervals recovered as approximate pitch notes; review rap and spoken passages."));}
     if options.adaptive{warnings.push("Adaptive segmentation: minimum duration is a target; evidence-supported notes may be shorter (at least 30 ms). Review rapid passages.".into());}
     let mut syllable_metadata = std::collections::BTreeMap::new();
     if let Some(labels) = labels {
         let matched = if options.stabilize {
-            let stats=lyric_mapping::map(&mut notes,&time,labels,&evidence.frames,onsets,options.min_ms,cancel)?;
+            let stats=lyric_mapping::map_local(&mut notes,&time,labels,&evidence.frames,onsets,options.min_ms,passages.as_ref(),cancel)?;
             if stats.splits>0{warnings.push(format!("{} lyric-supported splits of existing pitched notes",stats.splits));}
             if stats.unlabeled>0{warnings.push(format!("{} notes have no reliable lyric assignment; kept as melody only",stats.unlabeled));}
             stats.matched
