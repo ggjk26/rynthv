@@ -317,6 +317,23 @@ impl Config {
             && (if self.rosvot { self.rosvot_present() } else { !self.rmvpe || (self.python_path().is_ok() && self.rmvpe_present()) })
     }
     pub fn selected(&self) -> usize { self.asr.min(1) }
+    /// The downloader does not use the selected inference interpreter exclusively.
+    pub fn downloader_python_paths(&self) -> Vec<PathBuf> {
+        let mut paths=Vec::new();
+        #[cfg(windows)]
+        if let Ok(exe)=std::env::current_exe(){
+            if let Some(dir)=exe.parent(){
+                for folder in ["python314","python312"]{
+                    paths.push(dir.join("runtime").join(folder).join("python.exe"));
+                }
+            }
+        }
+        paths.extend(python_discovery::candidates_for(&self.python,&self.device));
+        paths.extend(python_discovery::candidates_for(Path::new(""),&self.device));
+        let mut seen=std::collections::HashSet::new();
+        paths.retain(|p|p.is_absolute()&&p.is_file()&&seen.insert(p.clone()));
+        paths
+    }
     pub fn discovered_python_paths(&self) -> Vec<PathBuf> {
         python_discovery::candidates_for(&self.python, &self.device).into_iter()
             .filter(|p|p.is_absolute()&&p.is_file()).collect()
@@ -607,8 +624,26 @@ fn requirements(config:&Config, external_labels:bool,known_text:bool)->String{
     if config.separation{req.push("demucs");}
     if config.rmvpe&&!config.rosvot{req.push("rmvpe_onnx");}
     if config.mixed_vocals||config.separation||config.rmvpe{req.extend(["soundfile","scipy"]);}
-    if config.auto_download&&(!config.required_qwen(external_labels,known_text).is_empty()||config.separation||(config.rmvpe&&!config.rosvot)){req.push("huggingface_hub");}
     req.join(",")
+}
+fn diagnostic_tail(error:&str)->String{
+    // Keep the final exception rather than truncating it halfway through the traceback.
+    let tail: String=error.chars().rev().take(1200).collect::<Vec<_>>().into_iter().rev().collect();
+    tail
+}
+fn resolve_downloader(config:&Config,install:bool,cancel:&AtomicBool)->Result<Config,String>{
+    let mut errors=Vec::new();
+    for path in config.downloader_python_paths(){
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+        let mut selected=config.clone();
+        selected.python=path.clone();
+        publish("Discover model downloader",&path.display().to_string());
+        match run(&selected,&[arg("probe_downloader"),arg(if install{"install"}else{"download"})],cancel,Duration::from_secs(30)){
+            Ok(message)=>{publish("Model downloader",&message);return Ok(selected);}
+            Err(error)=>errors.push(format!("{}: {}",path.display(),diagnostic_tail(&error))),
+        }
+    }
+    Err(format!("No model downloader available. Python 3.10–3.14 is supported for downloads independently of inference. In Runtime settings click Install model downloader; inference still requires a compatible Python 3.12 environment.\n{}",errors.join("\n")))
 }
 fn resolve_runtime(config:&Config,required:&str,cancel:&AtomicBool)->Result<Config,String>{
     let mut errors=Vec::new();
@@ -620,7 +655,7 @@ fn resolve_runtime(config:&Config,required:&str,cancel:&AtomicBool)->Result<Conf
         publish("Discover Python",&path.display().to_string());
         match run(&selected,&[arg("probe_runtime"),arg(&config.device),arg(&config.rmvpe_device),arg(required)],cancel,Duration::from_secs(30)){
             Ok(message)=>{publish("Python environment",&message);return Ok(selected);}
-            Err(error)=>errors.push(format!("{}: {}",path.display(),error.chars().take(500).collect::<String>())),
+            Err(error)=>errors.push(format!("{}: {}",path.display(),diagnostic_tail(&error))),
         }
     }
     Err(format!("No compatible Python environment (requirements: {required}). Select Python 3.12 or clear the manual interpreter to enable automatic discovery. Windows packages include runtime\\python312\\python.exe and optional runtime\\cuda312\\python.exe.\n{}",errors.join("\n")))
@@ -633,14 +668,19 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
             Action::ReleaseResident|Action::TifaProbe|Action::RosvotSource|Action::RosvotWeights|Action::RosvotHelper|Action::RosvotProbe=>None,
             Action::Probe=>Some("qwen"),
             Action::Install|Action::InstallDemucs=>Some("torch"),
-            Action::InstallDownloader=>Some(""),
-            Action::Download(_)|Action::DownloadManaged(_)|Action::DownloadPair|Action::DownloadRmvpe|Action::DownloadRmvpeManaged=>Some("huggingface_hub"),
-            Action::DownloadDemucs|Action::DownloadDemucsManaged=>Some("huggingface_hub"),
+            Action::InstallDownloader|Action::Download(_)|Action::DownloadManaged(_)|Action::DownloadPair|
+            Action::DownloadRmvpe|Action::DownloadRmvpeManaged|Action::DownloadDemucs|Action::DownloadDemucsManaged=>{
+                resolved=resolve_downloader(config,matches!(action,Action::InstallDownloader),cancel)?;
+                return manage_resolved(&resolved,action,cancel);
+            },
             Action::ProbeExtra=>Some(""),
             Action::InstallRmvpe=>Some(""),
         };
         if let Some(required)=required{resolved=resolve_runtime(config,required,cancel)?;&resolved}else{config}
     };
+    manage_resolved(config,action,cancel)
+}
+fn manage_resolved(config:&Config,action:Action,cancel:&AtomicBool)->Result<String,String>{
     let download = |index: usize, managed:bool| -> Result<String,String> {
         let name = MODELS.get(index).ok_or("Unknown model")?;
         let path=if managed{config.model_root()?.join(name)}else{config.qwen_destination(index)?};
@@ -731,12 +771,7 @@ pub fn manage(config: &Config, action: Action, cancel: &AtomicBool) -> Result<St
 }
 
 pub fn prepare_models(config:&Config,external_labels:bool,known_text:bool,cancel:&AtomicBool)->Result<String,String>{
-    if !config.environment_ready(external_labels,known_text){return Err("Configure the selected Python environment/language and any manually managed backend first.".into());}
-    let resolved;
-    let req=requirements(config,external_labels,known_text);
-    let config=if !req.is_empty(){
-        resolved=resolve_runtime(config,&req,cancel)?;&resolved
-    }else{config};
+    // Preparation acquires files only. Inference dependencies are checked when a conversion starts.
     let mut messages=Vec::new();
     let check=||if cancel.load(Ordering::Relaxed){Err("Cancelled".to_owned())}else{Ok(())};
     for i in config.required_qwen(external_labels,known_text){
@@ -757,7 +792,7 @@ pub fn prepare_models(config:&Config,external_labels:bool,known_text:bool,cancel
         if !config.rmvpe_present(){return Err("RMVPE download finished but the ONNX file is missing".into());}
     }
     check()?;
-    if !config.pipeline_ready(external_labels,known_text){return Err("Required models are still incomplete; check the configured paths".into());}
+    if !config.missing_models(external_labels,known_text).is_empty(){return Err("Required models are still incomplete; check the configured paths".into());}
     verify_required(config,external_labels,known_text,cancel)?;
     if messages.is_empty(){Ok("All required models are present; no downloads needed.".into())}else{Ok(messages.join("\n"))}
 }
