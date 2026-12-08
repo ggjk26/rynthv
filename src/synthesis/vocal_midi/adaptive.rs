@@ -202,6 +202,38 @@ pub(super) fn segment(frames:&[Option<f32>],target:usize,time:&TimeAxis,duration
     Ok(notes)
 }
 
+/// Recover only short, otherwise-unrepresented voiced lyric intervals.
+/// Never synthesize a MIDI pitch for fully unvoiced speech or a rest.
+pub(super) fn recover_voiced_labels(notes:&mut Vec<MidiNote>,frames:&[Option<f32>],labels:&[Label],time:&TimeAxis,duration:f64,cancel:&AtomicBool)->Result<usize,String>{
+    let mut added=Vec::new();
+    for label in labels{
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+        if label.end-label.start<0.03||label.end-label.start>0.25{continue;}
+        let a=((label.start*100.0).ceil() as usize).min(frames.len());
+        let b=((label.end*100.0).floor() as usize).min(frames.len());
+        if b<a+3{continue;}
+        let mut best=(a,a);let mut i=a;
+        while i<b{
+            if frames[i].is_none(){i+=1;continue;}
+            let start=i;while i<b&&frames[i].is_some(){i+=1;}
+            if i-start>best.1-best.0{best=(start,i);}
+        }
+        if best.1-best.0<3||(best.1-best.0)*5<(b-a)*3{continue;}
+        let mut values:Vec<_>=frames[best.0..best.1].iter().flatten().copied().collect();
+        values.sort_by(f32::total_cmp);
+        let center=values[values.len()/2];
+        if values[values.len()*4/5]-values[values.len()/5]>2.5{continue;}
+        let start=time.position_at(best.0 as f64*0.01);
+        let end=time.position_at((best.1 as f64*0.01).min(duration));
+        if end<=start{continue;}
+        let overlap=|n:&MidiNote|n.onset<end&&n.onset+n.duration>start;
+        let at=notes.partition_point(|n|n.onset+n.duration<=start);
+        if notes.get(at).is_some_and(overlap)||added.iter().any(overlap){continue;}
+        added.push(MidiNote{onset:start,duration:end-start,pitch:center.round().clamp(0.0,127.0) as i32,lyrics:None});
+    }
+    let count=added.len();notes.extend(added);notes.sort_by_key(|n|n.onset);Ok(count)
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
