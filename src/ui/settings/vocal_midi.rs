@@ -90,7 +90,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     app.preferences.vocal_midi_qwen.rosvot = false;
     models::show(&mut tool.models, &mut app.preferences.vocal_midi_qwen, lang, ui, busy);
     if before != app.preferences.vocal_midi_qwen { tool.result = None;tool.calibration=None; }
-    let qwen = app.preferences.vocal_midi_qwen.clone();
+    let mut qwen = app.preferences.vocal_midi_qwen.clone();
     let model_busy = tool.models.busy();
     ui.separator();
     ui.weak(t("日常转换请右键伴奏轨，选择“人声转 MIDI”。","For normal conversion, right-click an instrumental track and choose Vocal to MIDI.","通常の変換は伴奏トラックを右クリックし、歌声 MIDI 変換を選択。"));
@@ -136,6 +136,8 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         let mut changed = ui.checkbox(&mut tool.options.adaptive,t("局部自适应分割（实验性）","Local adaptive segmentation (experimental)","局所適応分割（実験的）")).on_hover_text(t("有声学或歌词边界支持时允许短于目标时长的音符，保护真实休止。","Allows shorter notes only with acoustic or lyric boundary evidence; protects rests.","音響・歌詞境界の根拠がある短いノートを保持し、休符を保護します。")).changed() | syllables_changed | ui.checkbox(&mut tool.options.stabilize,t("稳定音高与顺序歌词匹配（推荐）","Stable pitch and monotone lyric mapping (recommended)","音高安定化と順序歌詞照合（推奨）")).on_hover_text(t("按时间和顺序匹配歌词；未匹配的音符保留为旋律，避免漏词导致后续错位。关闭时使用旧版重叠匹配。","Match lyrics by time and order; retain unmatched melody notes. Off uses legacy overlap mapping.","時刻・順序で歌詞を照合。未対応ノートは旋律のみ保持。無効時は従来方式。")).changed();
         changed |= ui.checkbox(&mut qwen.auto_tempo,t("自动分析变速 BPM","Detect variable tempo","可変 BPM を検出")).changed();
         changed |= ui.checkbox(&mut qwen.vocaloid_profile,t("Vocaloid / 速唱优化","Vocaloid / fast vocal profile","Vocaloid・高速歌唱最適化")).changed();
+        app.preferences.vocal_midi_qwen.auto_tempo=qwen.auto_tempo;
+        app.preferences.vocal_midi_qwen.vocaloid_profile=qwen.vocaloid_profile;
         changed |= ui.add(Slider::new(&mut tool.options.bpm,30.0..=300.0).step_by(1.0).text("BPM")).changed();
         changed |= ui.add(Slider::new(&mut tool.options.min_ms,30..=500).suffix(" ms").text(t("最短音符","Minimum note","最短ノート"))).changed();
         changed |= ui.add(Slider::new(&mut tool.options.gap_ms,0..=40).step_by(10.0).suffix(" ms").text(t("最大音高断续桥接","Maximum F0 gap bridge","最大 F0 欠落補間"))).changed();
