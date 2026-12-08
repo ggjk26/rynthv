@@ -388,7 +388,17 @@ def tracked_snapshot(repo, path, patterns, hub=False):
     import threading
     import time
     from huggingface_hub import HfApi, snapshot_download
-    info = retry_download(lambda: HfApi().model_info(repo, files_metadata=True))
+    kwargs = {"cache_dir": str(path)} if hub else {"local_dir": str(path)}
+    # Optional metadata for the progress display must not become a hard
+    # dependency of downloads. Older hub clients and constrained networks
+    # can still use the regular snapshot downloader with its native progress.
+    try:
+        info = retry_download(lambda: HfApi().model_info(repo, files_metadata=True))
+    except Exception as error:
+        if not (transient_download_error(error) or isinstance(error, TypeError)):
+            raise
+        print("Byte progress unavailable; falling back to snapshot download:", error, flush=True)
+        return retry_download(lambda: snapshot_download(repo_id=repo, allow_patterns=patterns, max_workers=4, **kwargs))
     files = []
     for f in info.siblings:
         if not any(fnmatch.fnmatch(f.rfilename, p) for p in patterns):
@@ -396,9 +406,8 @@ def tracked_snapshot(repo, path, patterns, hub=False):
         lfs = getattr(f, "lfs", None)
         blob = (lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None)) or getattr(f, "blob_id", None)
         files.append((f.rfilename, f.size, blob))
-    kwargs = {"cache_dir": str(path)} if hub else {"local_dir": str(path)}
     def fetch():
-        return snapshot_download(repo_id=repo, revision=info.sha, allow_patterns=patterns, **kwargs)
+        return snapshot_download(repo_id=repo, revision=info.sha, allow_patterns=patterns, max_workers=4, **kwargs)
     if not files or any(size is None or size < 0 or (hub and not blob) for _, size, blob in files):
         print("Download byte total unavailable; using backend progress", flush=True)
         return retry_download(fetch)
@@ -668,7 +677,7 @@ def download_demucs(root, name):
                             ["*.safetensors", "*.yaml", "*.json", "README.md"], hub=True)
     # Explicit revision downloads do not necessarily populate refs/main.
     # Resolve main through HF too, before testing the offline loader.
-    retry_download(lambda: snapshot_download(repo_id=DEMUCS_REPOS[name], allow_patterns=["*.safetensors", "*.yaml", "*.json", "README.md"]))
+    retry_download(lambda: snapshot_download(repo_id=DEMUCS_REPOS[name], cache_dir=str(pathlib.Path(root) / "hub"), allow_patterns=["*.safetensors", "*.yaml", "*.json", "README.md"], max_workers=4))
     # Check that the actual selected model loads from the cached snapshot.
     from demucs.api import Separator
     Separator(model="hf://" + DEMUCS_REPOS[name], device="cpu")
@@ -713,7 +722,7 @@ def download_rmvpe(path, repair="0"):
     if dest.exists() and (repair != "1" or dest.is_symlink() or not dest.is_file()):
         raise RuntimeError("Existing RMVPE file does not match the canonical checksum; choose a fresh path or remove it manually.")
     original = dest.stat() if dest.exists() else None
-    staging = dest.parent / ".download"
+    staging = dest.parent / ".download-rmvpe"
     if staging.is_symlink():
         raise RuntimeError("Unsafe RMVPE staging directory")
     print("Downloading RMVPE ONNX", flush=True)
