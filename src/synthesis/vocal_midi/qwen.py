@@ -619,6 +619,87 @@ def transcribe_for_tifa(asr,audio,output,device,language,min_sec,max_sec,pitch_c
     if len(data)>4*1024*1024:raise ValueError("TiFA manifest exceeds 4 MiB")
     pathlib.Path(output).write_bytes(data)
 
+def converted_transcribe(root, model_dir, audio, output, device, language, min_sec, max_sec, pitch_cache=""):
+    """Use an explicitly selected Vocal2Midi checkout, without importing it
+    into the native PyTorch process or changing its model files."""
+    import tempfile
+    import numpy as np
+    import soundfile as sf
+    from slicing import plan_slices
+    from tifa_bridge import validate_manifest
+    root=pathlib.Path(root).resolve()
+    if not (root / "inference/qwen3asr_dml/runtime.py").is_file():
+        raise FileNotFoundError("Select the Vocal2Midi installation, not just its model folder")
+    if language=="auto":
+        raise ValueError("Choose an explicit language for converted ASR + ForcedAligner")
+    if device not in ("cpu","dml"):
+        raise ValueError("Converted ASR supports CPU or DirectML")
+    os.environ["HF_HUB_OFFLINE"]="1"
+    os.environ["TRANSFORMERS_OFFLINE"]="1"
+    mono=read_mono_16k(audio)
+    voiced=None
+    if pitch_cache:
+        with np.load(pitch_cache,allow_pickle=False) as cache:
+            voiced=cache["hz"][:,0]>0
+    slices=plan_slices(mono,voiced,float(min_sec),float(max_sec))
+    sys.path.insert(0,str(root))
+    from inference.qwen3asr_dml.runtime import Qwen3ASRDmlModel
+    model=Qwen3ASRDmlModel.from_model_path(model_dir,device=device,verbose=False)
+    parts=[]
+    try:
+        print("Converted ASR:",model.encoder_provider_name,model.decoder_backend,flush=True)
+        with tempfile.TemporaryDirectory(prefix="rynthv-asr-") as tmp:
+            wav=pathlib.Path(tmp)/"slice.wav"
+            for i,(a,b,reason) in enumerate(slices):
+                segment=mono[a:b]
+                text=""
+                if len(segment) and float(np.max(np.abs(segment)))>=1e-5:
+                    sf.write(wav,segment,16000,subtype="FLOAT")
+                    print("Converted ASR slice",i+1,"/",len(slices),reason,flush=True)
+                    result=model.transcribe(audio=str(wav),language=language)
+                    text=str(result.text).strip()
+                parts.append(dict(start=int(a),end=int(b),text=text))
+    finally:
+        model.shutdown()
+    validate_manifest(parts,len(mono))
+    data=json.dumps(parts,ensure_ascii=False,allow_nan=False).encode("utf-8")
+    if len(data)>4*1024*1024:
+        raise ValueError("Converted ASR manifest exceeds 4 MiB")
+    pathlib.Path(output).write_bytes(data)
+
+def align_converted(aligner,audio,manifest,output,device,language):
+    """Align nonoverlapping ASR cores using the original Qwen aligner.
+    Read the exact same decoded timeline and preserve all slice offsets."""
+    from tifa_bridge import validate_manifest
+    from qwen_asr import Qwen3ForcedAligner
+    from slicing import merge_labels
+    os.environ["HF_HUB_OFFLINE"]="1"
+    os.environ["TRANSFORMERS_OFFLINE"]="1"
+    path=pathlib.Path(manifest)
+    if path.stat().st_size>4*1024*1024:
+        raise ValueError("Converted ASR manifest exceeds 4 MiB")
+    mono=read_mono_16k(audio)
+    parts=validate_manifest(json.loads(path.read_text(encoding="utf-8")),len(mono))
+    torch,target,dtype=device_info(device)
+    model=Qwen3ForcedAligner.from_pretrained(aligner,dtype=dtype,device_map=target)
+    aligned=[]
+    with torch.inference_mode():
+        for i,part in enumerate(parts):
+            a,b=part["start"],part["end"]
+            text=part["text"].strip()
+            local=[]
+            if text:
+                print("ForcedAligner slice",i+1,"/",len(parts),flush=True)
+                local=intervals(model.align(audio=(mono[a:b],16000),text=text,language=language)[0])
+                if not local:
+                    raise RuntimeError(f"Slice {i+1} returned text without usable alignment")
+            aligned.append((a,b,a,b,local))
+    labels=merge_labels(aligned,len(mono))
+    if not labels:
+        raise RuntimeError("Converted ASR returned no timed lyrics")
+    pathlib.Path(output).write_text(json.dumps(labels,ensure_ascii=False,allow_nan=False),encoding="utf-8")
+    print("Timed entries:",len(labels),flush=True)
+
 def align_text(aligner, audio, transcript, output, device, language):
     if language == "auto":
         raise ValueError("Select the lyrics language for known-text alignment")
@@ -1457,6 +1538,10 @@ def main():
         download(*args)
     elif action == "transcribe":
         transcribe(*args)
+    elif action == "converted_transcribe":
+        converted_transcribe(*args)
+    elif action == "align_converted":
+        align_converted(*args)
     elif action == "align_text":
         align_text(*args)
     elif action == "transcribe_for_tifa":
