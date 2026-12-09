@@ -19,6 +19,7 @@ use super::{PreparedAutomations, singing_style::PreparedSingingStyle};
 #[derive(Clone, Debug)]
 pub struct PreparedVoiceControls {
     scalars: [f64; 5],
+    ensemble_gender: f64,
     tuning_semitones: f64,
     styles: BTreeMap<String, VocalModeValues>,
     automations: Option<Arc<PreparedAutomations>>,
@@ -36,13 +37,11 @@ impl PreparedVoiceControls {
         let settings =
             VoiceSettings::resolve(&input.voice.instance_options).map_err(VoiceError::new)?;
         let scalars = VoiceParameter::BASIC.map(|parameter| {
-            if parameter == VoiceParameter::Gender && let Some(ensemble) = input.ensemble {
-                return (settings.scalar(parameter).unwrap_or_default() + ensemble.gender).clamp(-1.0, 1.0);
-            }
-            settings
+             settings
                 .scalar(parameter)
                 .unwrap_or_else(|| parameter.default_value())
         });
+        let ensemble_gender = input.ensemble.map_or(0.0, |part| part.gender);
         let tuning_semitones = settings.tuning_semitones() + input.ensemble.map_or(0.0, |part| part.pitch);
         let components = family.vocal_mode_components();
         let styles: BTreeMap<_, _> = settings
@@ -72,6 +71,7 @@ impl PreparedVoiceControls {
                 || curves.vocal_mode_names().next().is_some()
         });
         if scalars.iter().all(|value| *value == 0.0)
+            && ensemble_gender == 0.0
             && tuning_semitones == 0.0
             && styles.is_empty()
             && !has_curves
@@ -81,6 +81,7 @@ impl PreparedVoiceControls {
         }
         Ok(Some(Self {
             scalars,
+            ensemble_gender,
             tuning_semitones,
             styles,
             automations,

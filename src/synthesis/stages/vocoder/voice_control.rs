@@ -86,11 +86,9 @@ impl SpectralControlFilter {
             return Ok(());
         }
         let count = self.frequencies.len();
-        // Do not switch the entire formant warp on at a 1% threshold.
-        // Smoothly introduce it over a small interval, so slow gender
-        // automation cannot produce an abrupt spectral step.
-        let warp_amount = smooth_activation((voice.formant_ratio - 1.0).abs(), 0.02);
-        let warp = warp_amount > 0.0;
+        // The ratio already interpolates continuously through unity.
+        // A second activation envelope suppresses small gender changes.
+        let warp = voice.formant_ratio != 1.0;
         let scalar_gain = match self.component {
             Component::Primary if !warp && voice.tension == 0.0 => Some(voice.primary_gain),
             // Loudness applied equally to both branches is a scalar, not a
@@ -114,23 +112,16 @@ impl SpectralControlFilter {
             *target = value[0].hypot(value[1]).max(f32::MIN_POSITIVE).ln();
         }
         if warp {
-            // Keep the fundamental and the upper spectrum anchored while the
-            // middle formants move. This changes magnitude, never FFT phase.
+            // The LF excitation supplies F0; moving the spectral envelope
+            // cannot transpose it. Keep low harmonics anchored without
+            // freezing the first formant on high soprano notes.
             let last = self.frequencies[count - 1];
-            // Keep anchors strictly ordered even for extreme high notes.
-            let upper = 8000.0_f32.min(last * 0.9);
-            let middle = 4000.0_f32.min(upper * 0.8);
-            let fundamental = control.f0_hz.clamp(0.0, middle * 0.9);
-            let shifted = (middle * voice.formant_ratio)
-                .clamp(fundamental + (upper - fundamental) * 0.001,
-                       upper - (upper - fundamental) * 0.001);
-            let source = [0.0, fundamental, shifted, upper, last];
-            let destination = [0.0, fundamental, middle, upper, last];
+            let (output_hz,input_hz) = formant_anchors(last,control.f0_hz,voice.formant_ratio);
             for (i, &frequency) in self.frequencies.iter().enumerate() {
-                let coordinate = piecewise(&source, &destination, frequency);
+                let coordinate = piecewise(&output_hz, &input_hz, frequency);
                 let warped = uniform(&self.magnitudes,
                     coordinate * count as f32 / self.nyquist_hz);
-                self.warped[i] = self.magnitudes[i] + warp_amount * (warped - self.magnitudes[i]);
+                self.warped[i] = warped;
             }
         } else {
             self.warped.copy_from_slice(&self.magnitudes);
@@ -237,6 +228,19 @@ fn adjusted_shape(shape: f32, control: f32) -> f32 {
     (((difference + original + 6.7906) / -3.1276).exp() - 0.0749).clamp(0.1, 3.0)
 }
 
+// Inverse map: at the shifted output resonance, read the original
+// resonance. Preserve the established 4/8 kHz anchors for ordinary
+// settings; give extreme upward shifts room to taper back to Nyquist.
+fn formant_anchors(last:f32,f0:f32,ratio:f32)->([f32;5],[f32;5]){
+    let nominal_upper=8000.0_f32.min(last*0.9);
+    let middle=4000.0_f32.min(nominal_upper*0.8);
+    let fundamental=f0.clamp(0.0,500.0_f32.min(middle*0.25));
+    let desired=middle*ratio;
+    let upper=nominal_upper.max((desired*1.15).min(last*0.95));
+    let shifted=desired.clamp(fundamental+(upper-fundamental)*0.001,upper-(upper-fundamental)*0.001);
+    ([0.0,fundamental,shifted,upper,last],[0.0,fundamental,middle,upper,last])
+}
+
 fn piecewise(x: &[f32; 5], y: &[f32; 5], value: f32) -> f32 {
     if value <= x[0] {
         return y[0];
@@ -290,12 +294,42 @@ mod tests {
     }
 
     #[test]
-    fn formant_activation_has_no_one_percent_jump() {
-        assert_eq!(smooth_activation(0.0, 0.02), 0.0);
-        assert_eq!(smooth_activation(0.02, 0.02), 1.0);
-        let a = smooth_activation(0.00999, 0.02);
-        let b = smooth_activation(0.01001, 0.02);
-        assert!((a - b).abs() < 0.002);
+    fn formant_mapping_is_neutral_continuous_and_ordered() {
+        for f0 in [0.0, 110.0, 440.0, 1200.0, 3000.0] {
+            let (out,input)=formant_anchors(23953.125,f0,1.0);
+            assert_eq!(out,input);
+            for ratio in [0.368,0.6065,0.99,1.01,1.6487,2.718] {
+                let (out,input)=formant_anchors(23953.125,f0,ratio);
+                assert!(out.windows(2).all(|w|w[0]<=w[1]));
+                assert!(input.windows(2).all(|w|w[0]<=w[1]));
+                assert!((piecewise(&out,&input,out[2])-4000.0).abs()<0.01);
+                assert_eq!(piecewise(&out,&input,out[4]),out[4]);
+                assert_eq!(out[2]<4000.0,ratio<1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn gender_moves_resonance_without_changing_phase_or_neutral_signal(){
+        let mut filter=SpectralControlFilter::new(Component::Primary,48000,1024);
+        let spectrum:Vec<Complex>=(0..=512).map(|i|{
+            let hz=i as f32*48000.0/1024.0;
+            let gain=0.02+(-(hz-4000.0).powi(2)/(2.0*180.0_f32.powi(2))).exp();
+            [gain*0.6,gain*0.8]
+        }).collect();
+        let peak=|s:&[Complex]|s.iter().enumerate().max_by(|(_,a),(_,b)|a[0].hypot(a[1]).total_cmp(&b[0].hypot(b[1]))).unwrap().0;
+        let mut neutral=spectrum.clone();
+        filter.apply(&mut neutral,SpectralControl{voice:VoiceControl::default(),f0_hz:1200.0,shape:1.0}).unwrap();
+        assert_eq!(neutral,spectrum);
+        for ratio in [0.6065,0.99,1.01,1.6487] {
+            let mut shifted=spectrum.clone();
+            filter.apply(&mut shifted,SpectralControl{voice:VoiceControl{formant_ratio:ratio,..VoiceControl::default()},f0_hz:1200.0,shape:1.0}).unwrap();
+            let hz=peak(&shifted) as f32*48000.0/1024.0;
+            assert!((hz-4000.0*ratio).abs()<100.0,"ratio {ratio}: peak {hz}");
+            for bin in 1..512 {
+                assert!((shifted[bin][1]*0.6-shifted[bin][0]*0.8).abs()<1e-5);
+            }
+        }
     }
 
     #[test]

@@ -78,6 +78,7 @@ impl PreparedVoiceControls {
             .into_iter()
             .all(|parameter| !self.has_curve(parameter))
             && self.singing_style.is_none()
+            && self.ensemble_gender == 0.0
         {
             return Ok(None);
         }
@@ -103,14 +104,16 @@ impl PreparedVoiceControls {
                 tension = (tension + shape.tension).clamp(-1.0, 1.0);
                 breathiness = (breathiness + shape.breathiness).clamp(-1.0, 1.0);
             }
-            let gender = gender[i];
+            // Ensemble offsets are relative to both the base voice and the
+            // time-varying envelope, rather than being lost when a curve exists.
+            let gender = (gender[i] + self.ensemble_gender).clamp(-2.0, 2.0);
             let value = VoiceControl {
                 tension: -tension.clamp(-1.0, 1.0) as f32,
                 primary_gain: (voicing[i].max(0.0)
                     * 10.0_f64.powf((loudness - 6.0 * tension - 5.5 * breathiness.max(0.0)) / 20.0))
                     as f32,
                 secondary_gain: 10.0_f64.powf((loudness + 7.5 * breathiness) / 20.0) as f32,
-                formant_ratio: (-0.5 * gender).exp() as f32,
+                formant_ratio: gender_ratio(gender),
             };
             if [
                 value.tension,
@@ -174,5 +177,43 @@ impl PreparedVoiceControls {
         self.automations
             .as_ref()
             .is_some_and(|curves| curves.has_parameter(parameter))
+    }
+}
+
+fn gender_ratio(gender:f64)->f32{
+    // Positive gender lowers vocal-tract resonances, not the excitation F0.
+    (-0.5*gender.clamp(-2.0,2.0)).exp() as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{model::{Automation, Note, Project, QUARTER}, synthesis::{plan::Planner, score::PreparedAutomations}};
+    #[test]
+    fn gender_scalar_and_curve_sum_without_saturating_at_one(){
+        let mut project=Project::default();
+        project.tracks[0].main_ref.extra.insert("voice".into(),serde_json::json!({"paramGender":0.8}));
+        let group=&mut project.tracks[0].main_group;
+        group.notes.push(Note::new(0,QUARTER,60));
+        group.parameters.insert("gender".into(),Automation{points:vec![(0,0.7),(QUARTER,0.7)],..Automation::default()});
+        let mut planner=Planner::default();
+        let plan=planner.update(&project,1,|_|None);
+        let input=&plan.requests.values().next().unwrap().input;
+        for family in [VoiceFamily::Sv1,VoiceFamily::Sv2Compatible,VoiceFamily::Sv2]{
+            let curves=PreparedAutomations::new(input).unwrap().map(std::sync::Arc::new);
+            let mut controls=PreparedVoiceControls::new(input,family,curves,None).unwrap().unwrap();
+            let result=controls.sample_vocoder_controls(0.1,0.005,2).unwrap().unwrap();
+            assert!((result[0].formant_ratio-gender_ratio(1.5)).abs()<1e-6);
+            controls.ensemble_gender=-0.2;
+            let result=controls.sample_vocoder_controls(0.1,0.005,2).unwrap().unwrap();
+            assert!((result[0].formant_ratio-gender_ratio(1.3)).abs()<1e-6);
+        }
+    }
+    #[test]
+    fn gender_ratio_is_monotone_and_neutral(){
+        assert_eq!(gender_ratio(0.0),1.0);
+        assert!(gender_ratio(1.0)<1.0&&gender_ratio(-1.0)>1.0);
+        assert!(gender_ratio(2.0)<gender_ratio(1.0));
+        assert!((gender_ratio(-1.0)*gender_ratio(1.0)-1.0).abs()<1e-6);
     }
 }
