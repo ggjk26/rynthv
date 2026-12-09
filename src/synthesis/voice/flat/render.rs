@@ -7,11 +7,11 @@ use std::{collections::HashSet, fs, path::Path};
 
 #[derive(Serialize)]
 pub(crate) struct FlatRenderProfile {
-    pub(crate) acoustic: Vec<f32>,
-    /// Absolute Flat style rows, not the shared DDS model's delta rows.
+    pub(crate) speaker: Option<Vec<f32>>,
+    pub(crate) neutral: Vec<f32>,
+    /// Absolute Flat style rows (the DDS adapter computes the deltas).
     pub(crate) variants: Vec<(String, Vec<f32>)>,
-    /// Retain source metadata for identity/inspection only. The semantics
-    /// of this scalar are not verified, so it is not a playback gain.
+    /// Preserve unverified source scalar metadata without applying a gain.
     pub(crate) style_extra: Vec<(String, Option<f32>)>,
     pub(crate) f0: Vec<f32>,
     pub(crate) duration: Vec<f32>,
@@ -51,16 +51,16 @@ impl FlatVoice {
                 )));
             }
         }
-        let acoustic = controls.acoustic_style;
-        if acoustic.is_empty()||acoustic.iter().any(|v|!v.is_finite())||
-            self.styles.iter().any(|style|style.vector.len()!=acoustic.len()||style.vector.iter().any(|v|!v.is_finite())){
+        let neutral=controls.acoustic_style;
+        if neutral.is_empty()||neutral.iter().any(|v|!v.is_finite())||
+            self.styles.iter().any(|style|style.vector.len()!=neutral.len()||style.vector.iter().any(|v|!v.is_finite())){
             return Err(VoiceError::new("Flat style vectors have inconsistent dimensions or values"));
         }
-        let variants=self.styles.iter().filter(|style|style.name!=controls.style_name)
-            .map(|style|(style.name.clone(),style.vector.clone())).collect();
+        let variants=self.vocal_modes().map(|style|(style.name.clone(),style.vector.clone())).collect();
         let style_extra=self.styles.iter().map(|style|(style.name.clone(),style.extra)).collect();
         Ok(FlatRenderProfile {
-            acoustic,
+            speaker: controls.acoustic_speaker,
+            neutral,
             variants,
             style_extra,
             f0: required(controls.f0_style, "f0_style")?,
