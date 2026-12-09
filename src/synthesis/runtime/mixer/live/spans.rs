@@ -93,7 +93,11 @@ impl ReadySpans {
                 self.spans.insert(
                     range.end,
                     Span {
-                        source_start: old.source_start + range.end - start,
+                        source_start: if old.audio.is_some() {
+                            old.source_start + (range.end - start)
+                        } else {
+                            0
+                        },
                         ..old
                     },
                 );
@@ -103,14 +107,16 @@ impl ReadySpans {
     }
 
     fn intersecting(&self, range: Range<usize>) -> impl Iterator<Item = (usize, &Span)> {
-        let start = self
-            .spans
-            .range(..=range.start)
-            .next_back()
-            .filter(|(_, span)| span.end > range.start)
-            .map_or(range.start, |(start, _)| *start);
-        // Empty intersections can have an end before the start. Normalize the
-        // BTree range instead of asking it to construct a reversed range.
+        let start = if range.is_empty() {
+            // An empty interval inside a stored span must not return that span.
+            range.start
+        } else {
+            self.spans
+                .range(..=range.start)
+                .next_back()
+                .filter(|(_, span)| span.end > range.start)
+                .map_or(range.start, |(start, _)| *start)
+        };
         self.spans
             .range(start..range.end.max(start))
             .map(|(start, span)| (*start, span))
@@ -158,5 +164,33 @@ impl ReadySpans {
                 output[1] = (f64::from(output[1]) + f64::from(input[channels - 1]) * right) as f32;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_reversed_intervals_do_not_intersect_stored_spans() {
+        let mut spans = ReadySpans::default();
+        spans.insert_silence(10..100);
+        assert_eq!(spans.intersecting(30..30).count(), 0);
+        let reversed = Range { start: 40, end: 20 };
+        assert_eq!(spans.intersecting(reversed.clone()).count(), 0);
+        assert_eq!(spans.first_missing(reversed), None);
+        assert_eq!(spans.intersecting(30..31).count(), 1);
+        assert_eq!(spans.first_missing(10..100), None);
+        assert_eq!(spans.first_missing(10..101), Some(100));
+    }
+
+    #[test]
+    fn splitting_silence_keeps_both_sides_ready() {
+        let mut spans = ReadySpans::default();
+        spans.insert_silence(10..100);
+        spans.insert_silence(30..40);
+        assert_eq!(spans.first_missing(10..100), None);
+        assert_eq!(spans.spans[&40].source_start, 0);
+        assert_eq!(spans.first_missing(10..101), Some(100));
     }
 }

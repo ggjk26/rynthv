@@ -90,7 +90,8 @@ impl<'network, 'tree> WorkState<'network, 'tree> {
             // while publishing the available completed audio.
             let complete = stats.queued == 0 && stats.running == 0;
             let owners = if complete {
-                self.cache.snapshot()
+                // Reuse the snapshot already built for preview publication.
+                snapshot.unwrap_or_else(|| self.cache.snapshot())
             } else {
                 Vec::new()
             };

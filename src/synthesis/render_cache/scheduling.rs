@@ -6,6 +6,10 @@ impl RenderCache {
     /// independently of scheduling priority. Pending owners' old baselines are
     /// reserved for their own incremental render, never for other owners.
     pub fn reuse_queued(&mut self) {
+        // No completed baseline can be shared while the first jobs prepare.
+        if !self.owners.values().any(|owner| matches!(owner.state, State::Ready)) {
+            return;
+        }
         let queued: Vec<_> = self
             .owners
             .iter()
@@ -26,14 +30,15 @@ impl RenderCache {
     /// Only independently dispatchable owners: equivalent work already running
     /// remains queued until that owner publishes its complete cache baseline.
     pub fn queued_owners(&self) -> Vec<OwnerId> {
+        let running: Vec<_> = self.owners.values()
+            .filter(|owner| matches!(owner.state, State::Running(_)))
+            .map(|owner| owner.request.input.as_ref())
+            .collect();
         self.owners
             .iter()
             .filter(|(_, owner)| {
                 matches!(owner.state, State::Queued)
-                    && !self.owners.values().any(|other| {
-                        matches!(other.state, State::Running(_))
-                            && *owner.request.input == *other.request.input
-                    })
+                    && !running.iter().any(|input| *input == owner.request.input.as_ref())
             })
             .map(|(&id, _)| id)
             .collect()
@@ -42,7 +47,15 @@ impl RenderCache {
     /// The caller chooses demand priority; the job retains the same commit and
     /// cancellation identity throughout every bounded streaming batch.
     pub fn take_owner(&mut self, id: OwnerId) -> Option<RenderJob> {
-        if !self.queued_owners().contains(&id) {
+        // Validate just the requested owner, rather than rebuilding the
+        // dispatchable list for every task claimed by the scheduler.
+        let owner = self.owners.get(&id)?;
+        if !matches!(owner.state, State::Queued)
+            || self.owners.values().any(|other| {
+                matches!(other.state, State::Running(_))
+                    && *owner.request.input == *other.request.input
+            })
+        {
             return None;
         }
         self.next_serial = self
