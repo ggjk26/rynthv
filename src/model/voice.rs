@@ -197,6 +197,25 @@ impl VoiceSettings {
             .map_or(VocalModeValues::DEFAULT, |weight| weight.values(enabled))
     }
 
+    /// Resolve vocal-mode inheritance independently of other voice controls.
+    /// Explicit flags take precedence; older projects with local mode values
+    /// and no flag retain their established local behavior.
+    pub fn inherits_vocal_modes(extra:&Extra)->bool {
+        let voice=extra.get("voice").and_then(Value::as_object);
+        voice.and_then(|v|v.get("vocalModeInherited")).and_then(Value::as_bool)
+            .unwrap_or_else(||voice.is_none_or(|v|!v.contains_key("vocalModeParams")&&!v.contains_key("vocalModePreset")))
+    }
+
+    pub fn resolve_with_track(extra:&Extra,track:&Extra)->Result<Self,String>{
+        let mut result=Self::resolve(extra)?;
+        if Self::inherits_vocal_modes(extra){
+            let inherited=Self::from_extra(track)?;
+            result.vocal_modes=inherited.vocal_modes;
+            result.vocal_mode_preset=inherited.vocal_mode_preset;
+        }
+        Ok(result)
+    }
+
     /// Missing values use the neutral setting for this reference.
     pub fn resolve(extra: &Extra) -> Result<Self, String> {
         let mut result = Self::from_extra(extra)?;

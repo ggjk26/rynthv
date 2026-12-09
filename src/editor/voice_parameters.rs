@@ -24,7 +24,7 @@ impl Editor {
             return Ok(None);
         }
         Ok(Some(VoiceParameterState {
-            values: VoiceSettings::resolve(&self.voice_target().extra)?,
+            values: VoiceSettings::resolve_with_track(&self.voice_target().extra,&self.current_track().main_ref.extra)?,
         }))
     }
 
@@ -85,6 +85,7 @@ impl Editor {
         let mut merged=values.as_array();
         let previous=state.values.style(name,[true;3]).as_array();
         for i in 0..3 {if !components[i]{merged[i]=previous[i];}}
+        if self.detach_inherited_modes().is_err(){return false;}
         let target = &mut self.voice_target_mut().extra;
         VoiceSettings::write_vocal_modes(
             target,
@@ -98,7 +99,16 @@ impl Editor {
         if self.is_editing(){return Err("请先完成当前编辑".into());}
         if self.current_track().is_instrumental(){return Err("伴奏轨不能设置唱法".into());}
         self.begin("应用唱法预设");
-        let result=VoiceSettings::apply_vocal_mode_preset(&mut self.voice_target_mut().extra,name,modes,styles,components);
+        let result=self.detach_inherited_modes().and_then(|_|VoiceSettings::apply_vocal_mode_preset(&mut self.voice_target_mut().extra,name,modes,styles,components));
+        if result.is_ok(){self.finish();}else{self.cancel();}
+        result
+    }
+
+    pub fn apply_vocal_mode_preset_components(&mut self,name:&str,modes:&BTreeMap<String,[f64;3]>,styles:&[String],support:&BTreeMap<String,[bool;3]>)->Result<(),String>{
+        if self.is_editing(){return Err("请先完成当前编辑".into());}
+        if self.current_track().is_instrumental(){return Err("伴奏轨不能设置唱法".into());}
+        self.begin("应用唱法预设");
+        let result=self.detach_inherited_modes().and_then(|_|VoiceSettings::apply_vocal_mode_preset_components(&mut self.voice_target_mut().extra,name,modes,styles,support));
         if result.is_ok(){self.finish();}else{self.cancel();}
         result
     }
@@ -133,11 +143,11 @@ impl Editor {
             return Ok(());
         }
         self.begin("重置不支持的唱法参数");
-        let result = VoiceSettings::write_vocal_modes(
+        let result = self.detach_inherited_modes().and_then(|_|VoiceSettings::write_vocal_modes(
             &mut self.voice_target_mut().extra,
             &changes,
             enabled_components,
-        );
+        ));
         if result.is_ok() {
             self.finish();
         } else {
@@ -168,7 +178,7 @@ impl Editor {
         self.begin("重置不支持的唱法参数");
         // Write explicit values for a partial mode so shared weights cannot
         // re-enable a deliberately cleared component on a later bank switch.
-        let result=VoiceSettings::write_vocal_modes(&mut self.voice_target_mut().extra,&changes,[true;3]);
+        let result=self.detach_inherited_modes().and_then(|_|VoiceSettings::write_vocal_modes(&mut self.voice_target_mut().extra,&changes,[true;3]));
         if result.is_ok(){self.finish();}else{self.cancel();}
         result
     }
@@ -208,6 +218,12 @@ impl Editor {
         self.voice_edit
             .as_ref()
             .is_some_and(|edit| &edit.parameter == parameter)
+    }
+
+    fn detach_inherited_modes(&mut self)->Result<(),String>{
+        if self.voice_target().id==self.current_track().main_ref.id{return Ok(());}
+        let track=self.current_track().main_ref.extra.clone();
+        VoiceSettings::detach_vocal_modes(&mut self.voice_target_mut().extra,&track)
     }
 
     fn voice_target(&self) -> &GroupRef {

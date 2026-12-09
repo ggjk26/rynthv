@@ -22,6 +22,23 @@ impl VoiceSettings {
         Ok(())
     }
 
+    /// Detach on an actual local edit, copying raw inherited modes (including
+    /// unrecognized extension fields). Do not copy track scalar controls.
+    pub fn detach_vocal_modes(extra:&mut Extra,track:&Extra)->Result<(),String>{
+        Self::from_extra(extra)?;
+        Self::from_extra(track)?;
+        if !Self::inherits_vocal_modes(extra){return Ok(());}
+        let inherited=track.get("voice").and_then(Value::as_object);
+        let voice=voice_mut(extra)?;
+        for key in ["vocalModeParams","vocalModePreset"]{
+            if let Some(value)=inherited.and_then(|v|v.get(key)){
+                voice.insert(key.into(),value.clone());
+            }else{voice.remove(key);}
+        }
+        voice.insert("vocalModeInherited".into(),false.into());
+        Ok(())
+    }
+
     /// Apply only the active catalogue and supported model components.
     /// Existing unknown modes and disabled component values are preserved.
     pub fn apply_vocal_mode_preset(extra:&mut Extra,name:&str,modes:&BTreeMap<String,[f64;3]>,styles:&[String],enabled:[bool;3])->Result<(),String>{
@@ -37,6 +54,26 @@ impl VoiceSettings {
             (style.clone(),VocalModeValues::from_array(values))
         }).collect::<BTreeMap<_,_>>();
         Self::write_vocal_modes(extra,&changes,enabled)?;
+        voice_mut(extra)?.insert("vocalModePreset".into(),name.into());
+        Ok(())
+    }
+
+    /// Apply a preset against the actual per-mode component mask. Validate
+    /// every entry first, then preserve unavailable values and extra fields.
+    pub fn apply_vocal_mode_preset_components(extra:&mut Extra,name:&str,modes:&BTreeMap<String,[f64;3]>,styles:&[String],support:&BTreeMap<String,[bool;3]>)->Result<(),String>{
+        if name.trim().is_empty()||name.len()>128||modes.len()!=styles.len()||modes.len()>256
+            ||styles.iter().any(|style|!modes.contains_key(style)||!support.get(style).is_some_and(|mask|mask.iter().any(|&v|v)))
+            ||modes.values().any(|values|!VocalModeValues::from_array(*values).valid()){
+            return Err("Invalid or incompatible vocal mode preset".into());
+        }
+        let current=Self::from_extra(extra)?;
+        let changes=styles.iter().map(|style|{
+            let mask=support[style];
+            let mut values=current.style(style,[true;3]).as_array();
+            for i in 0..3{if mask[i]{values[i]=modes[style][i];}}
+            (style.clone(),VocalModeValues::from_array(values))
+        }).collect::<BTreeMap<_,_>>();
+        Self::write_vocal_modes(extra,&changes,[true;3])?;
         voice_mut(extra)?.insert("vocalModePreset".into(),name.into());
         Ok(())
     }
@@ -95,6 +132,39 @@ fn voice_mut(extra: &mut Extra) -> Result<&mut Map<String, Value>, String> {
 mod preset_tests{
     use super::*;
     use serde_json::json;
+    #[test]
+    fn per_mode_preset_keeps_unavailable_components_and_unknown_modes(){
+        let mut extra=Extra::from([("voice".into(),json!({"vocalModeParams":{"Soft":50,"Powerful":{"pitch":12,"timbre":25,"pronunciation":30,"future":"keep"},"Joyfu":70}}))]);
+        let modes=BTreeMap::from([("Soft".into(),[80.,0.,0.]),("Powerful".into(),[0.,90.,60.])]);
+        let support=BTreeMap::from([("Soft".into(),[true,false,false]),("Powerful".into(),[false,true,true])]);
+        VoiceSettings::apply_vocal_mode_preset_components(&mut extra,"Partial",&modes,&["Soft".into(),"Powerful".into()],&support).unwrap();
+        let settings=VoiceSettings::from_extra(&extra).unwrap();
+        assert_eq!(settings.style("Soft",[true;3]).as_array(),[80.,50.,50.]);
+        assert_eq!(settings.style("Powerful",[true;3]).as_array(),[12.,90.,60.]);
+        assert_eq!(extra["voice"]["vocalModeParams"]["Powerful"]["future"],json!("keep"));
+        assert_eq!(extra["voice"]["vocalModeParams"]["Joyfu"],json!(70));
+    }
+    #[test]
+    fn inheritance_preserves_raw_modes_without_copying_scalar_controls(){
+        let track=Extra::from([("voice".into(),json!({"paramGender":0.7,"vocalModePreset":"Track",
+            "vocalModeParams":{"Soft":{"pitch":20,"timbre":80,"extension":"keep"},"Joyfu":50}}))]);
+        let mut group=Extra::from([("voice".into(),json!({"paramGender":-0.2,"vocalModeInherited":true,
+            "vocalModeParams":{"Soft":10}}))]);
+        let resolved=VoiceSettings::resolve_with_track(&group,&track).unwrap();
+        assert_eq!(resolved.style("Soft",[true;3]).timbre,80.);
+        assert_eq!(resolved.scalar(VoiceParameter::Gender),Some(-0.2));
+        assert_eq!(group["voice"]["vocalModeParams"]["Soft"],json!(10));
+        VoiceSettings::detach_vocal_modes(&mut group,&track).unwrap();
+        assert_eq!(group["voice"]["vocalModeInherited"],json!(false));
+        assert_eq!(group["voice"]["vocalModeParams"]["Soft"]["extension"],json!("keep"));
+        assert_eq!(group["voice"]["vocalModeParams"]["Joyfu"],json!(50));
+        assert_eq!(group["voice"]["paramGender"],json!(-0.2));
+        let empty=Extra::from([("voice".into(),json!({"vocalModeInherited":false}))]);
+        assert!(VoiceSettings::resolve_with_track(&empty,&track).unwrap().vocal_modes.is_empty());
+        let legacy=Extra::from([("voice".into(),json!({"vocalModeParams":{"Soft":30}}))]);
+        assert_eq!(VoiceSettings::resolve_with_track(&legacy,&track).unwrap().style("Soft",[true;3]).timbre,30.);
+        assert_eq!(VoiceSettings::resolve_with_track(&Extra::default(),&track).unwrap().style("Soft",[true;3]).timbre,80.);
+    }
     #[test]
     fn preset_preserves_unknown_modes_disabled_components_and_scalars(){
         let mut extra=Extra::default();

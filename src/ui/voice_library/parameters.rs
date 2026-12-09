@@ -36,7 +36,6 @@ pub(super) fn styles(app: &mut App, ui: &mut Ui) {
     let mut styles=styles;
     for name in support.keys(){if !styles.contains(name){styles.push(name.clone());}}
     styles.retain(|name|support.get(name).is_some_and(|mask|mask.iter().any(|&v|v)));
-    let uniform_support=styles.iter().all(|name|support.get(name)==Some(&components));
     let mut current = state(app, ui);
     if let Some(current_state) = &current
         && unsupported_styles(app, ui, current_state, components, &support)
@@ -48,11 +47,7 @@ pub(super) fn styles(app: &mut App, ui: &mut Ui) {
         return;
     }
     if let Some(current_state)=&current {
-        if uniform_support {
-            if presets(app,ui,current_state,&styles,components){current=state(app,ui);}
-        } else {
-            weak(ui,lang.text("唱法组件因模型而异，暂不使用统一组件预设。","Mode components differ by model; uniform-component presets are unavailable.","モデルごとに成分が異なるため共通プリセットは使用できません。"));
-        }
+        if presets(app,ui,current_state,&styles,components,&support){current=state(app,ui);}
     }
     let enabled = current.is_some() && interaction::editable(app, ui);
     let target = target_id(app);
@@ -84,7 +79,7 @@ pub(super) fn styles(app: &mut App, ui: &mut Ui) {
     });
 }
 
-fn presets(app:&mut App,ui:&mut Ui,state:&VoiceParameterState,styles:&[String],components:[bool;3])->bool{
+fn presets(app:&mut App,ui:&mut Ui,state:&VoiceParameterState,styles:&[String],components:[bool;3],support:&std::collections::BTreeMap<String,[bool;3]>)->bool{
     let Some(voice)=app.voice_selection() else{return false;};
     let lang=app.preferences.language;
     let editable=interaction::editable(app,ui)&&!app.editor.is_editing();
@@ -109,7 +104,7 @@ fn presets(app:&mut App,ui:&mut Ui,state:&VoiceParameterState,styles:&[String],c
             });
             for (index,preset) in &existing{
                 ui.horizontal(|ui|{
-                    let valid=preset.valid_for(&voice,styles,components);
+                    let valid=preset.valid_for_support(&voice,styles,components,support);
                     let response=ui.add_enabled(valid,Button::new(&preset.name));
                     if response.clicked(){apply=Some(preset.clone());}
                     if !valid{response.on_disabled_hover_text(lang.text("声库唱法列表或组件不匹配","Voice mode catalogue or components differ","歌唱スタイルまたは成分が一致しません"));}
@@ -121,12 +116,14 @@ fn presets(app:&mut App,ui:&mut Ui,state:&VoiceParameterState,styles:&[String],c
     });
     if save{
         let modes=styles.iter().map(|style|{
-            let mut values=state.values.style(style,components).as_array();
-            for i in 0..3{if !components[i]{values[i]=0.0;}}
+            let mask=support[style];
+            let mut values=state.values.style(style,mask).as_array();
+            for i in 0..3{if !mask[i]{values[i]=0.0;}}
             (style.clone(),values)
         }).collect();
-        let preset=crate::ui::settings::VocalModePreset{voice:voice.clone(),name:name.trim().to_owned(),modes,components};
-        if preset.valid_for(&voice,styles,components){
+        let component_masks=styles.iter().map(|style|(style.clone(),support[style])).collect();
+        let preset=crate::ui::settings::VocalModePreset{voice:voice.clone(),name:name.trim().to_owned(),modes,components,component_masks};
+        if preset.valid_for_support(&voice,styles,components,support){
             app.preferences.vocal_mode_presets.push(preset);
             name.clear();
         }
@@ -134,9 +131,9 @@ fn presets(app:&mut App,ui:&mut Ui,state:&VoiceParameterState,styles:&[String],c
     ui.data_mut(|d|d.insert_temp(id,name));
     if let Some(index)=delete{app.preferences.vocal_mode_presets.remove(index);}
     if let Some(preset)=apply{
-        if !preset.valid_for(&voice,styles,components){return false;}
+        if !preset.valid_for_support(&voice,styles,components,support){return false;}
         app.commit_lyric();
-        match app.editor.apply_vocal_mode_preset(&preset.name,&preset.modes,styles,components){
+        match app.editor.apply_vocal_mode_preset_components(&preset.name,&preset.modes,styles,support){
             Ok(())=>return true,
             Err(error)=>app.error=Some(error),
         }

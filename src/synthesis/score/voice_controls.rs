@@ -35,7 +35,7 @@ impl PreparedVoiceControls {
         singing_style: Option<PreparedSingingStyle>,
     ) -> Result<Option<Self>> {
         let settings =
-            VoiceSettings::resolve(&input.voice.instance_options).map_err(VoiceError::new)?;
+            VoiceSettings::resolve_with_track(&input.voice.instance_options,&input.voice.track_default_options).map_err(VoiceError::new)?;
         let scalars = VoiceParameter::BASIC.map(|parameter| {
              settings
                 .scalar(parameter)
@@ -69,6 +69,7 @@ impl PreparedVoiceControls {
             .into_iter()
             .any(|parameter| curves.has_parameter(parameter))
                 || curves.vocal_mode_names().next().is_some()
+                || (family==VoiceFamily::Sv2 && curves.vocal_mode_names_for(crate::model::VocalModeComponent::Pitch).next().is_some())
         });
         if scalars.iter().all(|value| *value == 0.0)
             && ensemble_gender == 0.0
