@@ -171,7 +171,7 @@ jobs:
         with:
           # Desktop builds pin the Android source for reproducible releases.
           # Android branch pushes/PRs test their actual event revision.
-          ref: ${{ (github.ref == 'refs/heads/mobile/android-landscape' || github.base_ref == 'mobile/android-landscape' || github.head_ref == 'mobile/android-landscape') && github.sha || 'f129f3ec7bb6815d378b1a97f5d049258e12cc4a' }}
+          ref: ${{ (github.ref == 'refs/heads/mobile/android-landscape' || github.base_ref == 'mobile/android-landscape' || github.head_ref == 'mobile/android-landscape') && github.sha || 'f815b3b0125296440c2c77a2b8dc903fc220273a' }}
           persist-credentials: false
       - name: Record Android source revision
         run: git rev-parse HEAD
@@ -179,6 +179,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Test local SFPK installer with synthetic archives
+        run: |
+          mkdir -p "$RUNNER_TEMP/sfpk-tests"
+          javac -d "$RUNNER_TEMP/sfpk-tests" android/java/SfpkInstaller.java android/tests/SfpkInstallerTest.java
+          java -cp "$RUNNER_TEMP/sfpk-tests" org.rynthv.mobile.SfpkInstallerTest
       - uses: android-actions/setup-android@v4
         with:
           packages: platform-tools
