@@ -4,6 +4,7 @@ mod context;
 mod gesture;
 mod library;
 mod mixer;
+mod notes;
 mod roll;
 mod ruler;
 pub(crate) mod starter;
@@ -65,6 +66,7 @@ struct Mobile {
     root: PathBuf,
     name: String,
     lyrics: String,
+    by_character: bool,
     roll: roll::Roll,
     library: bool,
     arrangement: bool,
@@ -150,6 +152,7 @@ impl Mobile {
             root,
             name: name.into(),
             lyrics: String::new(),
+            by_character: false,
             roll,
             library: false,
             arrangement: true,
@@ -164,10 +167,8 @@ impl Mobile {
     fn update_lyric(&mut self) {
         self.lyrics = self
             .editor
-            .notes()
-            .iter()
-            .find(|n| self.editor.selected.contains(&n.id))
-            .map(|n| n.lyrics.clone())
+            .lyric_selection()
+            .map(|(_, text)| text)
             .unwrap_or_default();
     }
 }
@@ -210,74 +211,7 @@ impl eframe::App for Mobile {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         self.roll.tools(ui, &self.editor);
-                        let selected = self.editor.selected.iter().next().copied();
-                        if let Some(id) = selected {
-                            let text = ui.add(
-                                egui::TextEdit::singleline(&mut self.lyrics).desired_width(96.),
-                            );
-                            let enter =
-                                text.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if (ui.button("填词").clicked() || enter)
-                                && self
-                                    .editor
-                                    .notes()
-                                    .iter()
-                                    .any(|n| n.id == id && n.lyrics != self.lyrics)
-                            {
-                                self.editor.set_lyric(id, self.lyrics.clone());
-                            }
-                            if ui.button("删除").clicked() {
-                                self.editor.delete_selected();
-                                self.update_lyric();
-                            }
-                            ui.menu_button("调整音符", |ui| {
-                                for (label, delta) in [("升半音", 1), ("降半音", -1)] {
-                                    if ui.button(label).clicked() {
-                                        self.editor.transpose(delta);
-                                    }
-                                }
-                                for (label, move_by, length) in [
-                                    ("向前 ¼ 拍", -1, 0),
-                                    ("向后 ¼ 拍", 1, 0),
-                                    ("延长 ¼ 拍", 0, 1),
-                                    ("缩短 ¼ 拍", 0, -1),
-                                ] {
-                                    if ui.button(label).clicked() {
-                                        let Some(r) = self.editor.active_ref() else {
-                                            continue;
-                                        };
-                                        let min =
-                                            r.blick_absolute_begin.saturating_sub(r.blick_offset);
-                                        let max = r.visible_end().saturating_sub(r.blick_offset);
-                                        self.editor.begin("调整音符");
-                                        if let Some(n) = self
-                                            .editor
-                                            .group_mut()
-                                            .and_then(|g| g.notes.iter_mut().find(|n| n.id == id))
-                                        {
-                                            if move_by != 0 {
-                                                n.onset = n
-                                                    .onset
-                                                    .saturating_add(move_by * (QUARTER / 4))
-                                                    .clamp(
-                                                        min,
-                                                        max.saturating_sub(n.duration).max(min),
-                                                    );
-                                            }
-                                            if length != 0 {
-                                                n.duration = n
-                                                    .duration
-                                                    .saturating_add(length * (QUARTER / 4))
-                                                    .clamp(1, max.saturating_sub(n.onset).max(1));
-                                            }
-                                        }
-                                        self.editor.finish();
-                                    }
-                                }
-                            });
-                        } else {
-                            ui.label("双击空白处添加音符");
-                        }
+                        self.note_actions(ui);
                     })
                 });
             if self.roll.show(ui, &mut self.editor, &self.runtime) {

@@ -45,7 +45,7 @@ impl Roll {
     }
     pub(super) fn tools(&mut self, ui: &mut Ui, editor: &Editor) {
         ui.menu_button(self.tool.label(), |ui| {
-            for tool in [Tool::Move, Tool::Resize, Tool::Pan] {
+            for tool in [Tool::Move, Tool::Resize, Tool::Pan, Tool::Select] {
                 if ui
                     .selectable_value(&mut self.tool, tool, tool.label())
                     .clicked()
@@ -77,6 +77,12 @@ impl Roll {
                 ui.close();
             }
         });
+    }
+    pub(super) fn multi_select(&self) -> bool {
+        self.tool == Tool::Select
+    }
+    pub(super) fn step(&self) -> i64 {
+        QUARTER / self.divisions
     }
     pub(super) fn take_seek(&mut self) -> bool {
         std::mem::take(&mut self.seek)
@@ -114,7 +120,7 @@ impl Roll {
         let origin = ui.input(|i| i.pointer.press_origin());
         let mut changed = false;
         if response.drag_started()
-            && self.tool != Tool::Pan
+            && matches!(self.tool, Tool::Move | Tool::Resize)
             && touch.is_none()
             && let Some(pt) = origin
         {
@@ -304,8 +310,16 @@ impl Roll {
         {
             if let Some((reference, note)) = hit {
                 editor.select_reference(editor.track, reference);
-                editor.selected.clear();
-                editor.selected.insert(note);
+                if self.tool == Tool::Select {
+                    if !editor.selected.remove(&note) {
+                        editor.selected.insert(note);
+                    }
+                } else {
+                    editor.selected.clear();
+                    editor.selected.insert(note);
+                }
+            } else if self.tool == Tool::Select {
+                return false;
             } else if response.double_clicked() {
                 let beat =
                     (self.beat + (pt.x - rect.left()) / self.beat_width) * self.divisions as f32;

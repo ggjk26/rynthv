@@ -11,6 +11,7 @@ pub(super) enum Tool {
     Move,
     Resize,
     Pan,
+    Select,
 }
 
 impl Tool {
@@ -18,6 +19,7 @@ impl Tool {
         match self {
             Self::Move => "移动",
             Self::Resize => "时值",
+            Self::Select => "多选",
             Self::Pan => "平移",
         }
     }
