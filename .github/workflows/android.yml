@@ -1,0 +1,91 @@
+name: Prebuild RynthV Android
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      RYNTHV_ANDROID_DEBUG_KEYSTORE_BASE64:
+        required: false
+  push:
+    branches:
+      - mobile/android-landscape
+  pull_request:
+    branches:
+      - mobile/android-landscape
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Android ARM64
+    # Standalone mobile push/PR or manual build; also callable by tagged release.
+    if: github.event_name != 'pull_request' || github.base_ref == 'mobile/android-landscape' || github.head_ref == 'mobile/android-landscape'
+    concurrency:
+      group: rynthv-android-${{ github.ref }}
+      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Mobile pushes/PRs test the event revision. Manual runs on desktop
+          # refs and tagged releases use the explicitly pinned mobile source.
+          ref: ${{ (github.ref == 'refs/heads/mobile/android-landscape' || github.base_ref == 'mobile/android-landscape' || github.head_ref == 'mobile/android-landscape') && github.sha || 'f815b3b0125296440c2c77a2b8dc903fc220273a' }}
+          persist-credentials: false
+      - name: Record Android source revision
+        run: git rev-parse HEAD
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Test local SFPK installer with synthetic archives
+        run: |
+          mkdir -p "$RUNNER_TEMP/sfpk-tests"
+          javac -d "$RUNNER_TEMP/sfpk-tests" android/java/SfpkInstaller.java android/tests/SfpkInstallerTest.java
+          java -cp "$RUNNER_TEMP/sfpk-tests" org.rynthv.mobile.SfpkInstallerTest
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - name: Install Android SDK and NDK
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.1" "ndk;28.2.13676358"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.0'
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: RynthV-Android-arm64
+      - name: Build native Android library
+        run: |
+          export PATH="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          export CC_aarch64_linux_android=aarch64-linux-android28-clang
+          export CXX_aarch64_linux_android=aarch64-linux-android28-clang++
+          export AR_aarch64_linux_android=llvm-ar
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android28-clang
+          cargo build --locked --release --lib --target aarch64-linux-android
+      - name: Restore persistent Android signing key (optional)
+        if: github.event_name != 'pull_request'
+        env:
+          RYNTHV_ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.RYNTHV_ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${RYNTHV_ANDROID_DEBUG_KEYSTORE_BASE64:-}" ]]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$RYNTHV_ANDROID_DEBUG_KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
+            chmod 600 "$HOME/.android/debug.keystore"
+          else
+            echo "::warning::Using a temporary debug signing key. Updating an older APK may require reinstalling."
+          fi
+      - name: Package and verify APK
+        run: bash android/package.sh target/aarch64-linux-android/release/librynthv.so RynthV-Android-arm64.apk
+      - name: Assert public APK has no bundled starter or voicebank
+        run: python3 android/check-public-apk.py RynthV-Android-arm64.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: RynthV-Android-arm64.apk
+          path: RynthV-Android-arm64.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
