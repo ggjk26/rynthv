@@ -18,9 +18,16 @@ pub(super) fn log_ratio(
     {
         return Err(VoiceError::new("Invalid tension spectrum parameters"));
     }
+    // Match the finite harmonic extent of the actual two-hop excitation.
     let count = (nyquist_hz / f0_hz) as usize;
+    let count = if crate::synthesis::execution::reference_dsp() { count } else { count.min(2 * super::output::FRAME_SAMPLES - 1) };
     if (old_shape - new_shape).abs() <= 0.01 || count < 2 {
         return Ok(vec![0.0; frequencies.len()]);
+    }
+    if !crate::synthesis::execution::reference_dsp() {
+        // As in Astra, derive Tension from the same pulse table used by the
+        // actual excitation. Keep this branch's reference diagnostic solver intact.
+        return excitation_ratio(old_shape,new_shape,f0_hz,count,frequencies);
     }
     let old = Pulse::new(old_shape, f0_hz)?;
     let new = Pulse::new(new_shape, f0_hz)?;
@@ -59,6 +66,34 @@ pub(super) fn log_ratio(
         return Err(VoiceError::new("Tension spectrum is not finite"));
     }
     Ok(result)
+}
+
+fn excitation_ratio(old_shape:f32,new_shape:f32,f0_hz:f32,count:usize,frequencies:&[f32])->Result<Vec<f32>>{
+    // excitation.rs evaluates its harmonic table at 100, 200, ... Hz
+    // with a 100 Hz reference; the physical F0 controls harmonic spacing.
+    let harmonics:Vec<f32>=(1..=count).map(|n|n as f32*100.0).collect();
+    let mut old=vec![0.0;count];
+    let mut new=vec![0.0;count];
+    let mut phase=vec![0.0;count];
+    super::excitation_spectrum::spectrum(old_shape,100.0,&harmonics,&mut old,&mut phase)?;
+    super::excitation_spectrum::spectrum(new_shape,100.0,&harmonics,&mut new,&mut phase)?;
+    if old[0]<=0.0 || new[0]<=0.0 {return Err(VoiceError::new("Invalid tension fundamental magnitude"));}
+    let old_reference=old[0];
+    let new_reference=new[0];
+    let mut ratios=vec![0.0;count];
+    for i in 1..count {
+        let before=f64::from(old[i])/f64::from(old_reference);
+        let after=f64::from(new[i])/f64::from(new_reference);
+        let ratio=(after.max(1e-30).ln()-before.max(1e-30).ln()) as f32;
+        if !ratio.is_finite(){return Err(VoiceError::new("Invalid excitation tension ratio"));}
+        ratios[i]=ratio;
+    }
+    Ok(frequencies.iter().map(|&frequency|{
+        let pos=(frequency/f0_hz-1.0).clamp(0.0,(count-1) as f32);
+        let low=pos as usize;
+        let high=(low+1).min(count-1);
+        ratios[low]+(ratios[high]-ratios[low])*(pos-low as f32)
+    }).collect())
 }
 
 struct Pulse {
@@ -355,6 +390,21 @@ fn fast_sin(angle: f32) -> f32 {
 #[cfg(test)]
 mod stability_tests {
     use super::*;
+
+    #[test]
+    fn shared_excitation_tension_keeps_fundamental_and_reciprocal_response() {
+        for f0 in [55.0_f32,220.0,880.0,2000.0] {
+            let count=((24000.0/f0) as usize).min(2*super::super::output::FRAME_SAMPLES-1);
+            let hz=[0.0,f0,2.0*f0,3.0*f0,24000.0];
+            for (old,new) in [(0.3,1.5),(1.0,2.8)] {
+                let a=excitation_ratio(old,new,f0,count,&hz).unwrap();
+                let b=excitation_ratio(new,old,f0,count,&hz).unwrap();
+                assert_eq!(a[0],0.0);
+                assert_eq!(a[1],0.0);
+                assert!(a.iter().zip(b).all(|(&x,y)|x.is_finite()&&(x+y).abs()<1e-5));
+            }
+        }
+    }
 
     #[test]
     fn lf_return_root_is_positive_and_invariant_to_period_scaling() {

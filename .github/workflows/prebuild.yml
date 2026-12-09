@@ -171,7 +171,7 @@ jobs:
         with:
           # Desktop builds pin the Android source for reproducible releases.
           # Android branch pushes/PRs test their actual event revision.
-          ref: ${{ (github.ref == 'refs/heads/mobile/android-landscape' || github.base_ref == 'mobile/android-landscape' || github.head_ref == 'mobile/android-landscape') && github.sha || '25096481b7e9c22b7cf25d6b85118ff6d252ef76' }}
+          ref: ${{ (github.ref == 'refs/heads/mobile/android-landscape' || github.base_ref == 'mobile/android-landscape' || github.head_ref == 'mobile/android-landscape') && github.sha || 'c3f840107ffbf7b81f718da0a51b217e04f3b450' }}
           persist-credentials: false
       - name: Record Android source revision
         run: git rev-parse HEAD
@@ -214,11 +214,11 @@ jobs:
             echo "::warning::Using a temporary debug signing key. Updating an older APK may require reinstalling."
           fi
       - name: Package and verify APK
-        run: bash android/package.sh target/aarch64-linux-android/release/librynthv.so RynthV-Android-arm64.apk
+        run: bash android/package.sh target/aarch64-linux-android/release/librynthv.so RynthV.apk
       - uses: actions/upload-artifact@v7
         with:
-          name: RynthV-Android-arm64.apk
-          path: RynthV-Android-arm64.apk
+          name: RynthV.apk
+          path: RynthV.apk
           archive: false
           if-no-files-found: error
           retention-days: 14
@@ -233,7 +233,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: RynthV-*
+          pattern: RynthV*
           path: packages
           merge-multiple: true
           skip-decompress: true
@@ -245,8 +245,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for file in RynthV-Setup.exe RynthV-Windows-x64-Portable.zip RynthV-Linux-x64.tar.gz RynthV-Android-arm64.apk; do
+          for file in RynthV-Setup.exe RynthV-Windows-x64-Portable.zip RynthV-Linux-x64.tar.gz RynthV.apk; do
             test -s "packages/$file"
           done
-          gh release create "$TAG" packages/RynthV-Setup.exe packages/RynthV-Windows-x64-Portable.zip packages/RynthV-Linux-x64.tar.gz packages/RynthV-Android-arm64.apk \
+          gh release create "$TAG" packages/RynthV-Setup.exe packages/RynthV-Windows-x64-Portable.zip packages/RynthV-Linux-x64.tar.gz packages/RynthV.apk \
             --verify-tag --generate-notes --title "$TAG"

@@ -63,6 +63,11 @@ pub(super) struct SpectralControlFilter {
     frequencies: Vec<f32>,
     magnitudes: Vec<f32>,
     warped: Vec<f32>,
+    // Exact frame-control keys: cached coefficients never depend on F0 or audio history.
+    warp_ratio: Option<f32>,
+    warp_positions: Vec<f32>,
+    noise_gain_inputs: Option<(f32,f32)>,
+    noise_gains: Vec<f32>,
 }
 
 impl SpectralControlFilter {
@@ -77,6 +82,10 @@ impl SpectralControlFilter {
                 .collect(),
             magnitudes: vec![0.0; count],
             warped: vec![0.0; count],
+            warp_ratio: None,
+            warp_positions: vec![0.0; count],
+            noise_gain_inputs: None,
+            noise_gains: Vec::with_capacity(count+1),
         }
     }
 
@@ -123,20 +132,26 @@ impl SpectralControlFilter {
             }
             return Ok(());
         }
-        // Breathiness/voicing alone is a frequency-dependent real gain.
-        // No formant warp means no need to take log magnitude, reconstruct
-        // phase, or introduce a positive floor at exactly silent bins.
-        if !reference && !warp && matches!(self.component, Component::Secondary) {
-            for (i, value) in spectrum.iter_mut().enumerate() {
-                let frequency = self.frequencies.get(i).copied().unwrap_or(self.nyquist_hz);
-                let gain = secondary_spectral_gain(voice.primary_gain, voice.secondary_gain, frequency);
-                value[0] *= gain;
-                value[1] *= gain;
-                if !value[0].is_finite() || !value[1].is_finite() {
-                    return Err(VoiceError::new("Vocoder aspiration gain produced a non-finite response"));
-                }
+        // Adapt Astra's gain cache without caching model spectra or frame state.
+        if matches!(self.component, Component::Secondary) {
+            let gains=(voice.primary_gain,voice.secondary_gain);
+            if self.noise_gain_inputs != Some(gains) {
+                self.noise_gains.clear();
+                self.noise_gains.extend(self.frequencies.iter().map(|&frequency|
+                    secondary_spectral_gain(gains.0,gains.1,frequency)));
+                self.noise_gains.push(voice.secondary_gain);
+                self.noise_gain_inputs=Some(gains);
             }
-            return Ok(());
+            if !reference && !warp {
+                for (value,&gain) in spectrum.iter_mut().zip(&self.noise_gains) {
+                    value[0]*=gain;
+                    value[1]*=gain;
+                    if !value[0].is_finite() || !value[1].is_finite() {
+                        return Err(VoiceError::new("Vocoder aspiration gain produced a non-finite response"));
+                    }
+                }
+                return Ok(());
+            }
         }
         for (target, value) in self.magnitudes.iter_mut().zip(&spectrum[..count]) {
             *target = value[0].hypot(value[1]).max(f32::MIN_POSITIVE).ln();
@@ -146,13 +161,18 @@ impl SpectralControlFilter {
             // freezes low vowel formants (e.g. /i/, /u/) and makes the
             // transformation fluctuate with vibrato. Anchor only the
             // sub-bass envelope, independently of the excitation pitch.
-            let last = self.frequencies[count - 1];
-            let (output_hz,input_hz) = formant_anchors(last,voice.formant_ratio);
-            for (i, &frequency) in self.frequencies.iter().enumerate() {
-                let coordinate = piecewise(&output_hz, &input_hz, frequency);
-                let warped = uniform(&self.magnitudes,
-                    coordinate * count as f32 / self.nyquist_hz);
-                self.warped[i] = warped;
+            // A held Gender value reuses the inverse map in every filter frame.
+            // Recompute for every distinct value, so automation is not quantized.
+            if self.warp_ratio != Some(voice.formant_ratio) {
+                let last=self.frequencies[count-1];
+                let (output_hz,input_hz)=formant_anchors(last,voice.formant_ratio);
+                for (position,&frequency) in self.warp_positions.iter_mut().zip(&self.frequencies) {
+                    *position=piecewise(&output_hz,&input_hz,frequency)*count as f32/self.nyquist_hz;
+                }
+                self.warp_ratio=Some(voice.formant_ratio);
+            }
+            for (target,&position) in self.warped.iter_mut().zip(&self.warp_positions) {
+                *target=uniform(&self.magnitudes,position);
             }
         } else {
             self.warped.copy_from_slice(&self.magnitudes);
@@ -185,8 +205,7 @@ impl SpectralControlFilter {
             }
             Component::Secondary => {
                 for (i, value) in spectrum.iter_mut().take(count).enumerate() {
-                    let gain = secondary_spectral_gain(
-                        voice.primary_gain, voice.secondary_gain, self.frequencies[i]);
+                    let gain = self.noise_gains[i];
                     let magnitude = self.warped[i].exp() * gain;
                     replace_magnitude(value, magnitude);
                 }
@@ -213,7 +232,7 @@ impl SpectralControlFilter {
 // coloration when Breathiness and Voicing are held constant. Preserve
 // exact muting and the fully active high-frequency endpoint.
 fn secondary_spectral_gain(primary: f32, secondary: f32, frequency: f32) -> f32 {
-    if secondary == 0.0 || primary == secondary {
+    if secondary == 0.0 || primary == 0.0 || primary == secondary {
         return secondary;
     }
     // Fade out the coloration as the primary source disappears; a
@@ -228,6 +247,7 @@ fn secondary_spectral_gain(primary: f32, secondary: f32, frequency: f32) -> f32 
     } else {
         ((frequency - 3000.0) / 4000.0).clamp(0.0, 1.0)
     };
+    if ramp == 1.0 { return secondary as f32; }
     let presence = (primary / (secondary * 0.25)).min(1.0);
     let weight = 1.0 - (1.0 - f64::from(ramp)) * 0.3 * amount * presence;
     (reference * ratio.powf(weight)) as f32
@@ -308,6 +328,26 @@ fn replace_magnitude(value: &mut Complex, magnitude: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_gender_and_aspiration_match_fresh_filter_across_control_changes() {
+        for component in [Component::Primary, Component::Secondary] {
+            let mut cached=SpectralControlFilter::new(component,48000,1024);
+            for (step,(ratio,primary,secondary)) in [(0.6065,1.0,0.8),(0.6065,1.0,0.8),(0.6065,0.4,1.2),(1.6487,0.4,1.2),(1.0,0.4,1.2),(0.6065,1.0,0.8)].into_iter().enumerate() {
+                let voice=VoiceControl{formant_ratio:ratio,primary_gain:primary,secondary_gain:secondary,..VoiceControl::default()};
+                let control=SpectralControl{voice,f0_hz:110.0+step as f32*120.0,shape:1.0};
+                let source:Vec<Complex>=(0..=512).map(|i| {
+                    let a=(0.2+(i as f32*0.037+step as f32*0.1).sin().abs())*0.6;
+                    [a,a*0.4]
+                }).collect();
+                let mut actual=source.clone();
+                let mut expected=source;
+                cached.apply(&mut actual,control).unwrap();
+                SpectralControlFilter::new(component,48000,1024).apply(&mut expected,control).unwrap();
+                assert_eq!(actual,expected);
+            }
+        }
+    }
 
     #[test]
     fn secondary_color_is_invariant_to_common_loudness_gain() {
