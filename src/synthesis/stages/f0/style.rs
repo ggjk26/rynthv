@@ -46,8 +46,10 @@ impl StyleBasis {
             .collect::<Result<_>>()?;
         let stored_defaults = vector(tree, node.children[1])?;
         if dimensions == 0
-            || offsets.iter().any(|v| v.len() != dimensions)
+            || base.iter().any(|v|!v.is_finite())
+            || offsets.iter().any(|v| v.len() != dimensions || v.iter().any(|x|!x.is_finite()))
             || stored_defaults.len() != count
+            || stored_defaults.iter().any(|v|!v.is_finite())
         {
             return Err(VoiceError::new("Vocal-mode basis dimensions differ"));
         }
@@ -91,12 +93,21 @@ impl StyleBasis {
     pub fn weighted_frames(&self, frames: usize, weights: Option<&Sequence>) -> Result<Vec<f32>> {
         self.validate_weights(frames, weights)?;
         let mut output = self.neutral_frames(frames)?;
-        if let Some(weights) = weights {
+        if let Some(weights) = weights.filter(|weights|weights.channels!=0) {
+            // Reuse consecutive equal coefficient rows on the complete owner
+            // clock. No approximate comparisons or frame-clock changes.
+            let mut previous:Option<&[f32]>=None;
+            let mut cached=self.base.to_vec();
             for (frame, coefficients) in output
                 .chunks_exact_mut(self.dimensions)
                 .zip(weights.values.chunks_exact(weights.channels))
             {
-                self.add_offsets(frame, coefficients);
+                if previous!=Some(coefficients){
+                    cached.copy_from_slice(&self.base);
+                    self.add_offsets(&mut cached,coefficients);
+                    previous=Some(coefficients);
+                }
+                frame.copy_from_slice(&cached);
             }
         }
         Ok(output)

@@ -58,15 +58,8 @@ impl PreparedVoiceControls {
                 return Err(VoiceError::new("唱法曲线的帧数与音频时间线不一致。"));
             }
             for row in 0..frames {
-                let offset = sampled
-                    .as_ref()
-                    .map_or(0.0, |values| f64::from(values[row]));
-                let value = (baseline + offset) / 100.0;
-                let value = if component == VocalModeComponent::Pitch {
-                    value as f32
-                } else {
-                    value.clamp(0.0, 1.5) as f32
-                };
+                let offset = sampled.as_ref().map_or(0.0, |values| values[row]);
+                let value = mode_coefficient(baseline,offset,component);
                 if !value.is_finite() {
                     return Err(VoiceError::new("唱法曲线产生了无效数值。"));
                 }
@@ -81,11 +74,26 @@ impl PreparedVoiceControls {
     }
 }
 
+ // Match the fractional API conversion in aosumi-rena/rynthv (MIT,
+ // db458cd): cast the percentage to f32 before division, not after.
+ // Keep RynthV's existing signed pitch-curve contract.
+fn mode_coefficient(baseline:f64,offset:f32,component:VocalModeComponent)->f32{
+    let value=(baseline as f32)/100.0_f32+offset/100.0_f32;
+    if component==VocalModeComponent::Pitch {value}else{value.clamp(0.0,1.5)}
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
     use crate::model::VocalModeValues;
     use std::collections::BTreeMap;
+    #[test]
+    fn fractional_weights_match_upstream_api_rounding(){
+        assert_eq!(mode_coefficient(25.123456,0.0,VocalModeComponent::Timbre).to_bits(),1048617425);
+        assert_eq!(mode_coefficient(12.34567,0.0,VocalModeComponent::Pronunciation).to_bits(),1039980253);
+        assert_eq!(mode_coefficient(150.,0.0,VocalModeComponent::Timbre),1.5);
+        assert_eq!(mode_coefficient(80.,-200.,VocalModeComponent::Timbre),0.0);
+    }
     #[test]
     fn inherited_modes_and_combined_automation_reach_the_same_stage(){
         use crate::{model::{Automation,Note,Project,QUARTER},synthesis::{plan::Planner,score::PreparedAutomations}};
@@ -95,7 +103,7 @@ mod tests{
         let mut planner=Planner::default();
         let plan=planner.update(&project,1,|_|None);
         let mut input=plan.requests.values().next().unwrap().input.as_ref().clone();
-        input.voice.instance_options.insert("voice".into(),serde_json::json!({"vocalModeInherited":true,"vocalModeParams":{"Soft":20}}));
+        input.voice.instance_options.insert("voice".into(),serde_json::json!({"vocalModeInherited":true}));
         let curve=|value|Automation{points:vec![(0,value),(QUARTER,value)],..Automation::default()};
         input.vocal_modes.insert("Soft".into(),curve(30.));
         input.track_vocal_modes.insert("Soft".into(),curve(-30.));
@@ -103,7 +111,11 @@ mod tests{
         let controls=PreparedVoiceControls::new(&input,VoiceFamily::Sv2,curves,None).unwrap().unwrap();
         let names=["Soft".into()];
         assert_eq!(controls.sample_styles(&names,VocalModeComponent::Timbre,0.1,0.005,2).unwrap().unwrap().values,vec![1.;2]);
-        assert_eq!(controls.sample_styles(&names,VocalModeComponent::Pitch,0.1,0.005,2).unwrap().unwrap().values,vec![1.3;2]);
+        assert!(controls.sample_styles(&names,VocalModeComponent::Pitch,0.1,0.005,2).unwrap().unwrap().values.iter().all(|v|(*v-1.3).abs()<1e-6));
+        input.voice.instance_options.insert("voice".into(),serde_json::json!({"vocalModeInherited":true,"vocalModeParams":{"Soft":20}}));
+        let curves=PreparedAutomations::new(&input).unwrap().map(std::sync::Arc::new);
+        let controls=PreparedVoiceControls::new(&input,VoiceFamily::Sv2,curves,None).unwrap().unwrap();
+        assert_eq!(controls.sample_styles(&names,VocalModeComponent::Timbre,0.1,0.005,2).unwrap().unwrap().values,vec![0.2;2]);
         input.voice.instance_options.insert("voice".into(),serde_json::json!({"vocalModeInherited":false}));
         let curves=PreparedAutomations::new(&input).unwrap().map(std::sync::Arc::new);
         let controls=PreparedVoiceControls::new(&input,VoiceFamily::Sv2,curves,None).unwrap().unwrap();
