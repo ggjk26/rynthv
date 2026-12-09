@@ -218,7 +218,9 @@ mod tests {
         group.parameters.insert("gender".into(),Automation{points:vec![(0,1.0),(QUARTER,1.0)],..Automation::default()});
         let mut planner=Planner::default();
         let plan=planner.update(&project,1,|_|None);
-        let mut input=plan.requests.values().next().unwrap().input.clone();
+        // Clone the owned test input, not its shared Arc handle. Mutating
+        // this fixture must never alter the planner's cached request.
+        let mut input = plan.requests.values().next().unwrap().input.as_ref().clone();
         input.track_automation.insert("gender".into(),Automation{points:vec![(0,0.8),(QUARTER,0.8)],..Automation::default()});
         let curves=PreparedAutomations::new(&input).unwrap().map(std::sync::Arc::new);
         let mut controls=PreparedVoiceControls::new(&input,VoiceFamily::Sv2,curves,None).unwrap().unwrap();
