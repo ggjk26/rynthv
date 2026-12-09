@@ -1,6 +1,6 @@
 use super::state::{WorkState, equivalent_owners};
 use crate::synthesis::plan::OwnerId;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl WorkState<'_, '_> {
     /// A playhead block must be ready in every overlapping audible owner.
@@ -10,13 +10,17 @@ impl WorkState<'_, '_> {
         let mut owners = self.cache.queued_owners();
         owners.extend(self.sessions.keys().copied());
         owners.retain(|owner| !excluded.contains(owner));
+        // The plan is immutable throughout this selection. Compute mirror
+        // membership lazily once per owner, not once per lookahead block.
+        let mut mirrors = BTreeMap::<OwnerId, Vec<OwnerId>>::new();
         let lookahead = if self.playing { 4 } else { 1 };
         for offset in 0..lookahead {
             let seconds = self.demand_seconds + f64::from(offset) * 0.5;
             for &owner in &owners {
                 if let Some(target) = self.live.as_ref().and_then(|live| {
-                    equivalent_owners(&self.plan, owner)
-                        .into_iter()
+                    mirrors.entry(owner)
+                        .or_insert_with(|| equivalent_owners(&self.plan, owner))
+                        .iter().copied()
                         .find_map(|mirror| {
                             live.needs(mirror, seconds)
                                 .then(|| live.next_needed(mirror, seconds))
@@ -43,8 +47,9 @@ impl WorkState<'_, '_> {
                     .live
                     .as_ref()
                     .and_then(|live| {
-                        equivalent_owners(&self.plan, owner)
-                            .into_iter()
+                        mirrors.entry(owner)
+                            .or_insert_with(|| equivalent_owners(&self.plan, owner))
+                            .iter().copied()
                             .find_map(|mirror| live.next_needed(mirror, self.demand_seconds))
                     })
                     .unwrap_or(self.demand_seconds);

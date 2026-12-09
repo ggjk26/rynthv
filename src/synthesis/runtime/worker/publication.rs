@@ -81,10 +81,10 @@ impl<'network, 'tree> WorkState<'network, 'tree> {
                 }
             }
         }
+        let stats = self.cache.stats();
         if self.force_publication || changed {
             self.force_publication = false;
             self.published_revision = publication;
-            let stats = self.cache.stats();
             // A failed owner must not suppress already rendered owners or
             // prevent exporting valid tracks. Keep the failure in the status
             // while publishing the available completed audio.
@@ -103,7 +103,7 @@ impl<'network, 'tree> WorkState<'network, 'tree> {
                 visuals,
             });
         }
-        self.publish_status(events);
+        self.publish_status(events, stats);
     }
 
     pub fn publish_prepared(&mut self, owner: OwnerId, events: &Events) -> Result<(), String> {
@@ -171,8 +171,7 @@ impl<'network, 'tree> WorkState<'network, 'tree> {
         Ok(())
     }
 
-    fn publish_status(&mut self, events: &Events) {
-        let stats = self.cache.stats();
+    fn publish_status(&mut self, events: &Events, stats: crate::synthesis::render_cache::CacheStats) {
         let unchanged = self.last_status_revision == Some(self.revision)
             && self.last_stats.is_some_and(|old| {
                 old.queued == stats.queued

@@ -301,15 +301,26 @@ impl LiveTrack {
             return Ok(());
         }
         let end = dirty.end.min(source.total_frames());
-        for index in dirty.start / LIVE_BLOCK_FRAMES..end.div_ceil(LIVE_BLOCK_FRAMES) {
+        let first_block = dirty.start / LIVE_BLOCK_FRAMES;
+        let last_block = end.div_ceil(LIVE_BLOCK_FRAMES);
+        if first_block >= last_block {
+            return Ok(());
+        }
+        // Include the whole boundary blocks: overlapping owners outside the
+        // dirty sample interval still contribute to those blocks.
+        let affected = first_block * LIVE_BLOCK_FRAMES
+            ..last_block.saturating_mul(LIVE_BLOCK_FRAMES).min(source.total_frames());
+        let candidates: Vec<_> = self.owners.values()
+            .filter(|owner| !intersection(&owner.coverage, &affected).is_empty())
+            .collect();
+        let mut relevant = Vec::with_capacity(candidates.len());
+        for index in first_block..last_block {
             let start = index * LIVE_BLOCK_FRAMES;
             let frames = source.block_frames(index).ok_or("混音块超出项目范围")?;
             let range = start..start + frames;
-            let relevant = self
-                .owners
-                .values()
-                .filter(|owner| !intersection(&owner.coverage, &range).is_empty())
-                .collect::<Vec<_>>();
+            relevant.clear();
+            relevant.extend(candidates.iter().copied()
+                .filter(|owner| !intersection(&owner.coverage, &range).is_empty()));
             if relevant.iter().any(|owner| {
                 owner
                     .ready
@@ -326,7 +337,8 @@ impl LiveTrack {
                 continue;
             }
             let mut samples = vec![0.0; frames * LIVE_CHANNELS];
-            for owner in relevant {
+            // Preserve BTreeMap owner order and the original PCM arithmetic.
+            for owner in &relevant {
                 owner.ready.mix_into(&range, &owner.controls, &mut samples);
             }
             source
