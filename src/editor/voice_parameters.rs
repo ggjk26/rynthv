@@ -80,10 +80,15 @@ impl Editor {
         if state.values.style(name, components) == values {
             return true;
         }
+        // An edit to supported knobs must not discard the stored amounts
+        // of unsupported components, including a previously shared weight.
+        let mut merged=values.as_array();
+        let previous=state.values.style(name,[true;3]).as_array();
+        for i in 0..3 {if !components[i]{merged[i]=previous[i];}}
         let target = &mut self.voice_target_mut().extra;
         VoiceSettings::write_vocal_modes(
             target,
-            &BTreeMap::from([(name.into(), values)]),
+            &BTreeMap::from([(name.into(), VocalModeValues::from_array(merged))]),
             components,
         )
         .is_ok()
@@ -138,6 +143,33 @@ impl Editor {
         } else {
             self.cancel();
         }
+        result
+    }
+
+    /// Reset only components which the receiving model cannot execute.
+    /// Shared weights retain supported components, including on partial modes.
+    pub fn reset_unsupported_vocal_mode_components(
+        &mut self,
+        support:&BTreeMap<String,[bool;3]>,
+        family_components:[bool;3],
+    )->Result<(),String>{
+        if self.is_editing(){return Err("请先完成当前编辑".into());}
+        let state=self.voice_parameter_state()?.ok_or("伴奏轨不能设置唱法")?;
+        let changes=state.values.vocal_modes.iter().filter_map(|(name,weight)|{
+            let mask=support.get(name).copied().unwrap_or([false;3]);
+            let known=mask.iter().any(|&v|v);
+            let values=weight.values(if known{family_components}else{[true;3]});
+            let mut next=values.as_array();
+            for i in 0..3{if !mask[i]{next[i]=0.0;}}
+            let next=VocalModeValues::from_array(next);
+            (next!=values).then(||(name.clone(),next))
+        }).collect::<BTreeMap<_,_>>();
+        if changes.is_empty(){return Ok(());}
+        self.begin("重置不支持的唱法参数");
+        // Write explicit values for a partial mode so shared weights cannot
+        // re-enable a deliberately cleared component on a later bank switch.
+        let result=VoiceSettings::write_vocal_modes(&mut self.voice_target_mut().extra,&changes,[true;3]);
+        if result.is_ok(){self.finish();}else{self.cancel();}
         result
     }
 

@@ -87,6 +87,46 @@ mod tests{
     use crate::model::VocalModeValues;
     use std::collections::BTreeMap;
     #[test]
+    fn partial_catalogues_keep_stage_order_and_neutral_for_missing_modes(){
+        let styles=BTreeMap::from([
+            ("Soft".into(),VocalModeValues{pitch:30.,timbre:50.,pronunciation:70.}),
+            ("Powerful".into(),VocalModeValues{pitch:90.,timbre:80.,pronunciation:60.}),
+            ("Joyfu".into(),VocalModeValues::uniform(150.)),
+        ]);
+        let controls=PreparedVoiceControls{scalars:[0.;5],ensemble_gender:0.,tuning_semitones:0.,styles,automations:None,family:VoiceFamily::Sv2,singing_style:None};
+        let pitch=controls.sample_styles(&["Soft".into()],VocalModeComponent::Pitch,0.,0.005,2).unwrap().unwrap();
+        assert_eq!(pitch.values,vec![0.3;2]);
+        let acoustic=["Powerful".into(),"Other".into(),"Soft".into()];
+        let timbre=controls.sample_styles(&acoustic,VocalModeComponent::Timbre,0.,0.005,2).unwrap().unwrap();
+        assert_eq!(timbre.values,vec![0.8,0.,0.5,0.8,0.,0.5]);
+        let pronunciation=controls.sample_styles(&acoustic,VocalModeComponent::Pronunciation,0.,0.005,2).unwrap().unwrap();
+        assert_eq!(pronunciation.values,vec![0.6,0.,0.7,0.6,0.,0.7]);
+        let mut dds=controls.clone();
+        dds.family=VoiceFamily::Sv2Compatible;
+        assert!(dds.sample_styles(&acoustic,VocalModeComponent::Pitch,0.,0.005,2).unwrap().is_none());
+        assert!(dds.sample_styles(&acoustic,VocalModeComponent::Pronunciation,0.,0.005,2).unwrap().is_none());
+        assert_eq!(dds.sample_styles(&acoustic,VocalModeComponent::Timbre,0.,0.005,2).unwrap().unwrap().values,timbre.values);
+        assert!(controls.sample_styles(&[],VocalModeComponent::Timbre,0.,0.005,2).unwrap().is_none());
+        // Verify the actual acoustic embedding, not just the coefficient
+        // matrix: Joyfu cannot alter the neutral row or either supported mode.
+        let basis=crate::synthesis::stages::timbre::TimbreStyles{
+            neutral:std::sync::Arc::from([1.0f32,2.0]),
+            variants:vec![
+                std::sync::Arc::from([2.0f32,0.0]),
+                std::sync::Arc::from([100.0f32,100.0]),
+                std::sync::Arc::from([0.0f32,4.0]),
+            ],
+        };
+        let rendered=basis.sample_frames(Some(&timbre),2,&[0,1]).unwrap();
+        assert!((rendered.values[0]-2.6).abs()<1e-6);
+        assert_eq!(rendered.values[1],4.0);
+        assert_eq!(basis.sample_frames(None,2,&[0,1]).unwrap().values,vec![1.,2.,1.,2.]);
+        let mut supported_only=controls.clone();
+        supported_only.styles.remove("Joyfu");
+        let weights=supported_only.sample_styles(&acoustic,VocalModeComponent::Timbre,0.,0.005,2).unwrap().unwrap();
+        assert_eq!(basis.sample_frames(Some(&weights),2,&[0,1]).unwrap().values,rendered.values);
+    }
+    #[test]
     fn unsupported_modes_do_not_block_or_change_supported_columns(){
         let mut styles=BTreeMap::new();
         styles.insert("Joyfu".into(),VocalModeValues{pitch:100.,timbre:100.,pronunciation:100.});
