@@ -178,7 +178,7 @@ mod tests {
         assert!((loaded.time.seconds_at(vocals[1].notes[0].onset)-6.5).abs()<0.005);
     }
     #[test]
-    fn silent_region_does_not_discard_other_regions_and_native_import_keeps_f0(){
+    fn silent_region_does_not_discard_other_regions_and_f0(){
         let scratch=qwen::Scratch::new().unwrap();
         let path=scratch.0.join("song.wav");
         let mut samples=vec![0.0_f32;48000*2];
@@ -196,22 +196,21 @@ mod tests {
         assert!(result.midi.tracks[1].notes.is_empty());
         assert!(result.sections[1].transcription.is_none());
         assert!(result.midi.warnings.iter().any(|s|s.contains("Region 2")));
-        let mut project=crate::model::Project::default();
-        project.time.tempo[0].bpm=90.0;
-        project.time.start_time_seconds=2.0;
-        let before=project.clone();
-        let mut editor=crate::editor::Editor::new(project);
-        let summary=editor.import_vocal_regions(&result,1.0,false).unwrap();
-        assert_eq!(summary.tracks,2);
-        assert_eq!(editor.project.time,before.time);
-        assert_eq!(editor.project.library.len(),before.library.len()+2);
-        assert!(editor.project.library.iter().skip(before.library.len()).all(|g|!g.pitch_controls.is_empty()));
-        let reference=&editor.project.tracks.last().unwrap().groups[0];
-        assert!(editor.project.time.seconds_at(reference.blick_offset)>=3.0029);
-        editor.undo();
-        assert_eq!(editor.project,before);
-        editor.redo();
-        assert_eq!(editor.project.tracks.len(),before.tracks.len()+2);
+        let mut target=TimeAxis::default();
+        target.tempo[0].bpm=90.0;
+        target.start_time_seconds=2.0;
+        let section=&result.sections[2];
+        let local=section.transcription.as_ref().unwrap();
+        let start=target.position_at(target.start_time_seconds+section.start);
+        let curves=local.curves_at(&target,start,1.0,section.start).unwrap();
+        assert!(!curves.is_empty());
+        for curve in curves {
+            if let crate::model::PitchControl::Curve(curve)=curve{
+                let (begin,end)=curve.range().unwrap();
+                assert!(target.seconds_at(start+begin)>=3.0029);
+                assert!(target.seconds_at(start+end)<=4.0001);
+            }
+        }
     }
 
     #[test]

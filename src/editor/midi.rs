@@ -120,6 +120,40 @@ mod vocal_tests{
     use super::*;
     use std::{io::Write,sync::atomic::AtomicBool};
     #[test]
+    fn region_import_preserves_f0_and_undo_redo(){
+        use crate::synthesis::{audio::{RenderedAudio,ChannelLayout,save_wav},vocal_midi::{Options,qwen,regions::{self,Region}}};
+        let path=std::env::temp_dir().join(format!("rynthv-region-import-{}.wav",uuid::Uuid::new_v4()));
+        let samples=(0..96000).map(|i|{
+            let t=i as f64/48000.0;
+            if t<0.5 || t>=1.0 {0.4*(std::f64::consts::TAU*440.0*t).sin() as f32}else{0.0}
+        }).collect();
+        let audio=RenderedAudio::new(48000,0.0,ChannelLayout::Mono,samples).unwrap();
+        save_wav(&path,&audio).unwrap();
+        let region=|start,end,bpm|Region{start,end,bpm,min_ms:80,lyrics:String::new()};
+        let ranges=[region(0.0,0.5,120.0),region(0.5,1.0,150.0),region(1.003,2.0,180.0)];
+        let result=regions::transcribe(&qwen::Config::default(),&path,None,&ranges,Options::default(),&AtomicBool::new(false));
+        let _=std::fs::remove_file(&path);
+        let result=result.unwrap();
+        assert!(result.sections[1].transcription.is_none());
+        let mut project=crate::model::Project::default();
+        project.time.tempo[0].bpm=90.0;
+        project.time.start_time_seconds=2.0;
+        let before=project.clone();
+        let mut editor=Editor::new(project);
+        let summary=editor.import_vocal_regions(&result,1.0,false).unwrap();
+        assert_eq!(summary.tracks,2);
+        assert_eq!(editor.project.time,before.time);
+        assert_eq!(editor.project.library.len(),before.library.len()+2);
+        assert!(editor.project.library.iter().skip(before.library.len()).all(|g|!g.pitch_controls.is_empty()));
+        let reference=&editor.project.tracks.last().unwrap().groups[0];
+        assert!(editor.project.time.seconds_at(reference.blick_offset)>=3.0029);
+        editor.undo();
+        assert_eq!(editor.project,before);
+        editor.redo();
+        assert_eq!(editor.project.tracks.len(),before.tracks.len()+2);
+    }
+
+    #[test]
     fn transcription_import_undo_redo(){
         // A local generated PCM WAV, no models or external fixture required.
         let path=std::env::temp_dir().join(format!("rynthv-import-{}.wav",uuid::Uuid::new_v4()));
