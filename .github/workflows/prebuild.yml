@@ -179,7 +179,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
       - name: Install Android SDK and NDK
         run: sdkmanager "platforms;android-35" "build-tools;35.0.1" "ndk;28.2.13676358"
       - uses: dtolnay/rust-toolchain@master
@@ -198,6 +200,7 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android28-clang
           cargo build --locked --release --lib --target aarch64-linux-android
       - name: Restore persistent Android signing key (optional)
+        if: github.event_name != 'pull_request'
         env:
           RYNTHV_ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.RYNTHV_ANDROID_DEBUG_KEYSTORE_BASE64 }}
         shell: bash
@@ -233,6 +236,7 @@ jobs:
           pattern: RynthV-*
           path: packages
           merge-multiple: true
+          skip-decompress: true
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
