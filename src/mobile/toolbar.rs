@@ -20,7 +20,15 @@ impl Mobile {
                         self.library = !self.library;
                     }
                     if !self.library {
-                        ui.toggle_value(&mut self.arrangement, "编曲");
+                        if !self.mixer_open {
+                            ui.toggle_value(&mut self.arrangement, "编曲");
+                        }
+                        let label = if self.mixer_open {
+                            "返回卷帘"
+                        } else {
+                            "混音台"
+                        };
+                        ui.toggle_value(&mut self.mixer_open, label);
                     }
                     ui.menu_button("音轨", |ui| {
                         let mut choice = None;

@@ -197,6 +197,7 @@ impl Mobile {
             },
         };
         self.editor = Editor::new(project);
+        self.mixer_open = false;
         self.editor.transport.return_on_pause = false;
         self.saved_revision = u64::MAX;
         self.runtime.reset_project();

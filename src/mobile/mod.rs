@@ -3,6 +3,7 @@ mod arrangement;
 mod context;
 mod gesture;
 mod library;
+mod mixer;
 mod roll;
 mod ruler;
 pub(crate) mod starter;
@@ -67,6 +68,7 @@ struct Mobile {
     roll: roll::Roll,
     library: bool,
     arrangement: bool,
+    mixer_open: bool,
     message: String,
     adapter: String,
     pending_open: Option<library::ProjectAction>,
@@ -151,6 +153,7 @@ impl Mobile {
             roll,
             library: false,
             arrangement: true,
+            mixer_open: false,
             message: errors.join("\n"),
             adapter,
             pending_open: None,
@@ -196,6 +199,8 @@ impl eframe::App for Mobile {
         }
         if self.library {
             self.files(ui);
+        } else if self.mixer_open {
+            mixer::show(ui, &mut self.editor);
         } else {
             if self.arrangement && ui.available_height() >= 195. {
                 self.arrange(ui);
