@@ -39,7 +39,7 @@ pub(super) fn styles(app: &mut App, ui: &mut Ui) {
     let uniform_support=styles.iter().all(|name|support.get(name)==Some(&components));
     let mut current = state(app, ui);
     if let Some(current_state) = &current
-        && unsupported_styles(app, ui, current_state, &styles, components, &support, uniform_support)
+        && unsupported_styles(app, ui, current_state, components, &support)
     {
         current = state(app, ui);
     }
@@ -148,16 +148,16 @@ fn unsupported_styles(
     app: &mut App,
     ui: &mut Ui,
     state: &VoiceParameterState,
-    styles: &[String],
     components: [bool; 3],
     support:&std::collections::BTreeMap<String,[bool;3]>,
-    uniform_support:bool,
 ) -> bool {
     let lang = app.preferences.language;
     let unsupported=state.values.vocal_modes.iter().filter_map(|(name,weight)|{
         let mask=support.get(name).copied().unwrap_or([false;3]);
         let known=mask.iter().any(|&v|v);
-        let values=weight.values([true;3]);
+        // Shared percentages only request the family's supported components;
+        // explicit separate values keep every requested component visible.
+        let values=weight.values(if known{components}else{[true;3]});
         (!known || values.as_array().into_iter().zip(mask).any(|(value,enabled)|value!=0.0&&!enabled))
             .then_some((name,values,known))
     }).collect::<Vec<_>>();
@@ -172,9 +172,6 @@ fn unsupported_styles(
                 lang.text("发音","Pronunciation","発音"),pronunciation));
         }
     });
-    // The old reset API uses one component mask for every mode. Do not
-    // expose it where that could erase a supported component.
-    if !uniform_support {return false;}
     let enabled = interaction::editable(app, ui) && !app.editor.is_editing();
     let clicked = ui
         .add_enabled(enabled, Button::new(lang.text("重置不支持的唱法", "Reset unsupported styles", "未対応スタイルをリセット")))
@@ -185,7 +182,7 @@ fn unsupported_styles(
         return false;
     }
     app.commit_lyric();
-    match app.editor.reset_unsupported_vocal_modes(styles, components) {
+    match app.editor.reset_unsupported_vocal_mode_components(support, components) {
         Ok(()) => {
             app.status.clear();
             ui.ctx().request_repaint();
