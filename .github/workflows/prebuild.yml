@@ -215,6 +215,8 @@ jobs:
           fi
       - name: Package and verify APK
         run: bash android/package.sh target/aarch64-linux-android/release/librynthv.so RynthV-Android-arm64.apk
+      - name: Assert public APK has no bundled starter or voicebank
+        run: python3 android/check-public-apk.py RynthV-Android-arm64.apk
       - uses: actions/upload-artifact@v7
         with:
           name: RynthV-Android-arm64.apk

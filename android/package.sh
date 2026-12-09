@@ -5,7 +5,17 @@ base=$(cd "$(dirname "$0")" && pwd)
 so=$(realpath "${1:?pass the ARM64 librynthv.so}")
 apk=$(realpath -m "${2:?pass the output APK path}")
 starter_args=()
+# A bundled starter bank is a local-only opt-in, never an Actions input.
+# Reject rather than silently ignoring it so a mistaken workflow fails closed.
+if [[ $# -gt 3 ]]; then
+    echo "Usage: package.sh LIB OUTPUT [LOCAL_STARTER_ASSETS]" >&2
+    exit 1
+fi
 if [[ $# -gt 2 ]]; then
+    if [[ "${GITHUB_ACTIONS:-false}" == "true" || "${CI:-false}" == "true" ]]; then
+        echo "Local starter assets are forbidden in CI/public APK builds" >&2
+        exit 1
+    fi
     starter=$(realpath "${3:?pass the starter assets directory}")
     for file in voice.nofs example.svp profile.png background.png license.txt package-config; do
         [[ -s "$starter/starter/$file" ]] || { echo "Missing starter/$file" >&2; exit 1; }
@@ -41,6 +51,9 @@ fi
 "$bt/apksigner" verify --verbose "$apk"
 "$bt/zipalign" -c -P 16 4 "$apk"
 unzip -tqq "$apk"
+if [[ ${#starter_args[@]} -eq 0 ]]; then
+    python3 "$base/check-public-apk.py" "$apk"
+fi
 "$bt/aapt" dump badging "$apk" > package-info.txt
 grep -Fq "application-label:'RynthV'" package-info.txt
 grep -Fq "native-code: 'arm64-v8a'" package-info.txt
