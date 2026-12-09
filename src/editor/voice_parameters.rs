@@ -80,10 +80,15 @@ impl Editor {
         if state.values.style(name, components) == values {
             return true;
         }
+        // An edit to supported knobs must not discard the stored amounts
+        // of unsupported components, including a previously shared weight.
+        let mut merged=values.as_array();
+        let previous=state.values.style(name,[true;3]).as_array();
+        for i in 0..3 {if !components[i]{merged[i]=previous[i];}}
         let target = &mut self.voice_target_mut().extra;
         VoiceSettings::write_vocal_modes(
             target,
-            &BTreeMap::from([(name.into(), values)]),
+            &BTreeMap::from([(name.into(), VocalModeValues::from_array(merged))]),
             components,
         )
         .is_ok()

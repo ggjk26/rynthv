@@ -57,7 +57,7 @@ impl<'tree> Network<'tree> {
                 let modulation = acoustic.modulation()?;
                 let controls = AcousticControls::sample(
                     acoustic,
-                    &voice.style_names,
+                    &voice.acoustic_style_names()?,
                     network.frame_seconds(),
                     prepared.phones.iter().map(|phone| phone.frames).sum(),
                 )?;

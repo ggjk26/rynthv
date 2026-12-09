@@ -15,6 +15,7 @@ pub struct PreparedVoice {
     flat_profile: Option<Arc<FlatRenderProfile>>,
     retained_noise_only: bool,
     summary: OnceLock<PreparationSummary>,
+    vocal_mode_support: OnceLock<Option<std::collections::BTreeMap<String,[bool;3]>>>,
 }
 
 pub(super) struct PreparedFile {
@@ -64,6 +65,7 @@ impl PreparedVoice {
             flat_profile,
             retained_noise_only:false,
             summary: OnceLock::new(),
+            vocal_mode_support: OnceLock::new(),
         };
         // Metadata is prepared with weights on the loader thread, not per UI frame.
         model.summary();
@@ -175,10 +177,24 @@ impl PreparedVoice {
     /// not the presentation order of the public voice configuration.
     /// DDS keeps its existing style mapping (including Flat profiles).
     pub(crate) fn acoustic_style_names(&self) -> Result<Vec<String>> {
-        if self.family != VoiceFamily::Sv2 {
-            return Ok(self.style_names.clone());
+        // Flat uses explicit per-voice delta vectors, not the shared DDS
+        // program's embedded style list.
+        if let Some(profile)=&self.flat_profile {
+            return Ok(profile.variants.iter().map(|(name,_)|name.clone()).collect());
         }
         model_acoustic_style_names(self.model("timbre")?,&self.style_names)
+    }
+
+    /// True model-owned availability, in Pitch/Timbre/Pronunciation order.
+    /// Cache once per prepared voice; no model reinitialization per UI frame.
+    pub fn vocal_mode_support(&self) -> Option<&std::collections::BTreeMap<String,[bool;3]>> {
+        self.vocal_mode_support.get_or_init(|| {
+            let acoustic=self.acoustic_style_names().ok()?;
+            let pitch=if self.family==VoiceFamily::Sv2 {
+                crate::synthesis::stages::f0::F0Stage::prepare(self.model("f0").ok()?).ok()?.style_names().to_vec()
+            } else {Vec::new()};
+            Some(mode_support(&self.style_names,&pitch,&acoustic,self.family))
+        }).as_ref()
     }
 
     pub(crate) fn sv1_duration(&self) -> Result<Sv1DurationStage<'_>> {
@@ -274,10 +290,21 @@ fn model_acoustic_style_names(tree:&PreparedTree,configured:&[String])->Result<V
         // Older unnamed layouts only use declared order when the column
         // count agrees. Unknown model-owned names must never be guessed.
         if configured.len()!=count{
-            return Err(VoiceError::new("Unnamed acoustic basis differs from configured vocal modes"));
+            // A partial catalogue gives no evidence for which unnamed
+            // column belongs to which style. Neutral synthesis is safe;
+            // never send an incorrectly sized or guessed coefficient row.
+            return Ok(Vec::new());
         }
         Ok(configured.to_vec())
     }
+}
+
+fn mode_support(public:&[String],pitch:&[String],acoustic:&[String],family:VoiceFamily)
+    ->std::collections::BTreeMap<String,[bool;3]> {
+    public.iter().chain(pitch).chain(acoustic).map(|name|{
+        let a=acoustic.contains(name);
+        (name.clone(),[family==VoiceFamily::Sv2&&pitch.contains(name),a,family==VoiceFamily::Sv2&&a])
+    }).collect()
 }
 
 #[cfg(test)]
@@ -297,6 +324,19 @@ mod acoustic_style_tests{
         PreparedTree::prepare_embedded_records(records.into()).unwrap()
     }
     #[test]
+    fn mode_components_follow_each_model_not_voice_generation_alone(){
+        let public=vec!["Soft".into(),"Joyfu".into(),"Powerful".into()];
+        let pitch=vec!["Soft".into(),"PitchOnly".into()];
+        let acoustic=vec!["Powerful".into(),"Soft".into()];
+        let map=mode_support(&public,&pitch,&acoustic,VoiceFamily::Sv2);
+        assert_eq!(map["Soft"],[true,true,true]);
+        assert_eq!(map["Joyfu"],[false,false,false]);
+        assert_eq!(map["Powerful"],[false,true,true]);
+        assert_eq!(map["PitchOnly"],[true,false,false]);
+        let dds=mode_support(&public,&pitch,&acoustic,VoiceFamily::Sv2Compatible);
+        assert_eq!(dds["Soft"],[false,true,false]);
+    }
+    #[test]
     fn acoustic_basis_order_wins_over_display_order(){
         let tree=fixture(true,&["Powerful","Soft"]);
         let catalogue=vec!["Soft".into(),"Powerful".into()];
@@ -308,7 +348,8 @@ mod acoustic_style_tests{
         assert!(model_acoustic_style_names(&fixture(true,&["Soft"]),&["Soft".into(),"Powerful".into()]).is_err());
         assert!(model_acoustic_style_names(&fixture(true,&["Soft","Soft"]),&[]).is_err());
         let legacy=fixture(false,&[]);
-        assert!(model_acoustic_style_names(&legacy,&[]).is_err());
+        assert!(model_acoustic_style_names(&legacy,&[]).unwrap().is_empty());
+        assert!(model_acoustic_style_names(&legacy,&["Soft".into()]).unwrap().is_empty());
         assert_eq!(model_acoustic_style_names(&legacy,&["Soft".into(),"Powerful".into()]).unwrap(),["Soft","Powerful"]);
     }
 }
