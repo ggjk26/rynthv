@@ -79,7 +79,7 @@ pub fn synthesize_acoustics(
             let stage = models::dds_timbre(voice)?;
             let controls = AcousticControls::sample(
                 &render,
-                &voice.style_names,
+                &voice.acoustic_style_names()?,
                 stage.frame_seconds(),
                 render
                     .prepared
@@ -105,14 +105,16 @@ pub fn synthesize_acoustics(
                 crate::synthesis::score::FRAME_SECONDS,
                 render.pitch.pitch.len(),
             )?;
+            let tree = voice.model("timbre")?;
+            let legacy=LegacyTimbreNetwork::matches(tree)?;
+            let (primary,secondary)=controls.style_branches(legacy);
             let request = TimbreRequest {
                 frame_controls: controls.frames.as_deref(),
-                primary_style_weights: controls.timbre.as_ref(),
-                secondary_style_weights: controls.pronunciation.as_ref(),
+                primary_style_weights: primary,
+                secondary_style_weights: secondary,
                 ..request
             };
-            let tree = voice.model("timbre")?;
-            if LegacyTimbreNetwork::matches(tree)? {
+            if legacy {
                 LegacyTimbreNetwork::prepare(tree)?.render_prepared(&request, timbre)?
             } else {
                 TimbreNetwork::prepare(tree)?.render_prepared(&request, &voice.acoustic_records_config(), timbre)?

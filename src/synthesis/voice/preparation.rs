@@ -193,7 +193,16 @@ impl PreparedVoice {
             let pitch=if self.family==VoiceFamily::Sv2 {
                 crate::synthesis::stages::f0::F0Stage::prepare(self.model("f0").ok()?).ok()?.style_names().to_vec()
             } else {Vec::new()};
-            Some(mode_support(&self.style_names,&pitch,&acoustic,self.family))
+            let mut support=mode_support(&self.style_names,&pitch,&acoustic,self.family);
+            if self.family==VoiceFamily::Sv2{
+                use crate::synthesis::stages::timbre::{LegacyTimbreNetwork,TimbreNetwork};
+                let tree=self.model("timbre").ok()?;
+                if !LegacyTimbreNetwork::matches(tree).ok()?
+                    && !TimbreNetwork::prepare(tree).ok()?.supports_pronunciation_style(){
+                    for mask in support.values_mut(){mask[2]=false;}
+                }
+            }
+            Some(support)
         }).as_ref()
     }
 

@@ -91,8 +91,8 @@ impl<'tree> Network<'tree> {
                     note_modulation: &modulation,
                     phone_impulses: Some(&impulses),
                     frame_controls: controls.frames.as_deref(),
-                    primary_style_weights: controls.timbre.as_ref(),
-                    secondary_style_weights: controls.pronunciation.as_ref(),
+                    primary_style_weights: controls.style_branches(true).0,
+                    secondary_style_weights: controls.style_branches(true).1,
                     requested_frame: 0,
                 }, prepared.sv2_features()?.1)?;
                 Ok(PreparedFrames::Sv2Legacy(Arc::new(output)))
@@ -104,10 +104,11 @@ impl<'tree> Network<'tree> {
                     crate::synthesis::score::FRAME_SECONDS,
                     acoustic.pitch.pitch.len(),
                 )?;
-                let features = network.prepare_frame_features(
+                let features = network.prepare_frame_features_with_styles(
                     &prepared.phrase.notes,
                     &prepared.phones,
                     prepared.sv2_features()?.1,
+                    controls.style_branches(false).0,
                 )?;
                 Ok(PreparedFrames::Sv2 {
                     features: Arc::new(features),
@@ -148,8 +149,8 @@ impl<'tree> Network<'tree> {
                     &TimbreRequest {
                         phone_impulses: Some(&impulses),
                         frame_controls: controls.frames.as_deref(),
-                        primary_style_weights: controls.timbre.as_ref(),
-                        secondary_style_weights: controls.pronunciation.as_ref(),
+                        primary_style_weights: controls.style_branches(false).0,
+                        secondary_style_weights: controls.style_branches(false).1,
                         ..request
                     },
                     records_config,
