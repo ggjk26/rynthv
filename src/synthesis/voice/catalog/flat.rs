@@ -199,6 +199,25 @@ mod recognition_tests {
     use std::fs;
 
     #[test]
+    fn imported_binary_sfpk_uses_local_models_and_stays_unavailable() {
+        let root = std::env::temp_dir().join(format!("rynthv-sfpk-{}", uuid::Uuid::new_v4()));
+        let bank = root.join("Flat").join("sfpk-fixture");
+        let shared = root.join("Models");
+        fs::create_dir_all(bank.join("models")).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        let path = bank.join("voice.nofs");
+        fs::write(&path, [0x80,0xf5,0,0,0x0a,0,0,0]).unwrap();
+        fs::write(bank.join("config.json"), r#"{"name":"Synthetic SFPK","version":"205","models":["abc"],"phonesets":["japanese-romaji-phones"]}"#).unwrap();
+        fs::write(bank.join("models/abc.dnni"), b"fixture").unwrap();
+        let entry = super::super::entry_nofs(&path, Some(&shared), None).unwrap();
+        assert_eq!(entry.display_name, "Synthetic SFPK");
+        assert_eq!(entry.version_label.as_deref(), Some("205"));
+        assert!(!entry.availability.is_loadable());
+        assert!(entry.model_dependencies.iter().any(|s|s.contains("abc") && s.contains("已找到文件")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn finds_flat_dependencies_without_path_traversal() {
         let root = std::env::temp_dir().join(format!("rynthv-flat-{}", std::process::id()));
         fs::create_dir_all(root.join("pitch")).unwrap();
