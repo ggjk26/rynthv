@@ -1,10 +1,14 @@
 use crate::{editor::Editor, model::QUARTER};
 use eframe::egui::*;
 
+use super::theme;
+use crate::synthesis::runtime::Runtime;
+pub(super) const KEYS: f32 = 48.;
 use super::gesture::{Drag, ROW, Tool};
 
 pub(super) struct Roll {
     tool: Tool,
+    audition: Option<u8>,
     divisions: i64,
     drag: Option<Drag>,
     follow: bool,
@@ -18,6 +22,7 @@ impl Default for Roll {
     fn default() -> Self {
         Self {
             seek: false,
+            audition: None,
             tool: Tool::Move,
             divisions: 4,
             drag: None,
@@ -30,11 +35,15 @@ impl Default for Roll {
     }
 }
 impl Roll {
+    pub(super) fn locate(&mut self, tick: i64) {
+        self.beat = (tick as f64 / QUARTER as f64 - 1.).max(0.) as f32;
+        self.seek = true;
+    }
     pub(super) fn rewind(&mut self) {
         self.beat = 0.;
         self.seek = true;
     }
-    pub(super) fn tools(&mut self, ui: &mut Ui) {
+    pub(super) fn tools(&mut self, ui: &mut Ui, editor: &Editor) {
         ui.menu_button(self.tool.label(), |ui| {
             for tool in [Tool::Move, Tool::Resize, Tool::Pan] {
                 if ui
@@ -56,6 +65,18 @@ impl Roll {
             }
         });
         ui.toggle_value(&mut self.follow, "跟随");
+        ui.menu_button("视图", |ui| {
+            for (label, factor) in [("横向放大", 1.5), ("横向缩小", 1. / 1.5)] {
+                if ui.button(label).clicked() {
+                    self.beat_width = (self.beat_width * factor).clamp(32., 240.);
+                    ui.close();
+                }
+            }
+            if ui.button("定位当前音符组").clicked() {
+                self.focus(editor);
+                ui.close();
+            }
+        });
     }
     pub(super) fn take_seek(&mut self) -> bool {
         std::mem::take(&mut self.seek)
@@ -68,10 +89,10 @@ impl Roll {
             self.top_pitch = (n.pitch + r.pitch_offset + 3).clamp(0, 127);
         }
     }
-    pub(super) fn show(&mut self, ui: &mut Ui, editor: &mut Editor) -> bool {
+    pub(super) fn show(&mut self, ui: &mut Ui, editor: &mut Editor, runtime: &Runtime) -> bool {
         if self.follow && editor.transport.playing && self.drag.is_none() {
             let now = editor.transport.position as f32 / QUARTER as f32;
-            let span = ui.available_width() / self.beat_width;
+            let span = (ui.available_width() - KEYS).max(1.) / self.beat_width;
             if now < self.beat || now > self.beat + span * 0.9 {
                 self.beat = (now - span * 0.1).max(0.);
             }
@@ -79,10 +100,12 @@ impl Roll {
         if super::ruler::show(ui, editor, self.beat, self.beat_width) {
             self.seek = true;
         }
-        let (rect, response) = ui.allocate_exact_size(
-            ui.available_size().max(vec2(1., 1.)),
-            Sense::click_and_drag(),
-        );
+        let (id, outer) = ui.allocate_space(ui.available_size().max(vec2(1., 1.)));
+        let split = (outer.left() + KEYS).min(outer.right());
+        let keys = Rect::from_min_max(outer.min, pos2(split, outer.bottom()));
+        let rect = Rect::from_min_max(pos2(split, outer.top()), outer.max);
+        let keyboard = ui.interact(keys, id.with("keyboard"), Sense::click_and_drag());
+        let response = ui.interact(rect, id.with("notes"), Sense::click_and_drag());
         let row = ROW;
         let touch = ui.input(|i| i.multi_touch());
         if touch.is_some() || !ui.input(|i| i.focused) {
@@ -141,8 +164,25 @@ impl Roll {
         let steps = (self.vertical_drag / row) as i32;
         self.top_pitch = (self.top_pitch + steps).clamp(0, 127);
         self.vertical_drag -= steps as f32 * row;
+        let key = keyboard
+            .interact_pointer_pos()
+            .filter(|pt| {
+                keys.contains(*pt)
+                    && keyboard.is_pointer_button_down_on()
+                    && touch.is_none()
+                    && ui.input(|i| i.focused)
+            })
+            .and_then(|pt| {
+                u8::try_from(self.top_pitch - ((pt.y - keys.top()) / row).floor() as i32).ok()
+            });
+        if self.audition != key {
+            runtime.audition_key(key);
+            self.audition = key;
+        }
+        let kp = ui.painter_at(keys);
+        kp.rect_filled(keys, 0, theme::EDGE);
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 0, Color32::from_rgb(24, 28, 35));
+        p.rect_filled(rect, 0, theme::ROW);
         for i in 0..=(rect.height() / row).ceil() as i32 {
             let y = rect.top() + i as f32 * row;
             let pitch = self.top_pitch - i;
@@ -150,17 +190,30 @@ impl Roll {
                 p.rect_filled(
                     Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), row)),
                     0,
-                    Color32::from_rgb(18, 22, 29),
+                    theme::BLACK_ROW,
                 );
             }
             p.hline(rect.x_range(), y, Stroke::new(1., Color32::from_gray(53)));
+            if pitch >= 0 {
+                let black = matches!(pitch % 12, 1 | 3 | 6 | 8 | 10);
+                let cell =
+                    Rect::from_min_size(pos2(keys.left(), y), vec2(keys.width() - 1., row - 1.));
+                let fill = if key == Some(pitch as u8) {
+                    theme::GREEN
+                } else if black {
+                    theme::PANEL
+                } else {
+                    theme::TEXT
+                };
+                kp.rect_filled(cell, 1, fill);
+            }
             if pitch >= 0 && pitch % 12 == 0 {
-                p.text(
-                    pos2(rect.left() + 3., y),
-                    Align2::LEFT_TOP,
+                kp.text(
+                    pos2(keys.right() - 5., y + row / 2.),
+                    Align2::RIGHT_CENTER,
                     format!("C{}", pitch / 12 - 1),
                     FontId::proportional(12.),
-                    Color32::GRAY,
+                    theme::EDGE,
                 );
             }
         }
@@ -188,6 +241,8 @@ impl Roll {
             );
         }
         let pointer = response.interact_pointer_pos();
+        let [red, green, blue, _] = editor.current_track().disp_color.rgba();
+        let note_color = Color32::from_rgb(red, green, blue);
         let mut hit = None;
         for reference in editor.current_track().visible_references() {
             let Some(group) = editor.project.group(&reference.group_id) else {
@@ -225,15 +280,7 @@ impl Roll {
                 }
                 let selected =
                     editor.reference == Some(reference.id) && editor.selected.contains(&n.id);
-                p.rect_filled(
-                    r,
-                    3,
-                    if selected {
-                        Color32::LIGHT_BLUE
-                    } else {
-                        Color32::from_rgb(85, 175, 146)
-                    },
-                );
+                p.rect_filled(r, 3, if selected { Color32::WHITE } else { note_color });
                 p.with_clip_rect(r.intersect(rect)).text(
                     r.left_center() + vec2(3., 0.),
                     Align2::LEFT_CENTER,

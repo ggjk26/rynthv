@@ -39,7 +39,7 @@ public final class WorkspaceProvider extends DocumentsProvider {
     @Override public Cursor queryRoots(String[] projection) {
         MatrixCursor c = new MatrixCursor(projection == null ? ROOT_COLUMNS : projection);
         c.newRow().add(Root.COLUMN_ROOT_ID, "work").add(Root.COLUMN_DOCUMENT_ID, id(root))
-            .add(Root.COLUMN_TITLE, "RynthV").add(Root.COLUMN_FLAGS, Root.FLAG_LOCAL_ONLY | Root.FLAG_SUPPORTS_IS_CHILD)
+            .add(Root.COLUMN_TITLE, getContext().getApplicationInfo().loadLabel(getContext().getPackageManager())).add(Root.COLUMN_FLAGS, Root.FLAG_LOCAL_ONLY | Root.FLAG_SUPPORTS_IS_CHILD)
             .add(Root.COLUMN_ICON, android.R.drawable.ic_menu_edit);
         return c;
     }

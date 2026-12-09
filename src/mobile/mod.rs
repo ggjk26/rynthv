@@ -1,10 +1,14 @@
 //! Android NativeActivity entry and the landscape touch workspace.
+mod arrangement;
 mod context;
 mod gesture;
 mod library;
 mod roll;
 mod ruler;
 pub(crate) mod starter;
+#[path = "../ui/theme/palette.rs"]
+#[allow(dead_code)]
+mod theme;
 mod timing;
 mod toolbar;
 
@@ -62,6 +66,7 @@ struct Mobile {
     lyrics: String,
     roll: roll::Roll,
     library: bool,
+    arrangement: bool,
     message: String,
     adapter: String,
     pending_open: Option<library::ProjectAction>,
@@ -77,6 +82,15 @@ impl Mobile {
             std::fs::create_dir_all(root.join(dir))?;
         }
         let ctx = &cc.egui_ctx;
+        theme::install(ctx);
+        ctx.style_mut_of(egui::Theme::Dark, |style| {
+            for kind in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                style
+                    .text_styles
+                    .insert(kind, egui::FontId::proportional(14.));
+            }
+            style.spacing.item_spacing = egui::vec2(4., 2.);
+        });
         if let Ok(bytes) = std::fs::read("/system/fonts/NotoSansCJK-Regular.ttc") {
             let mut fonts = egui::FontDefinitions::default();
             fonts
@@ -136,6 +150,7 @@ impl Mobile {
             lyrics: String::new(),
             roll,
             library: false,
+            arrangement: true,
             message: errors.join("\n"),
             adapter,
             pending_open: None,
@@ -182,31 +197,34 @@ impl eframe::App for Mobile {
         if self.library {
             self.files(ui);
         } else {
+            if self.arrangement && ui.available_height() >= 195. {
+                self.arrange(ui);
+            }
             egui::ScrollArea::horizontal()
                 .id_salt("note-controls")
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        self.roll.tools(ui);
+                        self.roll.tools(ui, &self.editor);
                         let selected = self.editor.selected.iter().next().copied();
-                        ui.add_enabled(
-                            selected.is_some(),
-                            egui::TextEdit::singleline(&mut self.lyrics).desired_width(96.),
-                        );
-                        if ui
-                            .add_enabled(selected.is_some(), Button::new("填词"))
-                            .clicked()
-                            && let Some(id) = selected
-                        {
-                            self.editor.set_lyric(id, self.lyrics.clone());
-                        }
-                        if ui
-                            .add_enabled(selected.is_some(), Button::new("删除"))
-                            .clicked()
-                        {
-                            self.editor.delete_selected();
-                            self.update_lyric();
-                        }
                         if let Some(id) = selected {
+                            let text = ui.add(
+                                egui::TextEdit::singleline(&mut self.lyrics).desired_width(96.),
+                            );
+                            let enter =
+                                text.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (ui.button("填词").clicked() || enter)
+                                && self
+                                    .editor
+                                    .notes()
+                                    .iter()
+                                    .any(|n| n.id == id && n.lyrics != self.lyrics)
+                            {
+                                self.editor.set_lyric(id, self.lyrics.clone());
+                            }
+                            if ui.button("删除").clicked() {
+                                self.editor.delete_selected();
+                                self.update_lyric();
+                            }
                             ui.menu_button("调整音符", |ui| {
                                 for (label, delta) in [("升半音", 1), ("降半音", -1)] {
                                     if ui.button(label).clicked() {
@@ -257,7 +275,7 @@ impl eframe::App for Mobile {
                         }
                     })
                 });
-            if self.roll.show(ui, &mut self.editor) {
+            if self.roll.show(ui, &mut self.editor, &self.runtime) {
                 self.update_lyric();
             }
         }

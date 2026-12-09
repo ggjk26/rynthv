@@ -19,6 +19,9 @@ impl Mobile {
                     {
                         self.library = !self.library;
                     }
+                    if !self.library {
+                        ui.toggle_value(&mut self.arrangement, "编曲");
+                    }
                     ui.menu_button("音轨", |ui| {
                         let mut choice = None;
                         egui::ScrollArea::vertical()
@@ -49,23 +52,30 @@ impl Mobile {
                             ui.close();
                         }
                     });
-                    if ui
-                        .button(if self.editor.transport.playing {
-                            "暂停"
-                        } else {
-                            "播放"
-                        })
-                        .clicked()
-                    {
+                    let playing = self.editor.transport.playing;
+                    let play = if playing {
+                        TransportButton::Pause
+                    } else {
+                        TransportButton::Play
+                    };
+                    if play.show(ui) {
                         self.editor.transport.toggle();
                     }
-                    if ui.button("停止").clicked() {
+                    if TransportButton::Stop.show(ui) {
                         self.editor.transport.stop();
                         self.roll.rewind();
                     }
                     let at = self.editor.transport.position;
                     let sec = self.editor.project.time.seconds_at(at).max(0.) as u64;
-                    ui.monospace(format!("{:02}:{:02}", sec / 60, sec % 60));
+                    ui.vertical(|ui| {
+                        ui.monospace(format!("{:02}:{:02}", sec / 60, sec % 60));
+                        let time = &self.editor.project.time;
+                        ui.small(format!(
+                            "第 {} 小节  ·  {:.1} BPM",
+                            time.bar_at(at).0 + 1,
+                            time.bpm_at(at)
+                        ));
+                    });
                     if ui
                         .add_enabled(self.editor.can_undo(), Button::new("撤销"))
                         .clicked()
@@ -102,5 +112,53 @@ impl Mobile {
         }
         self.roll.focus(&self.editor);
         self.update_lyric();
+    }
+}
+
+enum TransportButton {
+    Play,
+    Pause,
+    Stop,
+}
+
+impl TransportButton {
+    fn show(self, ui: &mut Ui) -> bool {
+        use egui::*;
+        let (rect, response) = ui.allocate_exact_size(vec2(48., 48.), Sense::click());
+        let label = match self {
+            Self::Play => "播放",
+            Self::Pause => "暂停",
+            Self::Stop => "停止",
+        };
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+        let p = ui.painter();
+        let c = rect.center();
+        p.rect_filled(
+            rect.shrink(2.),
+            3,
+            ui.style().interact(&response).weak_bg_fill,
+        );
+        match self {
+            Self::Play => {
+                p.add(Shape::convex_polygon(
+                    vec![c + vec2(-6., -9.), c + vec2(9., 0.), c + vec2(-6., 9.)],
+                    theme::GREEN,
+                    Stroke::NONE,
+                ));
+            }
+            Self::Pause => {
+                for x in [-5., 5.] {
+                    p.rect_filled(
+                        Rect::from_center_size(c + vec2(x, 0.), vec2(5., 17.)),
+                        1,
+                        theme::GREEN,
+                    );
+                }
+            }
+            Self::Stop => {
+                p.rect_filled(Rect::from_center_size(c, vec2(15., 15.)), 1, theme::TEXT);
+            }
+        }
+        response.on_hover_text(label).clicked()
     }
 }

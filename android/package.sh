@@ -42,5 +42,5 @@ fi
 "$bt/zipalign" -c -P 16 4 "$apk"
 unzip -tqq "$apk"
 "$bt/aapt" dump badging "$apk" > package-info.txt
-grep -Fq "application-label:'RynthV'" package-info.txt
+grep -Fq "application-label:'RynthV 工作区'" package-info.txt
 grep -Fq "native-code: 'arm64-v8a'" package-info.txt
