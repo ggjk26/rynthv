@@ -247,6 +247,9 @@ impl FlatVoice {
             Some(Value::Array(_)) => return Err(VoiceError::new("Flat styles 超过 256 项上限")),
             Some(_) => return Err(VoiceError::new("Flat styles 必须是数组")),
         };
+        if !styles.is_empty()&&!styles.iter().any(|style|matches!(style.name.as_str(),"(base)"|"(default)")){
+            notes.push("Flat 未声明 (default) 或 (base) 音色；使用首个记录向量作为基础音色。".to_owned());
+        }
         let pitch = optional_vector(object, "pitch", 32)?;
         let timing = optional_vector(object, "timing", 128)?;
         let f0_style = optional_vector(object, "f0_style", 32)?;
@@ -533,6 +536,19 @@ mod v200_tests {
         assert_eq!(joyful.acoustic_style[0], 1.0);
         assert_eq!(joyful.language, crate::model::Language::Japanese);
         assert!(voice.conditioning(Some("does-not-exist")).is_err());
+        let profile=voice.render_profile().unwrap();
+        assert_eq!(profile.neutral,vec![0.;32]);
+        assert_eq!(profile.speaker.as_deref(),Some(vec![0.;32].as_slice()));
+        assert_eq!(profile.variants,vec![("Joyful".into(),vec![1.;32])]);
+        assert_eq!(profile.style_extra,vec![("(base)".into(),None),("Joyful".into(),Some(5.))]);
+        let mut nonzero=voice.clone();
+        nonzero.styles.push(FlatStyle{name:"(default)".into(),vector:vec![0.75;32],extra:None});
+        let profile=nonzero.render_profile().unwrap();
+        assert_eq!(profile.neutral,vec![0.75;32]);
+        assert_eq!(profile.speaker.as_deref(),Some(vec![0.;32].as_slice()));
+        assert_eq!(profile.variants,vec![("Joyful".into(),vec![1.;32])]);
+        nonzero.styles[1].vector.pop();
+        assert!(nonzero.render_profile().is_err());
     }
 
     #[test]
