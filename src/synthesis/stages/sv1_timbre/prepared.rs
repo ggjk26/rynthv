@@ -32,7 +32,7 @@ impl PreparedSv1TimbreFrames {
             .iter()
             .try_fold(0_usize, |total, &count| total.checked_add(count))
             .ok_or_else(|| VoiceError::new("DDS acoustic phone timeline overflows"))?;
-        let frame_styles = styles::prepare(&network.styles, request, frames)?;
+        let frame_styles = styles::prepare(&network.styles, network.flat_targets.as_deref(), request, frames)?;
         let sampled_pitch = pitch::sample(
             pitch,
             frames,

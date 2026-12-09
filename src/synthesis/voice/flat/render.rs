@@ -8,7 +8,11 @@ use std::{collections::HashSet, fs, path::Path};
 #[derive(Serialize)]
 pub(crate) struct FlatRenderProfile {
     pub(crate) acoustic: Vec<f32>,
+    /// Absolute Flat style rows, not the shared DDS model's delta rows.
     pub(crate) variants: Vec<(String, Vec<f32>)>,
+    /// Retain source metadata for identity/inspection only. The semantics
+    /// of this scalar are not verified, so it is not a playback gain.
+    pub(crate) style_extra: Vec<(String, Option<f32>)>,
     pub(crate) f0: Vec<f32>,
     pub(crate) duration: Vec<f32>,
 }
@@ -48,25 +52,17 @@ impl FlatVoice {
             }
         }
         let acoustic = controls.acoustic_style;
-        let variants = self
-            .styles
-            .iter()
-            .filter(|style| style.name != controls.style_name)
-            .map(|style| {
-                // DDS uses deltas from the neutral row. A named mode at
-                // full strength reaches the corresponding Flat vector.
-                let offset = style
-                    .vector
-                    .iter()
-                    .zip(&acoustic)
-                    .map(|(value, base)| value - base)
-                    .collect();
-                (style.name.clone(), offset)
-            })
-            .collect();
+        if acoustic.is_empty()||acoustic.iter().any(|v|!v.is_finite())||
+            self.styles.iter().any(|style|style.vector.len()!=acoustic.len()||style.vector.iter().any(|v|!v.is_finite())){
+            return Err(VoiceError::new("Flat style vectors have inconsistent dimensions or values"));
+        }
+        let variants=self.styles.iter().filter(|style|style.name!=controls.style_name)
+            .map(|style|(style.name.clone(),style.vector.clone())).collect();
+        let style_extra=self.styles.iter().map(|style|(style.name.clone(),style.extra)).collect();
         Ok(FlatRenderProfile {
             acoustic,
             variants,
+            style_extra,
             f0: required(controls.f0_style, "f0_style")?,
             duration: required(controls.duration_style, "duration_style")?,
         })
