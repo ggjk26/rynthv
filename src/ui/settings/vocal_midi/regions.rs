@@ -1,6 +1,6 @@
 //! Manual recognition regions; independent from the single-track review state.
-use crate::{app::{MidiImport,MidiImportMode,MidiImportPhase}, midi::MidiFile, model::TimeAxis,
-    synthesis::vocal_midi::{self,Options,qwen,regions::{self,Region}}, ui::settings::UiLanguage};
+use crate::{app::{MidiImport,MidiImportMode,MidiImportPhase}, model::TimeAxis,
+    synthesis::vocal_midi::{self,Options,qwen,regions::{self,Region,RegionResult}}, ui::settings::UiLanguage};
 use eframe::egui::*;
 use std::{path::Path, sync::{Arc, atomic::{AtomicBool,Ordering}, mpsc::{self,Receiver,TryRecvError}}};
 
@@ -8,10 +8,16 @@ use std::{path::Path, sync::{Arc, atomic::{AtomicBool,Ordering}, mpsc::{self,Rec
 pub(super) struct Tool {
     pub(super) enabled:bool,
     regions:Vec<Region>,
-    job:Option<(Receiver<Result<MidiFile,String>>,Arc<AtomicBool>)>,
-    result:Option<MidiFile>,
+    job:Option<(Receiver<Result<RegionResult,String>>,Arc<AtomicBool>)>,
+    result:Option<RegionResult>,
+    strength:Option<f32>,
+    phone_timing:bool,
     error:Option<String>,
     progress:qwen::ProgressSink,
+}
+pub(super) enum Output {
+    Midi(MidiImport),
+    Native(RegionResult,f32,bool),
 }
 impl Drop for Tool {
     fn drop(&mut self){if let Some((_,cancel))=&self.job{cancel.store(true,Ordering::Relaxed);}}
@@ -114,7 +120,7 @@ impl Tool {
             }
         }
     }
-    pub(super) fn output(&mut self,ui:&mut Ui,lang:UiLanguage,audio:Option<&Path>,target:&TimeAxis,can_import:bool)->Option<MidiImport>{
+    pub(super) fn output(&mut self,ui:&mut Ui,lang:UiLanguage,audio:Option<&Path>,target:&TimeAxis,can_import:bool)->Option<Output>{
         let t=|zh,en,ja|lang.text(zh,en,ja);
         if !self.enabled{return None;}
         if let Some((_,cancel))=&self.job{
@@ -126,7 +132,8 @@ impl Tool {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
         }
         if let Some(e)=&self.error{ui.colored_label(Color32::LIGHT_RED,e);}
-        let file=self.result.as_ref()?;
+        let result=self.result.as_ref()?;
+        let file=&result.midi;
         ui.separator();
         ui.heading(t("分段识别结果","Region results","区間認識結果"));
         for track in &file.tracks{ui.label(format!("{} · {} notes",track.name,track.notes.len()));}
@@ -138,12 +145,18 @@ impl Tool {
                 if let Err(e)=vocal_midi::export(file,&p){self.error=Some(e);}else{self.error=None;}
             }
         }
+        let strength=self.strength.get_or_insert(0.75);
+        ui.add(Slider::new(strength,0.0..=1.0).step_by(0.05).text(t("原唱音高曲线强度","Original pitch contour strength","原歌唱音高の強度")));
+        ui.checkbox(&mut self.phone_timing,t("应用音素边界（实验性）","Apply phone timing (experimental)","音素境界を適用（実験的）"));
+        if ui.add_enabled(can_import,Button::new(t("导入当前工程：分段音符、音素与 F0","Import regions with notes, phones and F0","区間ノート・音素・F0 を追加"))).clicked(){
+            return Some(Output::Native(result.clone(),*strength,self.phone_timing));
+        }
         let mut mode=None;
         if ui.add_enabled(can_import,Button::new(t("追加到当前工程（保持原时间）","Append tracks (preserve timing)","現在のプロジェクトに追加"))).clicked(){mode=Some(MidiImportMode::Tracks);}
         if ui.add_enabled(can_import,Button::new(t("新建变速工程（使用分段 BPM）","New variable-tempo project","可変テンポの新規プロジェクト"))).clicked(){mode=Some(MidiImportMode::NewProject);}
         let mode=mode?;
         let file=if mode==MidiImportMode::Tracks{vocal_midi::at_project_time(file,target)}else{file.clone()};
         let selected=file.tracks.iter().map(|t|!t.notes.is_empty()).collect();
-        Some(MidiImport{path:audio.map(Path::to_owned).unwrap_or_default(),mode,phase:MidiImportPhase::Ready{file,selected},validation_error:None})
+        Some(Output::Midi(MidiImport{path:audio.map(Path::to_owned).unwrap_or_default(),mode,phase:MidiImportPhase::Ready{file,selected},validation_error:None}))
     }
 }

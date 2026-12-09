@@ -186,7 +186,12 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
     }
     let mut apply_calibration=false;
-    let mut import = tool.regions.output(ui,lang,tool.audio.as_deref(),&app.editor.project.time,app.midi_import.is_none()&&!busy&&!model_busy);
+    let region_output=tool.regions.output(ui,lang,tool.audio.as_deref(),&app.editor.project.time,app.midi_import.is_none()&&!busy&&!model_busy);
+    let (mut import,region_native)=match region_output{
+        Some(regions::Output::Midi(import))=>(Some(import),None),
+        Some(regions::Output::Native(result,strength,timing))=>(None,Some((result,strength,timing))),
+        None=>(None,None),
+    };
     let mut native_import = None;
     if let Some(result)=&mut tool.result{
         let review=CollapsingHeader::new(t("转换校对与局部修正","Review and correct transcription","変換結果の確認・局所修正")).default_open(true).show(ui,|ui|{
@@ -354,6 +359,23 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                     app.view.top_pitch=(first.pitch+9).clamp(12,127) as f32;
                 }
                 app.status=format!("{}: {}",t("已导入人声识别音符","Imported vocal notes","歌声ノートをインポート"),summary.notes);},
+            Err(error)=>app.vocal_midi.error=Some(error),
+        }
+    }
+    if let Some((result,strength,timing))=region_native {
+        crate::ui::phonemes::phoneme_deactivate(app);
+        app.commit_lyric();
+        match app.editor.import_vocal_regions(&result,strength,timing){
+            Ok(summary)=>{
+                app.settings=false;app.piano_collapsed=false;app.view.arrangement_collapsed=false;
+                if let Some(first)=app.editor.notes().first(){
+                    let offset=app.editor.active_ref().map_or(0,|r|r.blick_offset);
+                    let start=crate::model::beats(first.onset+offset).floor().max(0.0);
+                    app.view.piano.start=start;app.view.arrangement.start=start;
+                    app.view.top_pitch=(first.pitch+9).clamp(12,127) as f32;
+                }
+                app.status=format!("{}: {} / {}",t("已导入分段识别","Imported vocal regions","区間認識をインポート"),summary.tracks,summary.notes);
+            },
             Err(error)=>app.vocal_midi.error=Some(error),
         }
     }

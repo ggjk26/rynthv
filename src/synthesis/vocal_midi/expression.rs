@@ -109,6 +109,12 @@ impl VocalTranscription {
     /// unvoiced gap. Per-note strength blends against the integer note pitch.
     /// A maximum five-semitone residual rejects extreme tracking outliers.
     pub fn curves(&self,target:&TimeAxis,group_start:i64,strength:f32)->Result<Vec<PitchControl>,String>{
+        self.curves_at(target,group_start,strength,0.0)
+    }
+    /// Offset a local recognition frame grid into the song without rounding
+    /// the section boundary to a multiple of 10 ms.
+    pub fn curves_at(&self,target:&TimeAxis,group_start:i64,strength:f32,offset_seconds:f64)->Result<Vec<PitchControl>,String>{
+        if !offset_seconds.is_finite()||offset_seconds<0.0{return Err("Invalid region pitch offset".into());}
         if !strength.is_finite()||!(0.0..=1.0).contains(&strength){return Err("Invalid imported pitch strength".into());}
         if strength==0.0||self.pitch_frames.is_empty(){return Ok(vec![]);}
         let track=self.midi.tracks.first().ok_or("Missing vocal track")?;
@@ -139,7 +145,7 @@ impl VocalTranscription {
             // lands inside a very short rest.
             let separated=previous_note.is_some_and(|p|p!=cursor&&track.notes[p].onset+track.notes[p].duration!=track.notes[cursor].onset);
             if previous_index.is_some_and(|p|p+1!=index)||separated{flush(&mut run,&mut curves);}
-            let absolute=target.position_at(target.start_time_seconds+seconds);
+            let absolute=target.position_at(target.start_time_seconds+offset_seconds+seconds);
             let local=absolute.checked_sub(group_start).ok_or("Pitch time overflow")?;
             if local>=0&&run.last().is_none_or(|p|p.0<local){run.push((local,pitch));}
             previous_index=Some(index);previous_note=Some(cursor);

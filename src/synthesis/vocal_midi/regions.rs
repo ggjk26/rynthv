@@ -1,5 +1,5 @@
 //! Independent, manually selected recognition regions on a shared song clock.
-use super::{Options, Label, qwen, read_labels, textgrid};
+use super::{Options, Label, VocalTranscription, qwen, read_labels, textgrid};
 use crate::{midi::{MidiFile, MidiTrack}, model::{TimeAxis, Tempo, Extra}, synthesis::{audio::{RenderedAudio, save_wav}, instrumental::load_review_pcm}};
 use std::{path::Path, sync::atomic::{AtomicBool, Ordering}};
 
@@ -10,6 +10,19 @@ pub struct Region {
     pub bpm: f64,
     pub min_ms: u32,
     pub lyrics: String,
+}
+
+/// Per-region neural output stays on its own local frame grid. Never merge
+/// these frames into a rounded, global 10 ms grid.
+#[derive(Clone, Debug)]
+pub struct RegionResult {
+    pub midi: MidiFile,
+    pub sections: Vec<RegionSection>,
+}
+#[derive(Clone, Debug)]
+pub struct RegionSection {
+    pub start: f64,
+    pub transcription: Option<VocalTranscription>,
 }
 
 pub fn validate(regions: &[Region]) -> Result<(), String> {
@@ -62,7 +75,7 @@ fn map_track(mut track: MidiTrack, source: &TimeAxis, target: &TimeAxis, r: &Reg
 }
 
 pub fn transcribe(config: &qwen::Config, path: &Path, labels: Option<&Path>, regions: &[Region],
-                  options: Options, cancel: &AtomicBool) -> Result<MidiFile, String> {
+                  options: Options, cancel: &AtomicBool) -> Result<RegionResult, String> {
     validate(regions)?;
     let audio=load_review_pcm(path,cancel)?;
     let duration=audio.duration_seconds();
@@ -86,6 +99,7 @@ pub fn transcribe(config: &qwen::Config, path: &Path, labels: Option<&Path>, reg
     let time=tempo_map(&regions);
     let scratch=qwen::Scratch::new()?;
     let mut tracks=Vec::new();
+    let mut sections=Vec::new();
     let mut warnings=Vec::new();
     for (i,r) in regions.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
@@ -106,16 +120,34 @@ pub fn transcribe(config: &qwen::Config, path: &Path, labels: Option<&Path>, reg
         let mut local=options;
         local.bpm=r.bpm;
         local.min_ms=r.min_ms;
-        let result=qwen::transcribe(config,&clip,external,known,local,cancel)
-            .map_err(|e|format!("Region {} ({:.2}–{:.2}s): {e}",i+1,r.start,r.end))?;
-        let file=result.midi_for_export(false);
-        warnings.extend(file.warnings.into_iter().map(|w|format!("Region {}: {w}",i+1)));
-        let track=file.tracks.into_iter().next().ok_or("Missing vocal track")?;
-        tracks.push(map_track(track,&file.time,&time,r,i));
+        let result=match qwen::transcribe(config,&clip,external,known,local,cancel) {
+            Ok(result)=>Some(result),
+            Err(error) if !cancel.load(Ordering::Relaxed) && is_empty_region(&error)=>{
+                warnings.push(format!("Region {} ({:.2}–{:.2}s): {error}; kept as an empty track",i+1,r.start,r.end));
+                None
+            }
+            Err(error)=>return Err(format!("Region {} ({:.2}–{:.2}s): {error}",i+1,r.start,r.end)),
+        };
+        let track=if let Some(result)=&result {
+            let file=result.midi_for_export(false);
+            warnings.extend(file.warnings.into_iter().map(|w|format!("Region {}: {w}",i+1)));
+            let track=file.tracks.into_iter().next().ok_or("Missing vocal track")?;
+            map_track(track,&file.time,&time,r,i)
+        } else {
+            map_track(MidiTrack {name:String::new(),source_index:i,channel:Some(0),instrument:"Voice".into(),notes:vec![]},&time,&time,r,i)
+        };
+        tracks.push(track);
+        sections.push(RegionSection {start:r.start,transcription:result});
         let _=std::fs::remove_file(clip);
         let _=std::fs::remove_file(label_path);
     }
-    Ok(MidiFile { tracks,time,warnings })
+    if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+    if tracks.iter().all(|t|t.notes.is_empty()){return Err("No stable pitched notes in any selected region".into());}
+    Ok(RegionResult {midi:MidiFile { tracks,time,warnings },sections})
+}
+
+fn is_empty_region(error:&str)->bool{
+    matches!(error,"No audible signal"|"No stable pitched notes detected; try a lower confidence or minimum duration"|"ROSVOT returned no usable notes")
 }
 
 #[cfg(test)]

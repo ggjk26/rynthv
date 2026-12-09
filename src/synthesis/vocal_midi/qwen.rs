@@ -156,7 +156,7 @@ impl Config {
             for candidate in [target.join(MODELS[index]), target.clone()] {
                 if model_files_present(&candidate){return Ok(candidate);}
             }
-            for cache in [target.clone(),target.join("hub")] {
+            for cache in [target.clone(),target.join("hub"),target.join("huggingface").join("hub")] {
                 if let Some(p)=main_snapshot(&cache,&repo).filter(|p|model_files_present(p)){return Ok(p);}
             }
             if target.file_name().is_some_and(|n|n==repo.as_str()){
@@ -178,7 +178,14 @@ impl Config {
         Ok(target)
     }
     pub fn demucs_path(&self)->Result<PathBuf,String>{
-        if !self.demucs_cache.as_os_str().is_empty(){return absolute_path(&self.demucs_cache);}
+        if !self.demucs_cache.as_os_str().is_empty(){
+            let path=absolute_path(&self.demucs_cache)?;
+            if demucs_present_at(&path,self.demucs_name()){return Ok(path);}
+            for p in [path.join("demucs-4.1.0"),path.join("demucs"),path.join("huggingface").join("hub")]{
+                if demucs_present_at(&p,self.demucs_name()){return Ok(p);}
+            }
+            return Ok(path);
+        }
         let target=self.model_root()?.join("demucs-4.1.0");
         if demucs_present_at(&target,self.demucs_name()){return Ok(target);}
         let roots=self.roots();
@@ -333,6 +340,7 @@ pub fn model_files_present(path: &Path) -> bool {
     !weights.is_empty() && weights.values().all(|v| v.as_str().is_some_and(|name| {
         let name = Path::new(name);
         name.components().count() == 1 && name.extension().is_some_and(|e| e == "safetensors")
+            && matches!(name.components().next(),Some(std::path::Component::Normal(_)))
             && nonempty_file(&path.join(name))
     }))
 }

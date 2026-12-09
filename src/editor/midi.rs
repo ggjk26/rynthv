@@ -49,6 +49,28 @@ impl Editor {
         Ok(summary)
     }
 
+    /// Import every nonempty recognition region atomically, preserving
+    /// its local F0, phonemes and optional phone timing in the existing tempo map.
+    pub fn import_vocal_regions(&mut self,result:&crate::synthesis::vocal_midi::regions::RegionResult,strength:f32,estimated_timing:bool)->Result<ImportSummary,String>{
+        if result.sections.len()!=result.midi.tracks.len(){return Err("Region metadata mismatch".into());}
+        let midi=crate::synthesis::vocal_midi::at_project_time(&result.midi,&self.project.time);
+        let selected:Vec<_>=midi.tracks.iter().enumerate().filter_map(|(i,t)|(!t.notes.is_empty()).then_some(i)).collect();
+        let mut plan=ImportPlan::prepare(&midi,&selected,&self.project)?;
+        if plan.lanes.len()!=selected.len(){return Err("Expected one monophonic lane per region".into());}
+        for (lane,index) in plan.lanes.iter_mut().zip(selected){
+            let section=&result.sections[index];
+            let transcription=section.transcription.as_ref().ok_or("Missing region expression")?;
+            transcription.apply_lyrics(&mut lane.notes)?;
+            if estimated_timing{transcription.apply_estimated_timing(&mut lane.notes)?;}
+            lane.pitch_controls=transcription.curves_at(&self.project.time,lane.start,strength,section.start)?;
+        }
+        self.finish();
+        self.begin("导入分段人声识别与音高曲线");
+        let summary=self.append_midi(plan);
+        self.finish();
+        Ok(summary)
+    }
+
     /// A full import starts a new unsaved project, including the MIDI time
     /// map. Undo returns to a valid blank project rather than zero tracks.
     pub fn from_midi(
