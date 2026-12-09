@@ -2,6 +2,33 @@ use super::*;
 
 impl Mobile {
     pub(super) fn transport_bar(&mut self, ui: &mut Ui) {
+        // Playback controls remain reachable when the remaining tools scroll.
+        ui.horizontal(|ui| {
+                    let playing = self.editor.transport.playing;
+                    let play = if playing {
+                        TransportButton::Pause
+                    } else {
+                        TransportButton::Play
+                    };
+                    if play.show(ui) {
+                        self.editor.transport.toggle();
+                    }
+                    if TransportButton::Stop.show(ui) {
+                        self.editor.transport.stop();
+                        self.roll.rewind();
+                    }
+                    let at = self.editor.transport.position;
+                    let sec = self.editor.project.time.seconds_at(at).max(0.) as u64;
+                    ui.vertical(|ui| {
+                        ui.monospace(format!("{:02}:{:02}", sec / 60, sec % 60));
+                        let time = &self.editor.project.time;
+                        ui.small(format!(
+                            "第 {} 小节  ·  {:.1} BPM",
+                            time.bar_at(at).0 + 1,
+                            time.bpm_at(at)
+                        ));
+                    });
+
         egui::ScrollArea::horizontal()
             .id_salt("transport-bar")
             .show(ui, |ui| {
@@ -49,40 +76,19 @@ impl Mobile {
                         if let Some(id) = choice {
                             self.switch_track(id);
                             self.library = false;
+                            self.mixer_open = false;
                         }
                         if ui.button("添加歌声音轨").clicked() {
                             self.editor.add_track(format!(
                                 "音轨 {}",
                                 self.editor.project.tracks.len() + 1
                             ));
+                            self.roll.focus(&self.editor);
                             self.update_lyric();
                             self.library = false;
+                            self.mixer_open = false;
                             ui.close();
                         }
-                    });
-                    let playing = self.editor.transport.playing;
-                    let play = if playing {
-                        TransportButton::Pause
-                    } else {
-                        TransportButton::Play
-                    };
-                    if play.show(ui) {
-                        self.editor.transport.toggle();
-                    }
-                    if TransportButton::Stop.show(ui) {
-                        self.editor.transport.stop();
-                        self.roll.rewind();
-                    }
-                    let at = self.editor.transport.position;
-                    let sec = self.editor.project.time.seconds_at(at).max(0.) as u64;
-                    ui.vertical(|ui| {
-                        ui.monospace(format!("{:02}:{:02}", sec / 60, sec % 60));
-                        let time = &self.editor.project.time;
-                        ui.small(format!(
-                            "第 {} 小节  ·  {:.1} BPM",
-                            time.bar_at(at).0 + 1,
-                            time.bpm_at(at)
-                        ));
                     });
                     if ui
                         .add_enabled(self.editor.can_undo(), Button::new("撤销"))
@@ -105,6 +111,7 @@ impl Mobile {
                     }
                 });
             });
+        });
     }
 
     pub(super) fn switch_track(&mut self, id: crate::model::EntityId) {

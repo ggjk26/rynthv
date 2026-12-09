@@ -9,6 +9,7 @@ pub(super) const ROW: f32 = 27.0;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Tool {
     Move,
+    Draw,
     Resize,
     Pan,
     Select,
@@ -18,6 +19,7 @@ impl Tool {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Move => "移动",
+            Self::Draw => "绘制",
             Self::Resize => "时值",
             Self::Select => "多选",
             Self::Pan => "平移",

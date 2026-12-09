@@ -21,7 +21,7 @@ use crate::{
     synthesis::runtime::Runtime,
 };
 use eframe::egui::{self, Button, Ui};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::{Duration, Instant}};
 
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {
@@ -78,6 +78,7 @@ struct Mobile {
     context_files: Vec<PathBuf>,
     draft: PathBuf,
     saved_revision: u64,
+    draft_retry: Option<Instant>,
 }
 
 impl Mobile {
@@ -132,7 +133,7 @@ impl Mobile {
         let draft = root.parent().unwrap().join("session.rvp");
         let (initial, name) = if draft.exists() {
             (storage::load(&draft), "Untitled")
-        } else if platform::android_starter().is_some() {
+        } else if starter::has_example() {
             (starter::example(), starter::TITLE)
         } else {
             (Ok(starter::blank()), "Untitled")
@@ -148,6 +149,7 @@ impl Mobile {
             editor,
             draft,
             saved_revision: 0,
+            draft_retry: None,
             runtime,
             root,
             name: name.into(),
@@ -198,6 +200,9 @@ impl eframe::App for Mobile {
                 ui.label(&self.message);
             });
         }
+        if self.library || self.mixer_open {
+            self.roll.release_audition(&self.runtime);
+        }
         if self.library {
             self.files(ui);
         } else if self.mixer_open {
@@ -219,12 +224,20 @@ impl eframe::App for Mobile {
             }
         }
         if self.saved_revision != self.editor.revision {
-            match storage::save(&self.draft, &self.editor.project) {
-                Ok(()) => self.saved_revision = self.editor.revision,
-                Err(e) => {
-                    self.message = e;
-                    self.saved_revision = self.editor.revision;
+            if self.draft_retry.is_none_or(|at| Instant::now() >= at) {
+                match storage::save(&self.draft, &self.editor.project) {
+                    Ok(()) => {
+                        self.saved_revision = self.editor.revision;
+                        self.draft_retry = None;
+                    }
+                    Err(e) => {
+                        self.message = format!("自动保存失败，将重试：{e}");
+                        self.draft_retry = Some(Instant::now() + Duration::from_secs(3));
+                    }
                 }
+            }
+            if let Some(at) = self.draft_retry {
+                ui.ctx().request_repaint_after(at.saturating_duration_since(Instant::now()));
             }
         }
         self.runtime

@@ -17,8 +17,20 @@ if [[ $# -gt 2 ]]; then
         exit 1
     fi
     starter=$(realpath "${3:?pass the starter assets directory}")
-    for file in voice.nofs example.svp profile.png background.png license.txt package-config; do
+    for file in voice.nofs license.txt package-config; do
         [[ -s "$starter/starter/$file" ]] || { echo "Missing starter/$file" >&2; exit 1; }
+    done
+    # Only the known private starter assets are accepted. Do not accidentally
+    # embed other files from a user-supplied directory.
+    for file in "$starter"/starter/*; do
+        case "$(basename "$file")" in
+            voice.nofs|license.txt|package-config|profile.png|background.png|example.svp) ;;
+            *) echo "Unexpected starter asset: $file" >&2; exit 1 ;;
+        esac
+        [[ -f "$file" && ! -L "$file" && -s "$file" ]] || { echo "Invalid starter asset: $file" >&2; exit 1; }
+    done
+    for file in "$starter"/*; do
+        [[ "$file" == "$starter/starter" && -d "$file" && ! -L "$file" ]] || { echo "Unexpected local asset root entry: $file" >&2; exit 1; }
     done
     starter_args=(-A "$starter")
 fi

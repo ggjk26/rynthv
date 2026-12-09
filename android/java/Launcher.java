@@ -25,9 +25,24 @@ public final class Launcher extends Activity {
         scroll.addView(layout);
         setContentView(scroll);
         TextView title = new TextView(this);
-        title.setText("RynthV · 图形后端");
+        title.setText("RynthV · 移动工作台");
         title.setTextSize(24);
         layout.addView(title);
+        TextView starterStatus = new TextView(this);
+        try {
+            String[] assets = getAssets().list("starter");
+            starterStatus.setText(StarterContent.installed(getFilesDir())
+                ? "洛天依 · 本机内置声库已安装"
+                : assets != null && assets.length > 0
+                    ? "洛天依 · 首次进入时安装内置资源"
+                    : "当前安装包不包含内置声库，可导入本地声库");
+        } catch (IOException e) {
+            starterStatus.setText("无法读取内置资源状态");
+        }
+        layout.addView(starterStatus);
+        TextView backend = new TextView(this);
+        backend.setText("图形后端（初始化失败时可切换）");
+        layout.addView(backend);
         File file = new File(getFilesDir(), "graphics");
         String selected = "auto";
         try { selected = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8); }
@@ -85,7 +100,14 @@ public final class Launcher extends Activity {
                         start.setEnabled(true);
                             importBank.setEnabled(true);
                         start.setText("重新进入编辑器");
-                        Toast.makeText(this, "内置资源读取失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                        if (isDestroyed() || isFinishing()) return;
+                        new android.app.AlertDialog.Builder(this)
+                            .setTitle("内置资源安装失败")
+                            .setMessage(e.getMessage())
+                            .setNegativeButton("返回重试", null)
+                            .setPositiveButton("不加载内置资源，进入编辑器", (dialog, which) ->
+                                startActivity(new Intent(this, NativeActivity.class)))
+                            .show();
                     });
                 }
             }, "starter-content").start();

@@ -93,5 +93,8 @@ pub(crate) fn android_starter() -> Option<&'static std::path::Path> {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     let files = ANDROID_FILES.get()?;
     let root = ROOT.get_or_init(|| files.join("starter-v1"));
-    root.is_dir().then_some(root.as_path())
+    let bank = root.join("Luo-Tianyi-Bundled");
+    ["voice.nofs", "license.txt", "package-config"].iter()
+        .all(|name| std::fs::metadata(bank.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0))
+        .then_some(root.as_path())
 }

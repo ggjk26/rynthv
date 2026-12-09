@@ -15,6 +15,9 @@ impl Mobile {
                 if ui.button("保存 RVP 副本").clicked() {
                     self.save_copy();
                 }
+                if ui.button("导出 SVP").clicked() {
+                    self.export_svp_copy();
+                }
                 if ui.button("新建").clicked() {
                     self.request_project(ProjectAction::New);
                 }
@@ -22,6 +25,9 @@ impl Mobile {
             if let Some(action) = self.pending_open.clone() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("当前工程有未保存的编辑。");
+                    if ui.button("保存副本并继续").clicked() && self.save_copy() {
+                        self.change_project(action.clone());
+                    }
                     if ui.button("放弃编辑并继续").clicked() {
                         self.change_project(action);
                     }
@@ -30,7 +36,7 @@ impl Mobile {
                     }
                 });
             }
-            if crate::platform::android_starter().is_some()
+            if starter::has_example()
                 && ui
                     .button(format!("打开示例 · {}", starter::TITLE))
                     .clicked()
@@ -58,16 +64,21 @@ impl Mobile {
                     self.update_lyric();
                 }
             });
-            ui.collapsing("当前音轨声库", |ui| self.voices(ui));
+            ui.label(if platform::android_starter().is_some() {
+                "洛天依 · 本机内置资源已安装（合成兼容性以引擎检查为准）"
+            } else {
+                "当前无内置资源；可通过启动界面导入声库"
+            });
+            egui::CollapsingHeader::new("当前音轨声库").default_open(true).show(ui, |ui| self.voices(ui));
             ui.collapsing("共享时长模型", |ui| self.timing_models(ui));
         });
     }
 
-    fn save_copy(&mut self) {
+    fn save_copy(&mut self) -> bool {
         let name = self.name.trim();
         if name.is_empty() || name.contains(['/', '\\']) || matches!(name, "." | "..") {
             self.message = "请输入有效的文件名称".into();
-            return;
+            return false;
         }
         let dir = self.root.join("Projects");
         let mut target = dir.join(format!("{name}.rvp"));
@@ -80,9 +91,32 @@ impl Mobile {
             Ok(()) => {
                 self.editor.mark_saved();
                 self.message = format!("已保存 {}", target.file_name().unwrap().to_string_lossy());
+                true
             }
-            Err(e) => self.message = e,
+            Err(e) => {
+                self.message = e;
+                false
+            }
         }
+    }
+
+    fn export_svp_copy(&mut self) {
+        let name = self.name.trim();
+        if name.is_empty() || name.contains(['/', '\\']) || matches!(name, "." | "..") {
+            self.message = "请输入有效的文件名称".into();
+            return;
+        }
+        let dir = self.root.join("Projects");
+        let mut target = dir.join(format!("{name}.svp"));
+        let mut index = 2;
+        while target.exists() {
+            target = dir.join(format!("{name}-{index}.svp"));
+            index += 1;
+        }
+        self.message = match storage::export_svp(&target, &self.editor.project) {
+            Ok(()) => format!("已导出 {}", target.file_name().unwrap().to_string_lossy()),
+            Err(e) => e,
+        };
     }
 
     fn projects(&mut self, ui: &mut Ui) {
@@ -200,6 +234,7 @@ impl Mobile {
         self.mixer_open = false;
         self.editor.transport.return_on_pause = false;
         self.saved_revision = u64::MAX;
+        self.draft_retry = None;
         self.runtime.reset_project();
         self.name = name;
         self.library = false;

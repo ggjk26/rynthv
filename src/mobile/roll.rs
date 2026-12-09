@@ -45,7 +45,7 @@ impl Roll {
     }
     pub(super) fn tools(&mut self, ui: &mut Ui, editor: &Editor) {
         ui.menu_button(self.tool.label(), |ui| {
-            for tool in [Tool::Move, Tool::Resize, Tool::Pan, Tool::Select] {
+            for tool in [Tool::Move, Tool::Draw, Tool::Resize, Tool::Pan, Tool::Select] {
                 if ui
                     .selectable_value(&mut self.tool, tool, tool.label())
                     .clicked()
@@ -78,6 +78,12 @@ impl Roll {
             }
         });
     }
+    pub(super) fn release_audition(&mut self, runtime: &Runtime) {
+        if self.audition.take().is_some() {
+            runtime.audition_key(None);
+        }
+        self.drag = None;
+    }
     pub(super) fn multi_select(&self) -> bool {
         self.tool == Tool::Select
     }
@@ -88,11 +94,18 @@ impl Roll {
         std::mem::take(&mut self.seek)
     }
     pub(super) fn focus(&mut self, editor: &Editor) {
-        if let Some(r) = editor.active_ref()
-            && let Some(n) = editor.notes().iter().find(|n| r.note_range(n).is_some())
-        {
-            self.beat = r.note_range(n).unwrap().0 as f32 / QUARTER as f32;
-            self.top_pitch = (n.pitch + r.pitch_offset + 3).clamp(0, 127);
+        self.drag = None;
+        self.beat = 0.;
+        self.top_pitch = 72;
+        if let Some(r) = editor.active_ref() {
+            self.beat = (r.blick_absolute_begin as f32 / QUARTER as f32).max(0.);
+            if let Some(n) = editor.notes().iter()
+                .filter(|n| r.note_range(n).is_some())
+                .min_by_key(|n| n.onset)
+            {
+                self.beat = (r.note_range(n).unwrap().0 as f32 / QUARTER as f32).max(0.);
+                self.top_pitch = (n.pitch + r.pitch_offset + 3).clamp(0, 127);
+            }
         }
     }
     pub(super) fn show(&mut self, ui: &mut Ui, editor: &mut Editor, runtime: &Runtime) -> bool {
@@ -179,7 +192,8 @@ impl Roll {
                     && ui.input(|i| i.focused)
             })
             .and_then(|pt| {
-                u8::try_from(self.top_pitch - ((pt.y - keys.top()) / row).floor() as i32).ok()
+                u8::try_from(self.top_pitch - ((pt.y - keys.top()) / row).floor() as i32)
+                    .ok().filter(|pitch| *pitch <= 127)
             });
         if self.audition != key {
             runtime.audition_key(key);
@@ -320,7 +334,7 @@ impl Roll {
                 }
             } else if self.tool == Tool::Select {
                 return false;
-            } else if response.double_clicked() {
+            } else if self.tool == Tool::Draw || (self.tool == Tool::Move && response.double_clicked()) {
                 let beat =
                     (self.beat + (pt.x - rect.left()) / self.beat_width) * self.divisions as f32;
                 let pitch = self.top_pitch - ((pt.y - rect.top()) / row) as i32;
@@ -340,7 +354,8 @@ impl Roll {
                         let span = next.map_or(32 * QUARTER, |s| (s - onset).min(32 * QUARTER));
                         editor.insert_group(editor.track, onset, span);
                     }
-                    editor.add_note(onset, QUARTER / 2, pitch);
+                    let duration = if self.tool == Tool::Draw { self.step() } else { QUARTER / 2 };
+                    editor.add_note(onset, duration, pitch);
                     editor.finish();
                 }
             } else {

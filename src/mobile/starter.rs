@@ -29,6 +29,10 @@ pub(super) fn blank() -> Project {
     project
 }
 
+pub(super) fn has_example() -> bool {
+    platform::android_starter().is_some_and(|root| root.join("example.svp").is_file())
+}
+
 pub(super) fn example() -> Result<Project, String> {
     let root = platform::android_starter().ok_or("未安装示例工程")?;
     let mut project = storage::load(&root.join("example.svp"))?;
