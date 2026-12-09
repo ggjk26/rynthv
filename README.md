@@ -12,9 +12,11 @@
 
 ## GitHub Actions 预构建
 
-[Prebuild RynthV](https://github.com/ggjk26/rynthv/actions/workflows/prebuild.yml) 在 `master` 提交、Pull Request 和手动触发时构建 **Windows x64** 与 **Linux x64**。通过检查后，到对应工作流运行页面的 **Artifacts** 下载 `RynthV-Windows-x64-Portable`（便携 ZIP）、`RynthV-Windows-x64-NSIS`（NSIS 安装器）或 `RynthV-Linux-x64`。Windows 两种包使用同一次编译与测试的程序文件；便携版解压即可启动，安装器提供可选运行时及 VST3 安装。Linux 仍使用 TAR.GZ。不含商业声库或运行时模型。
+[Prebuild RynthV](https://github.com/ggjk26/rynthv/actions/workflows/prebuild.yml) 在 `master` 提交、Pull Request 和手动触发时构建 **Windows x64** 与 **Linux x64**。通过检查后，到对应工作流运行页面的 **Artifacts** 下载 `RynthV-Windows-x64-Portable`（便携 ZIP）、`RynthV-Windows-x64-NSIS`（NSIS 安装器）或 `RynthV-Linux-x64`。Windows 两种包使用同一次编译与测试的程序文件；便携版解压即可启动，安装器提供可选运行时及 VST3 安装。Linux 仍使用 TAR.GZ。
 
 推送 `v*` Git 标签时，工作流在双平台构建成功后发布 GitHub Release，并附上 Windows 便携 ZIP、NSIS Setup.exe 与 Linux TAR.GZ。Windows 安装器可配置 Authenticode 签名；未签名版本可能触发 SmartScreen。PR 分支的构建产物不是正式发布版。工作流基于托管 Windows / Ubuntu runner，执行可能产生 GitHub Actions 配额或账单消耗；如果仓库禁用付费 runner，Windows 构建会无法启动。注意 Linux 构建仍依赖系统图形和音频运行库，并非完全静态可移植包。
+
+自2026/12/09起，Artifacts 提供一个的RynthV Android版本, 其中的自带演示SVP是[アフター・フレーバー](https://bowlroll.net/file/365853)。
 
 ## Windows 安装及 DAW 插件
 
