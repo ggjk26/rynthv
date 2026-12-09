@@ -139,6 +139,9 @@ pub(super) fn equivalent_owners(plan: &RenderPlan, owner: OwnerId) -> Vec<OwnerI
     };
     plan.requests
         .iter()
-        .filter_map(|(&id, request)| (*request.input == *source.input).then_some(id))
+        .filter_map(|(&id, request)| {
+            (Arc::ptr_eq(&request.input, &source.input) || *request.input == *source.input)
+                .then_some(id)
+        })
         .collect()
 }
