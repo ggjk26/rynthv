@@ -84,6 +84,15 @@ impl Roll {
         }
         self.drag = None;
     }
+    pub(super) fn tool_hint(&self) -> &'static str {
+        match self.tool {
+            Tool::Draw => "点按空白处绘制网格时值音符",
+            Tool::Move => "双击空白处添加音符；拖动音符移动",
+            Tool::Resize => "拖动音符调整时值",
+            Tool::Pan => "拖动画面平移；双指缩放",
+            Tool::Select => "点按音符可加入或移出选区",
+        }
+    }
     pub(super) fn multi_select(&self) -> bool {
         self.tool == Tool::Select
     }

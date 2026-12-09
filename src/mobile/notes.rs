@@ -47,11 +47,7 @@ impl Mobile {
         }
         let count = self.editor.selected.len();
         if count == 0 {
-            ui.label(if self.roll.multi_select() {
-                "点按音符可加入或移出选区"
-            } else {
-                "双击空白处添加音符"
-            });
+            ui.label(self.roll.tool_hint());
             return;
         }
         if count > 1 {
@@ -90,6 +86,38 @@ impl Mobile {
                 .any(|n| n.id == id && n.lyrics != self.lyrics)
         {
             self.editor.set_lyric(id, self.lyrics.clone());
+        }
+        if count == 1
+            && let Some(&id) = self.editor.selected.iter().next()
+            && let Some(note) = self.editor.notes().iter().find(|n| n.id == id)
+        {
+            let current = note.phonemes.clone();
+            let automatic = note.automatic_phonemes;
+            let key = ui.id().with(("phone-edit", id, self.editor.revision));
+            ui.menu_button("音素", |ui| {
+                let mut value = ui.data(|d| d.get_temp::<String>(key)).unwrap_or(current.clone());
+                ui.label("以空格分隔音素；留空时恢复自动发音");
+                let response = ui.add(egui::TextEdit::singleline(&mut value).desired_width(200.));
+                ui.data_mut(|d| d.insert_temp(key, value.clone()));
+                let apply = ui.button("应用").clicked()
+                    || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                let reset = ui.add_enabled(!automatic || !current.is_empty(), egui::Button::new("恢复自动发音")).clicked();
+                if apply || reset {
+                    if reset || value.trim().is_empty() {
+                        self.editor.begin("恢复自动发音");
+                        if let Some(note) = self.editor.group_mut().and_then(|g| g.notes.iter_mut().find(|n| n.id == id)) {
+                            note.phonemes.clear();
+                            note.automatic_phonemes = true;
+                            note.attributes.remove("phonemes");
+                        }
+                        self.editor.finish();
+                    } else {
+                        self.editor.set_single_note_phonemes(id, value);
+                    }
+                    ui.data_mut(|d| d.remove::<String>(key));
+                    ui.close();
+                }
+            });
         }
         ui.menu_button("调整音符", |ui| {
             ui.horizontal(|ui| {

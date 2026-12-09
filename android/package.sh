@@ -20,6 +20,7 @@ if [[ $# -gt 2 ]]; then
     for file in voice.nofs license.txt package-config; do
         [[ -s "$starter/starter/$file" ]] || { echo "Missing starter/$file" >&2; exit 1; }
     done
+    shopt -s dotglob nullglob
     # Only the known private starter assets are accepted. Do not accidentally
     # embed other files from a user-supplied directory.
     for file in "$starter"/starter/*; do
@@ -32,6 +33,7 @@ if [[ $# -gt 2 ]]; then
     for file in "$starter"/*; do
         [[ "$file" == "$starter/starter" && -d "$file" && ! -L "$file" ]] || { echo "Unexpected local asset root entry: $file" >&2; exit 1; }
     done
+    shopt -u dotglob nullglob
     starter_args=(-A "$starter")
 fi
 sdk=${ANDROID_HOME:?set ANDROID_HOME}

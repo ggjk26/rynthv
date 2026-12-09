@@ -10,7 +10,7 @@ pub(super) enum ProjectAction {
 impl Mobile {
     pub(super) fn files(&mut self, ui: &mut Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(150.));
                 if ui.button("保存 RVP 副本").clicked() {
                     self.save_copy();
@@ -61,6 +61,7 @@ impl Mobile {
                 if ui.button("添加歌声音轨").clicked() {
                     self.editor
                         .add_track(format!("音轨 {}", self.editor.project.tracks.len() + 1));
+                    self.roll.focus(&self.editor);
                     self.update_lyric();
                 }
             });
@@ -183,14 +184,17 @@ impl Mobile {
                 if let Some(error) = self.runtime.voice_error(&key) {
                     ui.label(error);
                 }
-                if ui.button(label).clicked()
-                    && let Err(e) = self.editor.set_track_voice(Some((
+                let selected = self.editor.current_track().main_ref.database
+                    .get("id").and_then(|v| v.as_str()) == Some(entry.database_id.as_str());
+                if ui.selectable_label(selected, label).clicked() {
+                    match self.editor.set_track_voice(Some((
                         &entry.database_id,
                         &entry.display_name,
                         &entry.project_version(),
-                    )))
-                {
-                    self.message = e;
+                    ))) {
+                        Ok(()) => self.message = format!("当前音轨声库：{}", entry.display_name),
+                        Err(e) => self.message = e,
+                    }
                 }
             }
         }
