@@ -40,7 +40,6 @@ pub struct Sv1TimbreNetwork<'a> {
     sampler: Sampler,
     bank: Vec<f32>,
     styles: TimbreStyles,
-    flat_targets: Option<Vec<Arc<[f32]>>>,
     decoder: [usize; 4],
 }
 
@@ -57,21 +56,8 @@ impl<'a> Sv1TimbreNetwork<'a> {
         Self::prepare_contract(tree, Contract::Native)
     }
 
-    pub(crate) fn prepare_flat_conditioning(
-        tree: &'a PreparedTree,
-        speaker: Option<&[f32]>,
-        style: &[f32],
-    ) -> Result<Self> {
-        let mut network = Self::prepare_contract(tree, Contract::Native)?;
-        if let Some(speaker) = speaker {
-            if speaker.len() != network.bank.len() || speaker.iter().any(|v| !v.is_finite()) {
-                return Err(VoiceError::new(
-                    "Flat (base) vector does not match the DDS speaker input",
-                ));
-            }
-            network.bank.copy_from_slice(speaker);
-        }
-        network.styles.variants.clear();
+    pub(crate) fn prepare_native_style(tree: &'a PreparedTree, style: &[f32]) -> Result<Self> {
+        let mut network = Self::prepare_native(tree)?;
         if style.len() != network.styles.neutral.len()
             || style.iter().any(|value| !value.is_finite())
         {
@@ -87,23 +73,13 @@ impl<'a> Sv1TimbreNetwork<'a> {
         tree: &'a PreparedTree,
         profile: &crate::synthesis::voice::FlatRenderProfile,
     ) -> Result<Self> {
-        let mut network =
-            Self::prepare_flat_conditioning(tree, profile.speaker.as_deref(), &profile.neutral)?;
-        let mut targets=Vec::with_capacity(profile.variants.len());
-        let mut offsets=Vec::with_capacity(profile.variants.len());
-        for (_,target) in &profile.variants{
-            if target.len()!=profile.neutral.len()||target.iter().any(|v|!v.is_finite()){
+        let mut network = Self::prepare_native_style(tree, &profile.acoustic)?;
+        network.styles.variants = profile.variants.iter().map(|(_, offset)| {
+            if offset.len() != profile.acoustic.len() || offset.iter().any(|value| !value.is_finite()) {
                 return Err(VoiceError::new("Flat 唱法向量与 DDS 声学模型不匹配"));
             }
-            let delta:Vec<f32>=target.iter().zip(&profile.neutral).map(|(v,b)|v-b).collect();
-            if delta.iter().any(|v|!v.is_finite()){
-                return Err(VoiceError::new("Flat 唱法增量超出有限范围"));
-            }
-            targets.push(Arc::from(target.as_slice()));
-            offsets.push(Arc::from(delta));
-        }
-        network.styles.variants=offsets;
-        network.flat_targets=Some(targets);
+            Ok(Arc::from(offset.as_slice()))
+        }).collect::<Result<_>>()?;
         Ok(network)
     }
 
@@ -149,7 +125,6 @@ impl<'a> Sv1TimbreNetwork<'a> {
             sampler: Sampler::prepare(tree, nodes[3])?,
             bank,
             styles: TimbreStyles::prepare(tree, root.children[1])?,
-            flat_targets: None,
             decoder: nodes[4..].try_into().unwrap(),
         })
     }

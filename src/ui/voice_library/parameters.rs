@@ -26,19 +26,9 @@ pub(super) fn styles(app: &mut App, ui: &mut Ui) {
         weak(ui, lang.text("加载歌声后显示支持的唱法", "Load a voice to see available vocal styles", "歌声を読み込むと歌唱スタイルが表示されます"));
         return;
     };
-    let Some(support)=app.voice_inventory().and_then(|voice|voice.preparation())
-        .and_then(|prepared|prepared.vocal_mode_support()).cloned() else {
-        weak(ui,lang.text("等待模型唱法检查","Waiting for model vocal-mode inspection","モデルの歌唱スタイル確認待ち"));
-        return;
-    };
-    // Preserve public ordering, but include named model modes missing from
-    // the descriptive configuration. Do not display unusable columns as knobs.
-    let mut styles=styles;
-    for name in support.keys(){if !styles.contains(name){styles.push(name.clone());}}
-    styles.retain(|name|support.get(name).is_some_and(|mask|mask.iter().any(|&v|v)));
     let mut current = state(app, ui);
     if let Some(current_state) = &current
-        && unsupported_styles(app, ui, current_state, components, &support)
+        && unsupported_styles(app, ui, current_state, &styles, components)
     {
         current = state(app, ui);
     }
@@ -47,14 +37,13 @@ pub(super) fn styles(app: &mut App, ui: &mut Ui) {
         return;
     }
     if let Some(current_state)=&current {
-        if presets(app,ui,current_state,&styles,components,&support){current=state(app,ui);}
+        if presets(app,ui,current_state,&styles,components){current=state(app,ui);}
     }
     let enabled = current.is_some() && interaction::editable(app, ui);
     let target = target_id(app);
     ui.push_id(target, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         for name in styles {
-            let components=support[&name];
             let mut values = current
                 .as_ref()
                 .map_or(VocalModeValues::DEFAULT, |state| {
@@ -79,7 +68,7 @@ pub(super) fn styles(app: &mut App, ui: &mut Ui) {
     });
 }
 
-fn presets(app:&mut App,ui:&mut Ui,state:&VoiceParameterState,styles:&[String],components:[bool;3],support:&std::collections::BTreeMap<String,[bool;3]>)->bool{
+fn presets(app:&mut App,ui:&mut Ui,state:&VoiceParameterState,styles:&[String],components:[bool;3])->bool{
     let Some(voice)=app.voice_selection() else{return false;};
     let lang=app.preferences.language;
     let editable=interaction::editable(app,ui)&&!app.editor.is_editing();
@@ -104,7 +93,7 @@ fn presets(app:&mut App,ui:&mut Ui,state:&VoiceParameterState,styles:&[String],c
             });
             for (index,preset) in &existing{
                 ui.horizontal(|ui|{
-                    let valid=preset.valid_for_support(&voice,styles,components,support);
+                    let valid=preset.valid_for(&voice,styles,components);
                     let response=ui.add_enabled(valid,Button::new(&preset.name));
                     if response.clicked(){apply=Some(preset.clone());}
                     if !valid{response.on_disabled_hover_text(lang.text("声库唱法列表或组件不匹配","Voice mode catalogue or components differ","歌唱スタイルまたは成分が一致しません"));}
@@ -116,14 +105,12 @@ fn presets(app:&mut App,ui:&mut Ui,state:&VoiceParameterState,styles:&[String],c
     });
     if save{
         let modes=styles.iter().map(|style|{
-            let mask=support[style];
-            let mut values=state.values.style(style,mask).as_array();
-            for i in 0..3{if !mask[i]{values[i]=0.0;}}
+            let mut values=state.values.style(style,components).as_array();
+            for i in 0..3{if !components[i]{values[i]=0.0;}}
             (style.clone(),values)
         }).collect();
-        let component_masks=styles.iter().map(|style|(style.clone(),support[style])).collect();
-        let preset=crate::ui::settings::VocalModePreset{voice:voice.clone(),name:name.trim().to_owned(),modes,components,component_masks};
-        if preset.valid_for_support(&voice,styles,components,support){
+        let preset=crate::ui::settings::VocalModePreset{voice:voice.clone(),name:name.trim().to_owned(),modes,components};
+        if preset.valid_for(&voice,styles,components){
             app.preferences.vocal_mode_presets.push(preset);
             name.clear();
         }
@@ -131,9 +118,9 @@ fn presets(app:&mut App,ui:&mut Ui,state:&VoiceParameterState,styles:&[String],c
     ui.data_mut(|d|d.insert_temp(id,name));
     if let Some(index)=delete{app.preferences.vocal_mode_presets.remove(index);}
     if let Some(preset)=apply{
-        if !preset.valid_for_support(&voice,styles,components,support){return false;}
+        if !preset.valid_for(&voice,styles,components){return false;}
         app.commit_lyric();
-        match app.editor.apply_vocal_mode_preset_components(&preset.name,&preset.modes,styles,support){
+        match app.editor.apply_vocal_mode_preset(&preset.name,&preset.modes,styles,components){
             Ok(())=>return true,
             Err(error)=>app.error=Some(error),
         }
@@ -145,17 +132,14 @@ fn unsupported_styles(
     app: &mut App,
     ui: &mut Ui,
     state: &VoiceParameterState,
+    styles: &[String],
     components: [bool; 3],
-    support:&std::collections::BTreeMap<String,[bool;3]>,
 ) -> bool {
     let lang = app.preferences.language;
     let unsupported=state.values.vocal_modes.iter().filter_map(|(name,weight)|{
-        let mask=support.get(name).copied().unwrap_or([false;3]);
-        let known=mask.iter().any(|&v|v);
-        // Shared percentages only request the family's supported components;
-        // explicit separate values keep every requested component visible.
-        let values=weight.values(if known{components}else{[true;3]});
-        (!known || values.as_array().into_iter().zip(mask).any(|(value,enabled)|value!=0.0&&!enabled))
+        let known=styles.contains(name);
+        let values=weight.values([true;3]);
+        (!known || values.as_array().into_iter().zip(components).any(|(value,enabled)|value!=0.0&&!enabled))
             .then_some((name,values,known))
     }).collect::<Vec<_>>();
     if unsupported.is_empty(){return false;}
@@ -179,7 +163,7 @@ fn unsupported_styles(
         return false;
     }
     app.commit_lyric();
-    match app.editor.reset_unsupported_vocal_mode_components(support, components) {
+    match app.editor.reset_unsupported_vocal_modes(styles, components) {
         Ok(()) => {
             app.status.clear();
             ui.ctx().request_repaint();

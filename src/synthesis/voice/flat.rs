@@ -85,7 +85,6 @@ pub struct FlatConditioning {
     pub language: crate::model::Language,
     pub phoneset: String,
     pub style_name: String,
-    pub acoustic_speaker: Option<Vec<f32>>,
     pub acoustic_style: Vec<f32>,
     pub style_extra: Option<f32>,
     pub f0_style: Option<Vec<f32>>,
@@ -93,34 +92,26 @@ pub struct FlatConditioning {
 }
 
 impl FlatVoice {
-    fn neutral_style(&self) -> Option<&FlatStyle> {
-        self.styles.iter().find(|s| s.name == "(default)")
-            .or_else(|| self.styles.iter().find(|s| s.name == "(base)"))
-            .or_else(|| self.styles.first())
-    }
-
-    pub(super) fn vocal_modes(&self) -> impl Iterator<Item = &FlatStyle> {
-        let neutral = self.neutral_style().map(|s| s.name.as_str());
-        self.styles.iter().filter(move |s| s.name != "(base)" && Some(s.name.as_str()) != neutral)
-    }
-
+    /// Select a single existing Flat vocal style. Do not invent interpolation
+    /// or copy a 32D embedding into a 128D Duration input; both operations
+    /// require verified model-specific input contracts.
     pub fn conditioning(&self, style_name: Option<&str>) -> Result<FlatConditioning> {
         let language = crate::model::Language::parse(&self.language)
             .ok_or_else(|| VoiceError::new(format!(
                 "Flat 默认语言暂不支持：{}", self.language
             )))?;
-        let speaker = self.styles.iter().find(|s| s.name == "(base)");
         let style = match style_name {
             Some(name) => self.styles.iter()
                 .find(|style| style.name == name)
                 .ok_or_else(|| VoiceError::new(format!("未找到 Flat 唱法：{name}")))?,
-            None => self.neutral_style()
+            None => self.styles.iter()
+                .find(|style| style.name == "(base)")
+                .or_else(|| self.styles.first())
                 .ok_or_else(|| VoiceError::new("Flat 声库不包含可使用的唱法向量"))?,
         };
-        let alphabet = language.phoneme_alphabet();
-        if let Some(phoneset) = self.phoneset.as_deref()
-            && !phoneset.trim().eq_ignore_ascii_case(alphabet)
-            && !phoneset.trim().eq_ignore_ascii_case(language.phone_set()) {
+        let phoneset = self.phoneset.clone()
+            .unwrap_or_else(|| language.phoneme_alphabet().to_owned());
+        if phoneset != language.phoneme_alphabet() {
             return Err(VoiceError::new(format!(
                 "Flat 的音素字母表 {phoneset} 与默认语言 {} 不匹配",
                 language.id()
@@ -128,9 +119,8 @@ impl FlatVoice {
         }
         Ok(FlatConditioning {
             language,
-            phoneset: alphabet.to_owned(),
+            phoneset,
             style_name: style.name.clone(),
-            acoustic_speaker: speaker.map(|s| s.vector.clone()),
             acoustic_style: style.vector.clone(),
             style_extra: style.extra,
             f0_style: self.f0_style.clone(),
@@ -153,13 +143,12 @@ impl FlatVoice {
     /// Only parses a self-contained text NOFS-JSON file. Model references are
     /// inspectable without reading their contents.
     pub fn open(path: &Path, model_root: Option<&Path>) -> Result<Self> {
-        let inferred_root = Self::nearby_model_root(path);
+        let inferred_root = model_root.is_none()
+            .then(|| Self::nearby_model_root(path))
+            .flatten();
         let local = path.parent().filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let mut roots = Vec::new();
-        for root in model_root.into_iter().chain(inferred_root.as_deref()).chain([local]) {
-            if !roots.contains(&root) { roots.push(root); }
-        }
+        let model_root = model_root.or(inferred_root.as_deref()).unwrap_or(local);
         let value = read_json(path)?;
         let object = value.as_object().ok_or_else(|| {
             VoiceError::new("Flat NOFS-JSON 顶层必须是对象")
@@ -195,13 +184,19 @@ impl FlatVoice {
                 }
                 continue;
             };
-            let path = roots.iter().find_map(|root| locate_model(root, &id, folder));
+            let path = locate_model(model_root, &id, folder);
             models.push(FlatModelReference {
                 role, id, installed: path.is_some(), path,
             });
         }
-        for model in &models {
-            if !model.installed { notes.push(format!("未定位到 {} 模型 {}", model.role, model.id)); }
+        if !model_root.is_dir() {
+            notes.push(format!("Flat 模型目录不存在：{}", model_root.display()));
+        } else {
+            for model in &models {
+                if !model.installed {
+                    notes.push(format!("未定位到 {} 模型 {}", model.role, model.id));
+                }
+            }
         }
 
         let styles = match object.get("styles") {
@@ -247,9 +242,6 @@ impl FlatVoice {
             Some(Value::Array(_)) => return Err(VoiceError::new("Flat styles 超过 256 项上限")),
             Some(_) => return Err(VoiceError::new("Flat styles 必须是数组")),
         };
-        if !styles.is_empty()&&!styles.iter().any(|style|matches!(style.name.as_str(),"(base)"|"(default)")){
-            notes.push("Flat 未声明 (default) 或 (base) 音色；使用首个记录向量作为基础音色。".to_owned());
-        }
         let pitch = optional_vector(object, "pitch", 32)?;
         let timing = optional_vector(object, "timing", 128)?;
         let f0_style = optional_vector(object, "f0_style", 32)?;
@@ -280,11 +272,15 @@ impl FlatVoice {
             if ancestor.file_name()
                 .is_some_and(|name| name.eq_ignore_ascii_case("databases"))
             {
-                if let Some(root) = model_folder(ancestor.parent()?, "models") { return Some(root); }
+                let root = ancestor.parent()?.join("models");
+                if root.is_dir() {
+                    return Some(root);
+                }
                 break;
             }
         }
-        model_folder(path.parent()?, "models")
+        let local = path.parent()?.join("models");
+        local.is_dir().then_some(local)
     }
 }
 
@@ -299,7 +295,7 @@ impl FlatManifest {
         let model_types = text_array(object, "model_types")?;
         let phonesets = text_array(object, "phonesets")?;
         let mut notes = Vec::new();
-        if !model_types.is_empty() && model_ids.len() != model_types.len() {
+        if model_ids.len() != model_types.len() {
             notes.push(format!(
                 "config.json 的 models ({}) 与 model_types ({}) 数量不一致",
                 model_ids.len(), model_types.len()
@@ -320,7 +316,7 @@ impl FlatManifest {
                 notes.push(format!("model_types[{index}] 包含不支持的角色字符"));
             }
         }
-        notes.push("NOFS 是未解析或不完整的二进制资源；仅解析相邻 config.json".to_owned());
+        notes.push("info.nofs 是未解析的二进制资源；仅解析相邻 config.json".to_owned());
         Ok(Self {
             name: optional_text(object, "name")?.unwrap_or("SV Flat Package").to_owned(),
             version: version(object)?,
@@ -422,14 +418,6 @@ fn verify_model_id(text: &str, field: &str) -> Result<String> {
     Ok(text.to_ascii_lowercase())
 }
 
-fn model_folder(root: &Path, name: &str) -> Option<PathBuf> {
-    let exact = root.join(name);
-    if exact.is_dir() { return Some(exact); }
-    fs::read_dir(root).ok()?.flatten()
-        .find(|entry| entry.file_name().eq_ignore_ascii_case(name) && entry.path().is_dir())
-        .map(|entry| entry.path())
-}
-
 /// Read-only discovery of locally installed model dependencies, not a
 /// statement that any Flat stage can be executed by this synthesizer.
 pub(in crate::synthesis::voice) fn locate_model(
@@ -447,7 +435,7 @@ pub(in crate::synthesis::voice) fn locate_model(
     ];
     let extension_name = format!("{id}.dnni");
     for parent in std::iter::once(root.to_path_buf())
-        .chain(folders.into_iter().filter_map(|folder| model_folder(root, folder)))
+        .chain(folders.into_iter().map(|folder| root.join(folder)))
     {
         for name in [extension_name.as_str(), id] {
             let direct = parent.join(name);
@@ -536,19 +524,6 @@ mod v200_tests {
         assert_eq!(joyful.acoustic_style[0], 1.0);
         assert_eq!(joyful.language, crate::model::Language::Japanese);
         assert!(voice.conditioning(Some("does-not-exist")).is_err());
-        let profile=voice.render_profile().unwrap();
-        assert_eq!(profile.neutral,vec![0.;32]);
-        assert_eq!(profile.speaker.as_deref(),Some(vec![0.;32].as_slice()));
-        assert_eq!(profile.variants,vec![("Joyful".into(),vec![1.;32])]);
-        assert_eq!(profile.style_extra,vec![("(base)".into(),None),("Joyful".into(),Some(5.))]);
-        let mut nonzero=voice.clone();
-        nonzero.styles.push(FlatStyle{name:"(default)".into(),vector:vec![0.75;32],extra:None});
-        let profile=nonzero.render_profile().unwrap();
-        assert_eq!(profile.neutral,vec![0.75;32]);
-        assert_eq!(profile.speaker.as_deref(),Some(vec![0.;32].as_slice()));
-        assert_eq!(profile.variants,vec![("Joyful".into(),vec![1.;32])]);
-        nonzero.styles[1].vector.pop();
-        assert!(nonzero.render_profile().is_err());
     }
 
     #[test]

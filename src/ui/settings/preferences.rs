@@ -193,21 +193,9 @@ pub struct VocalModePreset {
     pub name:String,
     pub modes:std::collections::BTreeMap<String,[f64;3]>,
     pub components:[bool;3],
-    /// Absent in older preferences: every saved mode used the family mask.
-    #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]
-    pub component_masks:std::collections::BTreeMap<String,[bool;3]>,
 }
 
 impl VocalModePreset{
-    pub fn valid_for_support(&self,voice:&crate::synthesis::settings::VoiceSelection,styles:&[String],components:[bool;3],support:&std::collections::BTreeMap<String,[bool;3]>)->bool{
-        self.valid_for(voice,styles,components)
-            && (self.component_masks.is_empty()||self.component_masks.len()==styles.len())
-            && styles.iter().all(|name|{
-                let mask=self.component_masks.get(name).copied().unwrap_or(self.components);
-                support.get(name)==Some(&mask)&&mask.iter().any(|&enabled|enabled)
-            })
-    }
-
     pub fn valid_for(&self,voice:&crate::synthesis::settings::VoiceSelection,styles:&[String],components:[bool;3])->bool{
         &self.voice==voice&&self.components==components
             &&!self.name.trim().is_empty()&&self.name.len()<=128
@@ -351,7 +339,7 @@ mod preset_scope_tests{
     #[test]
     fn scoped_presets_roundtrip_and_reject_wrong_catalogue(){
         let voice=VoiceSelection{database_id:"example".into(),revision:106};
-        let preset=VocalModePreset{voice:voice.clone(),name:"Soft mix".into(),components:[true;3],component_masks:Default::default(),
+        let preset=VocalModePreset{voice:voice.clone(),name:"Soft mix".into(),components:[true;3],
             modes:std::collections::BTreeMap::from([("Soft".into(),[20.0,40.0,60.0])])};
         let names=vec!["Soft".to_owned()];
         assert!(preset.valid_for(&voice,&names,[true;3]));
@@ -361,13 +349,6 @@ mod preset_scope_tests{
         let mut preferences=Preferences::default();
         preferences.vocal_mode_presets.push(preset.clone());
         let decoded:Preferences=serde_json::from_value(serde_json::to_value(preferences).unwrap()).unwrap();
-        assert_eq!(decoded.vocal_mode_presets,vec![preset.clone()]);
-        let masks=std::collections::BTreeMap::from([("Soft".into(),[false,true,true])]);
-        assert!(!preset.valid_for_support(&voice,&names,[true;3],&masks));
-        let partial=VocalModePreset{component_masks:masks.clone(),..preset};
-        assert!(partial.valid_for_support(&voice,&names,[true;3],&masks));
-        assert!(!partial.valid_for_support(&voice,&names,[true;3],&std::collections::BTreeMap::from([("Soft".into(),[true;3])])));
-        let roundtrip:VocalModePreset=serde_json::from_value(serde_json::to_value(&partial).unwrap()).unwrap();
-        assert_eq!(roundtrip,partial);
+        assert_eq!(decoded.vocal_mode_presets,vec![preset]);
     }
 }

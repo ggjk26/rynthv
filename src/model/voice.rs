@@ -197,28 +197,6 @@ impl VoiceSettings {
             .map_or(VocalModeValues::DEFAULT, |weight| weight.values(enabled))
     }
 
-    /// Resolve vocal-mode inheritance independently of other voice controls.
-    /// A serialized local map, including an explicitly empty map, is the
-    /// effective snapshot even with vocalModeInherited=true (aosumi-rena's
-    /// native_inherited_true_does_not_erase_local_mode regression, MIT).
-    /// Only absent local maps can fall back to the track's modes.
-    pub fn inherits_vocal_modes(extra:&Extra)->bool {
-        let voice=extra.get("voice").and_then(Value::as_object);
-        if voice.is_some_and(|v|v.contains_key("vocalModeParams")){return false;}
-        voice.and_then(|v|v.get("vocalModeInherited")).and_then(Value::as_bool)
-            .unwrap_or_else(||voice.is_none_or(|v|!v.contains_key("vocalModePreset")))
-    }
-
-    pub fn resolve_with_track(extra:&Extra,track:&Extra)->Result<Self,String>{
-        let mut result=Self::resolve(extra)?;
-        if Self::inherits_vocal_modes(extra){
-            let inherited=Self::from_extra(track)?;
-            result.vocal_modes=inherited.vocal_modes;
-            result.vocal_mode_preset=inherited.vocal_mode_preset;
-        }
-        Ok(result)
-    }
-
     /// Missing values use the neutral setting for this reference.
     pub fn resolve(extra: &Extra) -> Result<Self, String> {
         let mut result = Self::from_extra(extra)?;

@@ -7,12 +7,8 @@ use std::{collections::HashSet, fs, path::Path};
 
 #[derive(Serialize)]
 pub(crate) struct FlatRenderProfile {
-    pub(crate) speaker: Option<Vec<f32>>,
-    pub(crate) neutral: Vec<f32>,
-    /// Absolute Flat style rows (the DDS adapter computes the deltas).
+    pub(crate) acoustic: Vec<f32>,
     pub(crate) variants: Vec<(String, Vec<f32>)>,
-    /// Preserve unverified source scalar metadata without applying a gain.
-    pub(crate) style_extra: Vec<(String, Option<f32>)>,
     pub(crate) f0: Vec<f32>,
     pub(crate) duration: Vec<f32>,
 }
@@ -51,18 +47,26 @@ impl FlatVoice {
                 )));
             }
         }
-        let neutral=controls.acoustic_style;
-        if neutral.is_empty()||neutral.iter().any(|v|!v.is_finite())||
-            self.styles.iter().any(|style|style.vector.len()!=neutral.len()||style.vector.iter().any(|v|!v.is_finite())){
-            return Err(VoiceError::new("Flat style vectors have inconsistent dimensions or values"));
-        }
-        let variants=self.vocal_modes().map(|style|(style.name.clone(),style.vector.clone())).collect();
-        let style_extra=self.styles.iter().map(|style|(style.name.clone(),style.extra)).collect();
+        let acoustic = controls.acoustic_style;
+        let variants = self
+            .styles
+            .iter()
+            .filter(|style| style.name != controls.style_name)
+            .map(|style| {
+                // DDS uses deltas from the neutral row. A named mode at
+                // full strength reaches the corresponding Flat vector.
+                let offset = style
+                    .vector
+                    .iter()
+                    .zip(&acoustic)
+                    .map(|(value, base)| value - base)
+                    .collect();
+                (style.name.clone(), offset)
+            })
+            .collect();
         Ok(FlatRenderProfile {
-            speaker: controls.acoustic_speaker,
-            neutral,
+            acoustic,
             variants,
-            style_extra,
             f0: required(controls.f0_style, "f0_style")?,
             duration: required(controls.duration_style, "duration_style")?,
         })

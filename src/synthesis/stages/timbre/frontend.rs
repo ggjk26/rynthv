@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::synthesis::{
     inference::Sequence,
-    stages::f0::{TimedPhone, features::{FeatureRows,FrameFeatureInputs}, frontend::FrontendNote},
+    stages::f0::{TimedPhone, features::FrameFeatureInputs, frontend::FrontendNote},
     voice::{Result, VoiceError},
 };
 
@@ -22,9 +22,9 @@ pub struct TimbreRequest<'a> {
     /// The duration model's paired boundary/transition predictions.
     pub phone_impulses: Option<&'a [Option<PhoneImpulse>]>,
     pub frame_controls: Option<&'a [FrameControl]>,
-    /// Full-rate weights in model style order. Modern SV2: primary is
-    /// pronunciation (PPG/frontend), secondary is timbre (refinement).
-    /// Acoustic A and DDS retain their own explicit request conventions.
+    /// Full-rate weights in model style order. For native SV2, primary is
+    /// timbre (first sampler), secondary is pronunciation (refinement).
+    /// DDS callers retain their own family-specific ordering.
     pub primary_style_weights: Option<&'a Sequence>,
     pub secondary_style_weights: Option<&'a Sequence>,
     pub requested_frame: usize,
@@ -66,7 +66,7 @@ impl<'tree> TimbreNetwork<'tree> {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("timbre.render_prepared");
         let frames =
-            Arc::new(self.prepare_frame_features_with_styles(request.notes, request.phones, features,request.primary_style_weights)?);
+            Arc::new(self.prepare_frame_features(request.notes, request.phones, features)?);
         self.start_prepared(request, config, frames)?
             .collect_until(end_frame)
     }
@@ -78,23 +78,6 @@ impl<'tree> TimbreNetwork<'tree> {
         phones: &[TimedPhone],
         features: &PreparedTimbreFeatures,
     ) -> Result<PreparedTimbreFrames> {
-        self.prepare_frame_features_with_styles(notes,phones,features,None)
-    }
-
-    /// A 16-child model may receive its pronunciation embedding through the
-    /// frame projection rather than a separate PPG sampler input.
-    pub(crate) fn supports_pronunciation_style(&self)->bool{
-        matches!(self.layout.architecture,super::TimbreArchitecture::Nineteen{..})
-            || self.feature_network.configuration().condition_channels!=0
-    }
-
-    pub(crate) fn prepare_frame_features_with_styles(
-        &self,
-        notes:&[FrontendNote],
-        phones:&[TimedPhone],
-        features:&PreparedTimbreFeatures,
-        pronunciation:Option<&Sequence>,
-    )->Result<PreparedTimbreFrames>{
         let input = self.feature_inputs(notes, phones)?;
         let feature_config = input.network.configuration();
         if feature_config.frame_channels != 128 {
@@ -126,8 +109,6 @@ impl<'tree> TimbreNetwork<'tree> {
         };
         let note_durations = convert(&input.notes.frame_counts)?;
         let positions = convert(&input.notes.frame_positions)?;
-        let frames=input.notes.frame_positions.len();
-        let frame_style=feature_style_rows(&self.styles,feature_config.condition_channels,frames,pronunciation)?;
         let expanded = input.network.expand_encoding(
             &FrameFeatureInputs {
                 notes: &input.normalized_notes,
@@ -137,7 +118,7 @@ impl<'tree> TimbreNetwork<'tree> {
                 note_positions: &positions,
                 phone_durations: &input.phone_durations,
             },
-            frame_style.as_ref().map(|rows|FeatureRows{rows:rows.frames,width:rows.channels,values:&rows.values}),
+            None,
         )?;
         Ok(PreparedTimbreFrames::new(
             expanded,
@@ -206,28 +187,5 @@ impl<'tree> TimbreNetwork<'tree> {
             request.primary_style_weights,
             request.secondary_style_weights,
         )
-    }
-}
-
-// Match the actual feature condition width. A model with no condition slot
-// must never receive fabricated pronunciation data or a zero-width sequence.
-fn feature_style_rows(styles:&super::TimbreStyles,width:usize,frames:usize,weights:Option<&Sequence>)->Result<Option<Sequence>>{
-    if width==0{return Ok(None);}
-    if width!=styles.neutral.len(){return Err(VoiceError::new("Timbre frame style differs from feature condition width"));}
-    let positions:Vec<_>=(0..frames).collect();
-    styles.sample_frames(weights,frames,&positions).map(Some)
-}
-
-#[cfg(test)]
-mod style_condition_tests{
-    use super::*;
-    #[test]
-    fn feature_condition_uses_neutral_or_pronunciation_at_absolute_frames(){
-        let styles=super::super::TimbreStyles{neutral:Arc::from([1.0f32,2.0]),variants:vec![Arc::from([4.0f32,-2.0])]};
-        let weights=Sequence::new(3,1,vec![0.,0.5,1.]).unwrap();
-        assert!(feature_style_rows(&styles,0,3,Some(&weights)).unwrap().is_none());
-        assert!(feature_style_rows(&styles,3,3,None).is_err());
-        assert_eq!(feature_style_rows(&styles,2,3,None).unwrap().unwrap().values,vec![1.,2.,1.,2.,1.,2.]);
-        assert_eq!(feature_style_rows(&styles,2,3,Some(&weights)).unwrap().unwrap().values,vec![1.,2.,3.,1.,5.,0.]);
     }
 }

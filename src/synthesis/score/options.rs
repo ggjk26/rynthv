@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::{
     model::{
         Automation, Extra, Language, NoteMode, NotePerformance, Parameter, PhonemeAttributes,
-        PhonemeParameter, VoiceParameter, VoiceSettings, database_language,
+        PhonemeParameter, VocalModeComponent, VoiceParameter, VoiceSettings, database_language,
         pitch::PitchControl,
     },
     synthesis::{
@@ -314,12 +314,17 @@ fn validate_vocal_modes(value: &Value, scope: &str) -> Result<()> {
         if values.is_number() {
             continue;
         }
-        if !values.is_object(){
+        let Some(values) = values.as_object() else {
             return unsupported(format!("{scope} non-object vocal mode {name}"));
+        };
+        for key in values.keys() {
+            if !VocalModeComponent::ALL
+                .iter()
+                .any(|component| component.key() == key)
+            {
+                return unsupported(format!("{scope} vocal mode {name}.{key}"));
+            }
         }
-        // VoiceSettings validates the known numeric components. Unknown
-        // per-mode extensions survive SVP/RVP roundtrips but are never
-        // forwarded to the model; they must not mute an entire phrase.
     }
     Ok(())
 }
@@ -611,31 +616,5 @@ mod pitch_automation_compat_tests {
         }
         let curve = Automation { points: vec![(0, 3.0)], ..Automation::default() };
         assert!(validate_automation(&curve, Parameter::Tension.range(), Parameter::Tension.key()).is_err());
-    }
-}
-
-#[cfg(test)]
-mod mode_extension_tests{
-    use super::*;
-    use crate::{model::{Project,Note,QUARTER},synthesis::plan::Planner};
-    #[test]
-    fn future_mode_fields_are_preserved_but_not_sent_to_synthesis(){
-        let mut project=Project::default();
-        project.tracks[0].main_group.notes.push(Note::new(0,QUARTER,60));
-        let voice=serde_json::json!({"vocalModeParams":{"Soft":{"pitch":20,"timbre":70,"futureComponent":{"weight":40}},"Unknown":{"futureComponent":true}}});
-        project.tracks[0].main_ref.extra.insert("voice".into(),voice.clone());
-        let mut planner=Planner::default();
-        let plan=planner.update(&project,1,|_|None);
-        let input=&plan.requests.values().next().unwrap().input;
-        for family in [VoiceFamily::Sv1,VoiceFamily::Sv2Compatible,VoiceFamily::Sv2]{
-            validate_owner(input,family).unwrap();
-        }
-        let settings=VoiceSettings::from_extra(&input.voice.instance_options).unwrap();
-        assert_eq!(settings.style("Soft",[true;3]).timbre,70.);
-        assert_eq!(settings.style("Unknown",[true;3]),crate::model::VocalModeValues::DEFAULT);
-        assert_eq!(project.tracks[0].main_ref.extra["voice"],voice);
-        let mut malformed=input.as_ref().clone();
-        malformed.voice.instance_options.get_mut("voice").unwrap()["vocalModeParams"]["Soft"]["pitch"]=serde_json::json!("bad");
-        assert!(validate_owner(&malformed,VoiceFamily::Sv2).is_err());
     }
 }
