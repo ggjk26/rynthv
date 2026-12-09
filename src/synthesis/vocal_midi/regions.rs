@@ -178,6 +178,43 @@ mod tests {
         assert!((loaded.time.seconds_at(vocals[1].notes[0].onset)-6.5).abs()<0.005);
     }
     #[test]
+    fn silent_region_does_not_discard_other_regions_and_native_import_keeps_f0(){
+        let scratch=qwen::Scratch::new().unwrap();
+        let path=scratch.0.join("song.wav");
+        let mut samples=vec![0.0_f32;48000*2];
+        for i in 0..samples.len(){
+            let t=i as f64/48000.0;
+            if t<0.5 || t>=1.0 {
+                samples[i]=0.4*(std::f64::consts::TAU*440.0*t).sin() as f32;
+            }
+        }
+        let audio=RenderedAudio::new(48000,0.0,crate::synthesis::audio::ChannelLayout::Mono,samples).unwrap();
+        save_wav(&path,&audio).unwrap();
+        let regions=[region(0.0,0.5,120.0),region(0.5,1.0,150.0),region(1.003,2.0,180.0)];
+        let result=transcribe(&qwen::Config::default(),&path,None,&regions,Options::default(),&AtomicBool::new(false)).unwrap();
+        assert_eq!(result.midi.tracks.len(),3);
+        assert!(result.midi.tracks[1].notes.is_empty());
+        assert!(result.sections[1].transcription.is_none());
+        assert!(result.midi.warnings.iter().any(|s|s.contains("Region 2")));
+        let mut project=crate::model::Project::default();
+        project.time.tempo[0].bpm=90.0;
+        project.time.start_time_seconds=2.0;
+        let before=project.clone();
+        let mut editor=crate::editor::Editor::new(project);
+        let summary=editor.import_vocal_regions(&result,1.0,false).unwrap();
+        assert_eq!(summary.tracks,2);
+        assert_eq!(editor.project.time,before.time);
+        assert_eq!(editor.project.library.len(),before.library.len()+2);
+        assert!(editor.project.library.iter().skip(before.library.len()).all(|g|!g.pitch_controls.is_empty()));
+        let reference=&editor.project.tracks.last().unwrap().groups[0];
+        assert!(editor.project.time.seconds_at(reference.blick_offset)>=3.0029);
+        editor.undo();
+        assert_eq!(editor.project,before);
+        editor.redo();
+        assert_eq!(editor.project.tracks.len(),before.tracks.len()+2);
+    }
+
+    #[test]
     fn invalid_regions_and_boundary_lyrics() {
         assert!(validate(&[region(0.0,4.0,120.0),region(3.0,6.0,120.0)]).is_err());
         assert!(validate(&[region(0.0,4.0,f64::NAN)]).is_err());

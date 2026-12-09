@@ -2,7 +2,7 @@
 use crate::{app::{MidiImport,MidiImportMode,MidiImportPhase}, model::TimeAxis,
     synthesis::vocal_midi::{self,Options,qwen,regions::{self,Region,RegionResult}}, ui::settings::UiLanguage};
 use eframe::egui::*;
-use std::{path::Path, sync::{Arc, atomic::{AtomicBool,Ordering}, mpsc::{self,Receiver,TryRecvError}}};
+use std::{path::{Path,PathBuf}, sync::{Arc, atomic::{AtomicBool,Ordering}, mpsc::{self,Receiver,TryRecvError}}};
 
 #[derive(Default)]
 pub(super) struct Tool {
@@ -12,20 +12,48 @@ pub(super) struct Tool {
     result:Option<RegionResult>,
     strength:Option<f32>,
     phone_timing:bool,
+    preview_path:Option<PathBuf>,
+    preview_job:Option<(Receiver<Result<Preview,String>>,Arc<AtomicBool>)>,
+    preview:Option<Preview>,
+    preview_error:Option<String>,
     error:Option<String>,
     progress:qwen::ProgressSink,
+}
+struct Preview { duration:f64, peaks:Vec<f32> }
+fn preview_audio(path:&Path,cancel:&AtomicBool)->Result<Preview,String>{
+    let pcm=crate::synthesis::instrumental::load_review_pcm(path,cancel)?;
+    let channels=pcm.layout().channels();
+    let frames=pcm.frames();
+    let count=2048.min(frames);
+    let mut peaks=Vec::with_capacity(count);
+    for i in 0..count{
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+        let start=i*frames/count*channels;
+        let end=(i+1)*frames/count*channels;
+        peaks.push(pcm.samples()[start..end].iter().fold(0.0_f32,|p,s|p.max(s.abs())));
+    }
+    let peak=peaks.iter().copied().fold(0.0_f32,f32::max).max(1e-6);
+    for p in &mut peaks{*p/=peak;}
+    Ok(Preview{duration:pcm.duration_seconds(),peaks})
 }
 pub(super) enum Output {
     Midi(MidiImport),
     Native(RegionResult,f32,bool),
 }
 impl Drop for Tool {
-    fn drop(&mut self){if let Some((_,cancel))=&self.job{cancel.store(true,Ordering::Relaxed);}}
+    fn drop(&mut self){if let Some((_,cancel))=&self.job{cancel.store(true,Ordering::Relaxed);}if let Some((_,cancel))=&self.preview_job{cancel.store(true,Ordering::Relaxed);}}
 }
 impl Tool {
     pub(super) fn busy(&self)->bool{self.job.is_some()}
     pub(super) fn clear_result(&mut self){self.result=None;self.error=None;}
     pub(super) fn poll(&mut self){
+        if let Some((rx,_))=&self.preview_job{
+            let result=match rx.try_recv(){Ok(r)=>Some(r),Err(TryRecvError::Empty)=>None,Err(TryRecvError::Disconnected)=>Some(Err("Audio preview worker stopped".into()))};
+            if let Some(result)=result{
+                self.preview_job=None;
+                match result{Ok(p)=>self.preview=Some(p),Err(e)=>self.preview_error=Some(e)}
+            }
+        }
         let Some((rx,_))=&self.job else{return;};
         let result=match rx.try_recv(){
             Ok(r)=>r,Err(TryRecvError::Empty)=>return,
@@ -39,7 +67,35 @@ impl Tool {
         ui.separator();
         if ui.checkbox(&mut self.enabled,t("手动分段识别（变速 BPM）","Manual recognition regions (variable BPM)","手動区間認識（可変 BPM）")).changed(){self.clear_result();}
         if !self.enabled{return;}
-        if self.regions.is_empty(){self.regions.push(Region{start:0.0,end:30.0,bpm:options.bpm,min_ms:options.min_ms,lyrics:String::new()});}
+        if self.preview_path.as_deref()!=audio {
+            if let Some((_,cancel))=self.preview_job.take(){cancel.store(true,Ordering::Relaxed);}
+            self.preview_path=audio.map(Path::to_owned);self.preview=None;self.preview_error=None;
+            self.regions.clear();self.clear_result();
+            if let Some(path)=self.preview_path.clone(){
+                let(tx,rx)=mpsc::channel();let cancel=Arc::new(AtomicBool::new(false));let worker=cancel.clone();let ctx=ui.ctx().clone();
+                match std::thread::Builder::new().name("vocal-region-waveform".into()).spawn(move||{
+                    let _=tx.send(preview_audio(&path,&worker));ctx.request_repaint();
+                }){Ok(_)=>self.preview_job=Some((rx,cancel)),Err(e)=>self.preview_error=Some(e.to_string())}
+            }
+        }
+        if self.preview_job.is_some(){ui.spinner();ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));}
+        if let Some(e)=&self.preview_error{ui.colored_label(Color32::LIGHT_RED,e);}
+        if let Some(p)=&self.preview{ui.label(format!("{}: {:.3} s",t("音频总时长","Audio duration","音声の長さ"),p.duration));}
+        if self.regions.is_empty() && self.preview_job.is_none(){
+            let end=self.preview.as_ref().map_or(30.0,|p|p.duration.min(900.0));
+            self.regions.push(Region{start:0.0,end,bpm:options.bpm,min_ms:options.min_ms,lyrics:String::new()});
+        }
+        if ui.add_enabled(self.preview.is_some(),Button::new(t("重置为全曲区段","Reset to full audio","全音声区間に戻す"))).clicked(){
+            let duration=self.preview.as_ref().unwrap().duration;
+            self.regions.clear();
+            let mut start=0.0;
+            while start<duration && self.regions.len()<64{
+                let end=(start+900.0_f64).min(duration);
+                self.regions.push(Region{start,end,bpm:options.bpm,min_ms:options.min_ms,lyrics:String::new()});
+                start=end;
+            }
+            self.clear_result();
+        }
         ui.weak(t("按原音频秒数设置区间，按时间顺序排列，不可重叠。每段独立识别并输出一条音轨；未选区域不识别。","Enter original audio times in seconds, ordered without overlap. Each region is recognized independently and exported to one track; gaps are skipped.","元音声の秒数で重複しない区間を設定。各区間を独立認識し、別トラックに出力します。"));
         ui.weak(t("每段可设最短音符时长（快速说唱可调低）。已知歌词请分段填写；外置对齐文件优先。","Set minimum note length per region (lower for fast rap). Enter known lyrics per region; external alignment takes priority.","区間ごとに最短ノートを設定。既知歌詞は区間別に入力。外部アラインメントを優先します。"));
         let mut remove=None;let mut changed=false;
@@ -62,18 +118,22 @@ impl Tool {
             });
         }
         if let Some(i)=remove{self.regions.remove(i);changed=true;}
-        if ui.add_enabled(self.regions.len()<64,Button::new(t("添加下一段","Add next region","次の区間を追加"))).clicked(){
-            let start=self.regions.last().map_or(0.0,|r|r.end);
-            self.regions.push(Region{start,end:start+30.0,bpm:options.bpm,min_ms:options.min_ms,lyrics:String::new()});changed=true;
+        let next_start=self.regions.last().map_or(0.0,|r|r.end);
+        let next_end=self.preview.as_ref().map_or(next_start+30.0,|p|(next_start+30.0).min(p.duration));
+        if ui.add_enabled(self.regions.len()<64&&next_end-next_start>=0.05,Button::new(t("添加下一段","Add next region","次の区間を追加"))).clicked(){
+            self.regions.push(Region{start:next_start,end:next_end,bpm:options.bpm,min_ms:options.min_ms,lyrics:String::new()});changed=true;
         }
         if changed{self.clear_result();}
-        let validation=regions::validate(&self.regions);
+        let validation=regions::validate(&self.regions).and_then(|()|{
+            if self.preview.as_ref().is_some_and(|p|self.regions.iter().any(|r|r.end>p.duration+0.5/48000.0)){
+                Err(t("区段超出音频总时长","Region exceeds audio duration","区間が音声の長さを超えています").into())
+            }else{Ok(())}
+        });
         if validation.is_ok(){
-            // Click any selected region to split it at that original song time.
-            // This is a time ruler, not a decoded waveform.
-            let duration=self.regions.last().map_or(1.0,|r|r.end).max(1.0);
+            // Click any selected region to split it at the original song time.
+            let duration=self.preview.as_ref().map_or_else(||self.regions.last().map_or(1.0,|r|r.end),|p|p.duration).max(0.05);
             ui.weak(t("时间轴：点击区段内部进行分割","Timeline: click inside a region to split it","タイムライン：区間内をクリックして分割"));
-            let (rect,response)=ui.allocate_exact_size(vec2(ui.available_width().max(1.0),46.0),Sense::click());
+            let (rect,response)=ui.allocate_exact_size(vec2(ui.available_width().max(1.0),88.0),Sense::click());
             let painter=ui.painter_at(rect);
             painter.rect_filled(rect,3.0,ui.visuals().extreme_bg_color);
             let colors=[Color32::from_rgb(60,126,158),Color32::from_rgb(132,95,166),Color32::from_rgb(61,135,106)];
@@ -83,6 +143,18 @@ impl Tool {
                 painter.rect_filled(rr,2.0,colors[i%colors.len()]);
                 if rr.width()>48.0{
                     painter.text(rr.center(),Align2::CENTER_CENTER,format!("#{} · {}",i+1,r.bpm),FontId::proportional(11.0),Color32::WHITE);
+                }
+            }
+            if let Some(p)=&self.preview{
+                let mid=rect.top()+(rect.height()-13.0)*0.5;
+                let half=(rect.height()-17.0)*0.5;
+                let columns=(rect.width() as usize).clamp(1,2048).min(p.peaks.len());
+                for i in 0..columns{
+                    let a=i*p.peaks.len()/columns;
+                    let b=(i+1)*p.peaks.len()/columns;
+                    let peak=p.peaks[a..b].iter().copied().fold(0.0_f32,f32::max);
+                    let x=rect.left()+rect.width()*(i as f32+0.5)/columns as f32;
+                    painter.line_segment([pos2(x,mid-peak*half),pos2(x,mid+peak*half)],Stroke::new(1.0,Color32::from_white_alpha(120)));
                 }
             }
             painter.text(rect.left_bottom(),Align2::LEFT_BOTTOM,"0 s",FontId::proportional(10.0),ui.visuals().text_color());
@@ -106,7 +178,8 @@ impl Tool {
             }
         }
         if let Err(e)=&validation{ui.colored_label(Color32::LIGHT_RED,e);}
-        let ready=validation.is_ok()&&self.regions.iter().all(|r|config.pipeline_can_start(labels.is_some(),config.enabled&&labels.is_none()&&!r.lyrics.trim().is_empty()));
+        let ready=validation.is_ok()&&self.preview_job.is_none()&&self.regions.iter().all(|r|config.pipeline_can_start(labels.is_some(),config.enabled&&labels.is_none()&&!r.lyrics.trim().is_empty()));
+        if !ready&&validation.is_ok()&&self.preview_job.is_none(){ui.weak(t("请检查各段所需模型、Python 环境及歌词语言。","Check each region's models, Python environment and lyric language.","各区間のモデル・Python・歌詞言語を確認してください。"));}
         if ui.add_enabled(ready&&audio.is_some()&&!self.busy(),Button::new(t("开始分段识别","Recognize regions","区間認識を開始"))).clicked(){
             let Some(audio)=audio.map(Path::to_owned) else{return;};
             let labels=labels.map(Path::to_owned);let config=config.clone();let regions=self.regions.clone();
