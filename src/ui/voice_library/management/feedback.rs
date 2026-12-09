@@ -65,22 +65,6 @@ pub(super) fn diagnostics(app: &App, ui: &mut Ui, entry: &VoiceCatalogEntry) {
             ),
         );
         if let Some(prepared) = voice.preparation() {
-            let summary=prepared.summary();
-            if let Some(values)=&summary.vocal_mode_normalization{
-                ui.collapsing(lang.text("唱法归一化诊断（未应用）","Vocal-mode normalization (diagnostic only)","歌唱スタイル正規化（診断のみ）"),|ui|{
-                    weak(ui,lang.text("模型原始系数，尚未确认最终音量补偿位置；当前不改变音频。","Stored model coefficients; output gain placement is unverified. Audio is unchanged.","モデル内係数。出力ゲインの適用位置は未確認のため音声には反映しません。"));
-                    for (name,value) in values{
-                        weak(ui,format!("{name}: {value:.6}"));
-                    }
-                    if ui.button(lang.text("复制系数","Copy coefficients","係数をコピー")).clicked(){
-                        let report=values.iter().map(|(name,value)|format!("{name}: {value}")).collect::<Vec<_>>().join("\n");
-                        ui.ctx().copy_text(report);
-                    }
-                });
-            }
-            if let Some(error)=&summary.vocal_mode_normalization_error{
-                ui.collapsing(lang.text("唱法归一化诊断","Vocal-mode normalization diagnostic","歌唱スタイル正規化診断"),|ui|weak(ui,error));
-            }
             let mut affine = 0;
             let mut unary = 0;
             let mut other = 0;
