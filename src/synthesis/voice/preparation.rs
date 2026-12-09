@@ -35,6 +35,10 @@ pub struct PreparationSummary {
     /// individual score's supported options.
     pub stage_programs_available: bool,
     pub stage_preparation_error: Option<String>,
+    /// Model-owned normalization metadata, for local diagnostics only.
+    /// No gain is applied until its role in the output chain is verified.
+    pub vocal_mode_normalization: Option<Vec<(String,f32)>>,
+    pub vocal_mode_normalization_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -105,6 +109,11 @@ impl PreparedVoice {
         self.summary.get_or_init(|| {
             let stage_preparation_error =
                 self.prepare_stages().err().map(|error| error.to_string());
+            let (vocal_mode_normalization,vocal_mode_normalization_error)=
+                match self.acoustic_normalization_metadata(){
+                    Ok(values)=>(values,None),
+                    Err(error)=>(None,Some(error.to_string())),
+                };
             PreparationSummary {
                 files: self
                     .files
@@ -123,6 +132,8 @@ impl PreparedVoice {
                     .collect(),
                 stage_programs_available: stage_preparation_error.is_none(),
                 stage_preparation_error,
+                vocal_mode_normalization,
+                vocal_mode_normalization_error,
             }
         })
     }
@@ -183,6 +194,22 @@ impl PreparedVoice {
             return Ok(profile.variants.iter().map(|(name,_)|name.clone()).collect());
         }
         model_acoustic_style_names(self.model("timbre")?,&self.style_names)
+    }
+
+    /// Reference: aosumi-rena/rynthv db458cd, vocal_modes::for_phrase.
+    /// The second acoustic style child is read only for R3 voices and only
+    /// when its shape and serialized names match. SV1/Flat are excluded.
+    fn acoustic_normalization_metadata(&self)->Result<Option<Vec<(String,f32)>>>{
+        if self.family==VoiceFamily::Sv1||self.flat_profile.is_some(){return Ok(None);}
+        let tree=self.model("timbre")?;
+        let names=self.acoustic_style_names()?;
+        if names.is_empty(){return Ok(None);}
+        let root=tree.node(tree.root_index())?;
+        let slot=*root.children.get(1).ok_or_else(||VoiceError::new("Missing acoustic style node"))?;
+        let node=tree.node(slot)?;
+        let index=*node.children.get(1).ok_or_else(||VoiceError::new("Missing acoustic normalization node"))?;
+        let coefficients=tree.tensor(index)?.vector().ok_or_else(||VoiceError::new("Acoustic normalization is not a vector"))?;
+        normalization_pairs(names,coefficients).map(Some)
     }
 
     /// True model-owned availability, in Pitch/Timbre/Pronunciation order.
@@ -319,6 +346,13 @@ fn model_acoustic_style_names(tree:&PreparedTree,configured:&[String])->Result<V
     }
 }
 
+fn normalization_pairs(names:Vec<String>,coefficients:&[f32])->Result<Vec<(String,f32)>>{
+    if names.len()!=coefficients.len()||coefficients.iter().any(|v|!v.is_finite()){
+        return Err(VoiceError::new("Acoustic normalization metadata differs from its named basis"));
+    }
+    Ok(names.into_iter().zip(coefficients.iter().copied()).collect())
+}
+
 fn mode_support(public:&[String],pitch:&[String],acoustic:&[String],family:VoiceFamily)
     ->std::collections::BTreeMap<String,[bool;3]> {
     public.iter().chain(pitch).chain(acoustic).map(|name|{
@@ -344,6 +378,14 @@ mod acoustic_style_tests{
             plain(vec![0,1,2]),plain(vec![]),Record{bytes,children:vec![3,4]},
             plain(vec![0,5])];
         PreparedTree::prepare_embedded_records(records.into()).unwrap()
+    }
+    #[test]
+    fn normalization_metadata_has_exact_model_order_and_valid_values(){
+        let names=vec!["Powerful".into(),"Soft".into()];
+        let actual=normalization_pairs(names.clone(),&[0.25,-0.5]).unwrap();
+        assert_eq!(actual,vec![("Powerful".into(),0.25),("Soft".into(),-0.5)]);
+        assert!(normalization_pairs(names.clone(),&[0.25]).is_err());
+        assert!(normalization_pairs(names,&[0.25,f32::NAN]).is_err());
     }
     #[test]
     fn mode_components_follow_each_model_not_voice_generation_alone(){
