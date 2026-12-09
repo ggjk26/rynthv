@@ -76,6 +76,11 @@ impl Parameter {
     pub(crate) fn synthesis_range(self) -> (f64, f64) {
         match self {
             Self::Pitch => (-12700.0, 12700.0),
+            // Voice-panel and group/track envelopes are additive. Keep the
+            // individual editor range, but do not clip their combined value.
+            // Three independent inputs (panel, group and track) may each
+            // contribute +/-1. Only clamp after adding the ensemble offset.
+            Self::Gender => (-3.0, 3.0),
             _ => self.range(),
         }
     }

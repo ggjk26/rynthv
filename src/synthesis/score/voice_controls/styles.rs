@@ -91,7 +91,7 @@ mod tests{
         let mut styles=BTreeMap::new();
         styles.insert("Joyfu".into(),VocalModeValues{pitch:100.,timbre:100.,pronunciation:100.});
         styles.insert("Soft".into(),VocalModeValues{pitch:20.,timbre:40.,pronunciation:60.});
-        let controls=PreparedVoiceControls{scalars:[0.;5],tuning_semitones:0.,styles,automations:None,family:VoiceFamily::Sv2,singing_style:None};
+        let controls=PreparedVoiceControls{scalars:[0.;5],ensemble_gender:0.,tuning_semitones:0.,styles,automations:None,family:VoiceFamily::Sv2,singing_style:None};
         for component in VocalModeComponent::ALL{
             assert!(controls.sample_styles(&["Other".into()],component,0.,0.005,4).unwrap().is_none());
             assert!(controls.sample_styles(&[],component,0.,0.005,4).unwrap().is_none());

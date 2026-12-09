@@ -63,8 +63,11 @@ pub(super) struct SpectralControlFilter {
     frequencies: Vec<f32>,
     magnitudes: Vec<f32>,
     warped: Vec<f32>,
+    // Exact frame-control keys: cached coefficients never depend on F0 or audio history.
+    warp_ratio: Option<f32>,
+    warp_positions: Vec<f32>,
+    noise_gain_inputs: Option<(f32,f32)>,
     noise_gains: Vec<f32>,
-    noise_gain_inputs: Option<(f32, f32)>,
 }
 
 impl SpectralControlFilter {
@@ -79,22 +82,37 @@ impl SpectralControlFilter {
                 .collect(),
             magnitudes: vec![0.0; count],
             warped: vec![0.0; count],
-            noise_gains: Vec::new(),
+            warp_ratio: None,
+            warp_positions: vec![0.0; count],
             noise_gain_inputs: None,
+            noise_gains: Vec::with_capacity(count+1),
         }
     }
 
     pub fn apply(&mut self, spectrum: &mut [Complex], control: SpectralControl) -> Result<()> {
         let voice = control.voice;
+        voice.validate()?;
+        if spectrum.len() != self.frequencies.len() + 1 {
+            return Err(VoiceError::new("Vocoder spectral response size mismatch"));
+        }
         if voice == VoiceControl::default() {
             return Ok(());
         }
         let count = self.frequencies.len();
-        // Do not switch the entire formant warp on at a 1% threshold.
-        // Smoothly introduce it over a small interval, so slow gender
-        // automation cannot produce an abrupt spectral step.
-        let warp_amount = smooth_activation((voice.formant_ratio - 1.0).abs(), 0.02);
-        let warp = warp_amount > 0.0;
+        let reference = crate::synthesis::execution::reference_dsp();
+        // A muted component has no spectral contribution, regardless of
+        // formant or tension controls. Avoid reconstructing its response.
+        let component_gain = match self.component {
+            Component::Primary => voice.primary_gain,
+            Component::Secondary => voice.secondary_gain,
+        };
+        if !reference && component_gain == 0.0 {
+            spectrum.fill([0.0; 2]);
+            return Ok(());
+        }
+        // The ratio already interpolates continuously through unity.
+        // A second activation envelope suppresses small gender changes.
+        let warp = voice.formant_ratio != 1.0;
         let scalar_gain = match self.component {
             Component::Primary if !warp && voice.tension == 0.0 => Some(voice.primary_gain),
             // Loudness applied equally to both branches is a scalar, not a
@@ -114,45 +132,47 @@ impl SpectralControlFilter {
             }
             return Ok(());
         }
+        // Adapt Astra's gain cache without caching model spectra or frame state.
         if matches!(self.component, Component::Secondary) {
-            let gains = (voice.primary_gain, voice.secondary_gain);
+            let gains=(voice.primary_gain,voice.secondary_gain);
             if self.noise_gain_inputs != Some(gains) {
                 self.noise_gains.clear();
-                self.noise_gains.extend(self.frequencies.iter().map(|&frequency| {
-                    secondary_spectral_gain(voice.primary_gain, voice.secondary_gain, frequency)
-                }));
+                self.noise_gains.extend(self.frequencies.iter().map(|&frequency|
+                    secondary_spectral_gain(gains.0,gains.1,frequency)));
                 self.noise_gains.push(voice.secondary_gain);
-                self.noise_gain_inputs = Some(gains);
+                self.noise_gain_inputs=Some(gains);
             }
-            if !warp {
-                for (value, &gain) in spectrum.iter_mut().zip(&self.noise_gains) {
-                    value[0] *= gain;
-                    value[1] *= gain;
+            if !reference && !warp {
+                for (value,&gain) in spectrum.iter_mut().zip(&self.noise_gains) {
+                    value[0]*=gain;
+                    value[1]*=gain;
+                    if !value[0].is_finite() || !value[1].is_finite() {
+                        return Err(VoiceError::new("Vocoder aspiration gain produced a non-finite response"));
+                    }
                 }
-                return validate_response(spectrum);
+                return Ok(());
             }
         }
         for (target, value) in self.magnitudes.iter_mut().zip(&spectrum[..count]) {
             *target = value[0].hypot(value[1]).max(f32::MIN_POSITIVE).ln();
         }
         if warp {
-            // Keep the fundamental and the upper spectrum anchored while the
-            // middle formants move. This changes magnitude, never FFT phase.
-            let last = self.frequencies[count - 1];
-            // Keep anchors strictly ordered even for extreme high notes.
-            let upper = 8000.0_f32.min(last * 0.9);
-            let middle = 4000.0_f32.min(upper * 0.8);
-            let fundamental = control.f0_hz.clamp(0.0, middle * 0.9);
-            let shifted = (middle * voice.formant_ratio)
-                .clamp(fundamental + (upper - fundamental) * 0.001,
-                       upper - (upper - fundamental) * 0.001);
-            let source = [0.0, fundamental, shifted, upper, last];
-            let destination = [0.0, fundamental, middle, upper, last];
-            for (i, &frequency) in self.frequencies.iter().enumerate() {
-                let coordinate = piecewise(&source, &destination, frequency);
-                let warped = uniform(&self.magnitudes,
-                    coordinate * count as f32 / self.nyquist_hz);
-                self.warped[i] = self.magnitudes[i] + warp_amount * (warped - self.magnitudes[i]);
+            // The excitation supplies F0. Anchoring the envelope at F0
+            // freezes low vowel formants (e.g. /i/, /u/) and makes the
+            // transformation fluctuate with vibrato. Anchor only the
+            // sub-bass envelope, independently of the excitation pitch.
+            // A held Gender value reuses the inverse map in every filter frame.
+            // Recompute for every distinct value, so automation is not quantized.
+            if self.warp_ratio != Some(voice.formant_ratio) {
+                let last=self.frequencies[count-1];
+                let (output_hz,input_hz)=formant_anchors(last,voice.formant_ratio);
+                for (position,&frequency) in self.warp_positions.iter_mut().zip(&self.frequencies) {
+                    *position=piecewise(&output_hz,&input_hz,frequency)*count as f32/self.nyquist_hz;
+                }
+                self.warp_ratio=Some(voice.formant_ratio);
+            }
+            for (target,&position) in self.warped.iter_mut().zip(&self.warp_positions) {
+                *target=uniform(&self.magnitudes,position);
             }
         } else {
             self.warped.copy_from_slice(&self.magnitudes);
@@ -185,7 +205,8 @@ impl SpectralControlFilter {
             }
             Component::Secondary => {
                 for (i, value) in spectrum.iter_mut().take(count).enumerate() {
-                    let magnitude = self.warped[i].exp() * self.noise_gains[i];
+                    let gain = self.noise_gains[i];
+                    let magnitude = self.warped[i].exp() * gain;
                     replace_magnitude(value, magnitude);
                 }
                 // At Nyquist the ramp is fully active on the native 48 kHz
@@ -194,15 +215,17 @@ impl SpectralControlFilter {
                 spectrum[count][1] *= voice.secondary_gain;
             }
         }
-        validate_response(spectrum)
+        if spectrum[..=count]
+            .iter()
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err(VoiceError::new(
+                "Vocoder voice controls produced a non-finite response",
+            ));
+        }
+        Ok(())
     }
-}
-
-fn validate_response(spectrum: &[Complex]) -> Result<()> {
-    if spectrum.iter().flatten().any(|value| !value.is_finite()) {
-        return Err(VoiceError::new("Vocoder voice controls produced a non-finite response"));
-    }
-    Ok(())
 }
 
 // Work in relative gain so a track's Loudness cannot alter the noise
@@ -218,15 +241,13 @@ fn secondary_spectral_gain(primary: f32, secondary: f32, frequency: f32) -> f32 
     let secondary = f64::from(secondary);
     let reference = primary.max(secondary * 0.25);
     let ratio = secondary / reference;
+    let amount = ratio.log2().abs().min(1.0);
     let ramp = if ratio >= 1.0 {
         ((frequency - 500.0) / 1500.0).clamp(0.0, 1.0)
     } else {
         ((frequency - 3000.0) / 4000.0).clamp(0.0, 1.0)
     };
-    if ramp == 1.0 {
-        return secondary as f32;
-    }
-    let amount = ratio.log2().abs().min(1.0);
+    if ramp == 1.0 { return secondary as f32; }
     let presence = (primary / (secondary * 0.25)).min(1.0);
     let weight = 1.0 - (1.0 - f64::from(ramp)) * 0.3 * amount * presence;
     (reference * ratio.powf(weight)) as f32
@@ -256,6 +277,21 @@ fn adjusted_shape(shape: f32, control: f32) -> f32 {
         difference
     };
     (((difference + original + 6.7906) / -3.1276).exp() - 0.0749).clamp(0.1, 3.0)
+}
+
+// Inverse map: at the shifted output resonance, read the original
+// resonance. Preserve the established 4/8 kHz anchors for ordinary
+// settings; give extreme upward shifts room to taper back to Nyquist.
+fn formant_anchors(last:f32,ratio:f32)->([f32;5],[f32;5]){
+    let nominal_upper=8000.0_f32.min(last*0.9);
+    let middle=4000.0_f32.min(nominal_upper*0.8);
+    // Preserve DC and sub-bass, but let the low first formant move.
+    // 80 Hz is a conservative engineering anchor, not an SVS measurement.
+    let low=80.0_f32.min(middle*0.05);
+    let desired=middle*ratio;
+    let upper=nominal_upper.max((desired*1.15).min(last*0.95));
+    let shifted=desired.clamp(low+(upper-low)*0.001,upper-(upper-low)*0.001);
+    ([0.0,low,shifted,upper,last],[0.0,low,middle,upper,last])
 }
 
 fn piecewise(x: &[f32; 5], y: &[f32; 5], value: f32) -> f32 {
@@ -294,6 +330,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cached_gender_and_aspiration_match_fresh_filter_across_control_changes() {
+        for component in [Component::Primary, Component::Secondary] {
+            let mut cached=SpectralControlFilter::new(component,48000,1024);
+            for (step,(ratio,primary,secondary)) in [(0.6065,1.0,0.8),(0.6065,1.0,0.8),(0.6065,0.4,1.2),(1.6487,0.4,1.2),(1.0,0.4,1.2),(0.6065,1.0,0.8)].into_iter().enumerate() {
+                let voice=VoiceControl{formant_ratio:ratio,primary_gain:primary,secondary_gain:secondary,..VoiceControl::default()};
+                let control=SpectralControl{voice,f0_hz:110.0+step as f32*120.0,shape:1.0};
+                let source:Vec<Complex>=(0..=512).map(|i| {
+                    let a=(0.2+(i as f32*0.037+step as f32*0.1).sin().abs())*0.6;
+                    [a,a*0.4]
+                }).collect();
+                let mut actual=source.clone();
+                let mut expected=source;
+                cached.apply(&mut actual,control).unwrap();
+                SpectralControlFilter::new(component,48000,1024).apply(&mut expected,control).unwrap();
+                assert_eq!(actual,expected);
+            }
+        }
+    }
+
+    #[test]
     fn secondary_color_is_invariant_to_common_loudness_gain() {
         for (primary, secondary) in [(1.0, 0.4), (1.0, 2.0), (0.7, 1.0)] {
             for frequency in [0.0, 500.0, 1800.0, 4000.0, 12000.0, 24000.0] {
@@ -311,12 +367,72 @@ mod tests {
     }
 
     #[test]
-    fn formant_activation_has_no_one_percent_jump() {
-        assert_eq!(smooth_activation(0.0, 0.02), 0.0);
-        assert_eq!(smooth_activation(0.02, 0.02), 1.0);
-        let a = smooth_activation(0.00999, 0.02);
-        let b = smooth_activation(0.01001, 0.02);
-        assert!((a - b).abs() < 0.002);
+    fn formant_mapping_is_neutral_continuous_and_ordered() {
+        for last in [7950.0,11950.0,23953.125] {
+            let (out,input)=formant_anchors(last,1.0);
+            assert_eq!(out,input);
+            for ratio in [0.368,0.6065,0.99,1.01,1.6487,2.718] {
+                let (out,input)=formant_anchors(last,ratio);
+                assert!(out.windows(2).all(|w|w[0]<w[1]));
+                assert!(input.windows(2).all(|w|w[0]<w[1]));
+                assert!((piecewise(&out,&input,out[2])-input[2]).abs()<0.01);
+                assert!((piecewise(&out,&input,out[4])-out[4]).abs()<0.01);
+                assert_eq!(out[2]<input[2],ratio<1.0);
+                let mut previous=0.0;
+                for i in 1..=1000{
+                    let value=piecewise(&out,&input,last*i as f32/1000.0);
+                    assert!(value>previous);
+                    previous=value;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn low_vowel_formants_move_without_pitch_dependent_wobble(){
+        let mut filter=SpectralControlFilter::new(Component::Primary,48000,4096);
+        for center in [300.0_f32,450.0,700.0] {
+            let spectrum:Vec<Complex>=(0..=2048).map(|i|{
+                let hz=i as f32*48000.0/4096.0;
+                [0.02+(-(hz-center).powi(2)/(2.0*35.0_f32.powi(2))).exp(),0.0]
+            }).collect();
+            for ratio in [0.6065,1.6487]{
+                let voice=VoiceControl{formant_ratio:ratio,..VoiceControl::default()};
+                let mut low=spectrum.clone();
+                filter.apply(&mut low,SpectralControl{voice,f0_hz:110.0,shape:1.0}).unwrap();
+                let mut high=spectrum.clone();
+                filter.apply(&mut high,SpectralControl{voice,f0_hz:880.0,shape:1.0}).unwrap();
+                assert_eq!(low,high,"Gender alone must not depend on F0");
+                let peak=low.iter().enumerate().max_by(|(_,a),(_,b)|a[0].total_cmp(&b[0])).unwrap().0;
+                let hz=peak as f32*48000.0/4096.0;
+                assert!((hz-center).abs()>40.0,"center {center}, ratio {ratio}, peak {hz}");
+                assert_eq!(hz<center,ratio<1.0);
+                assert!(low.iter().flatten().all(|v|v.is_finite()));
+            }
+        }
+    }
+
+    #[test]
+    fn gender_moves_resonance_without_changing_phase_or_neutral_signal(){
+        let mut filter=SpectralControlFilter::new(Component::Primary,48000,1024);
+        let spectrum:Vec<Complex>=(0..=512).map(|i|{
+            let hz=i as f32*48000.0/1024.0;
+            let gain=0.02+(-(hz-4000.0).powi(2)/(2.0*180.0_f32.powi(2))).exp();
+            [gain*0.6,gain*0.8]
+        }).collect();
+        let peak=|s:&[Complex]|s.iter().enumerate().max_by(|(_,a),(_,b)|a[0].hypot(a[1]).total_cmp(&b[0].hypot(b[1]))).unwrap().0;
+        let mut neutral=spectrum.clone();
+        filter.apply(&mut neutral,SpectralControl{voice:VoiceControl::default(),f0_hz:1200.0,shape:1.0}).unwrap();
+        assert_eq!(neutral,spectrum);
+        for ratio in [0.6065,0.99,1.01,1.6487] {
+            let mut shifted=spectrum.clone();
+            filter.apply(&mut shifted,SpectralControl{voice:VoiceControl{formant_ratio:ratio,..VoiceControl::default()},f0_hz:1200.0,shape:1.0}).unwrap();
+            let hz=peak(&shifted) as f32*48000.0/1024.0;
+            assert!((hz-4000.0*ratio).abs()<100.0,"ratio {ratio}: peak {hz}");
+            for bin in 1..512 {
+                assert!((shifted[bin][1]*0.6-shifted[bin][0]*0.8).abs()<1e-5);
+            }
+        }
     }
 
     #[test]
@@ -335,6 +451,36 @@ mod tests {
             f0_hz: 440.0, shape: 1.0,
         }).unwrap();
         assert_eq!(spectrum, [[0.15, -0.35]; 5]);
+    }
+
+    #[test]
+    fn aspiration_gain_preserves_complex_bins_and_exact_spectral_zeros() {
+        let mut filter = SpectralControlFilter::new(Component::Secondary, 48_000, 64);
+        let voice = VoiceControl { primary_gain: 0.8, secondary_gain: 0.3, ..VoiceControl::default() };
+        let mut spectrum = [[0.3, -0.7]; 33];
+        spectrum[0] = [0.0, 0.0];
+        spectrum[12] = [1e-40, -1e-40];
+        let original = spectrum;
+        filter.apply(&mut spectrum, SpectralControl { voice, f0_hz: 220.0, shape: 1.0 }).unwrap();
+        for (i, (actual, before)) in spectrum.iter().zip(original).enumerate() {
+            let gain = secondary_spectral_gain(0.8, 0.3, i as f32 * 750.0);
+            assert_eq!(*actual, [before[0] * gain, before[1] * gain]);
+        }
+        assert_eq!(spectrum[0], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn muted_component_does_not_reconstruct_warped_spectrum() {
+        for component in [Component::Primary, Component::Secondary] {
+            let mut filter = SpectralControlFilter::new(component, 48_000, 64);
+            let mut spectrum = [[f32::MAX, f32::MAX]; 33];
+            filter.apply(&mut spectrum, SpectralControl {
+                voice: VoiceControl { primary_gain: 0.0, secondary_gain: 0.0,
+                    formant_ratio: 1.2, tension: 0.4 },
+                f0_hz: 440.0, shape: 1.0,
+            }).unwrap();
+            assert_eq!(spectrum, [[0.0; 2]; 33]);
+        }
     }
 
     #[test]
