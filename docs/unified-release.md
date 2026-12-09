@@ -1,6 +1,6 @@
 # Unified build and release
 
-The **Prebuild RynthV** workflow builds Windows x64, Linux x64 and Android ARM64 for desktop pushes, PRs and version tags. Android-only branch pushes/PRs targeting the Android branch run the Android job. The Android source for desktop/tag builds is pinned to `c3f840107ffbf7b81f718da0a51b217e04f3b450`; update the pin in prebuild.yml when adopting a newer mobile revision.
+The **Prebuild RynthV** workflow builds Windows x64, Linux x64 and Android ARM64 for desktop pushes, PRs and version tags. Android-only branch pushes/PRs targeting the Android branch run the Android job. The Android source for desktop/tag builds is pinned to `46a74a1f80c97fec31872b890e3a997915613619`; update the pin in prebuild.yml when adopting a newer mobile revision.
 
 Download artifacts directly (no outer ZIP): `RynthV-Setup.exe` (NSIS), `RynthV-Windows-x64-Portable.zip`, `RynthV-Linux-x64.tar.gz`, `RynthV.apk`. All four are attached as-is to a version-tag release after successful builds and tests.
 
