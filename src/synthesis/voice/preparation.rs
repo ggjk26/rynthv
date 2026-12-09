@@ -175,7 +175,7 @@ impl PreparedVoice {
 
     /// SV2 acoustic coefficients follow the model's serialized basis order,
     /// not the presentation order of the public voice configuration.
-    /// DDS keeps its existing style mapping (including Flat profiles).
+    /// DDS also reads legacy acoustic-node names, while Flat owns its offsets.
     pub(crate) fn acoustic_style_names(&self) -> Result<Vec<String>> {
         // Flat uses explicit per-voice delta vectors, not the shared DDS
         // program's embedded style list.
@@ -287,8 +287,19 @@ fn model_acoustic_style_names(tree:&PreparedTree,configured:&[String])->Result<V
         }
         Ok(names)
     }else{
-        // Older unnamed layouts only use declared order when the column
-        // count agrees. Unknown model-owned names must never be guessed.
+        // aosumi-rena/rynthv (MIT, db458cd): legacy DDS acoustic nodes can
+        // serialize the same name payload under a different type identifier.
+        // Prefer that actual ordering to the descriptive configuration.
+        let payload=tree.payload(slot)?;
+        if !payload.is_empty(){
+            return match parse_style_names(&payload){
+                Ok(names) if names.len()==count=>Ok(names),
+                // A malformed or incomplete named catalogue cannot safely be
+                // reconstructed from the public list, even at equal length.
+                _=>Ok(Vec::new()),
+            };
+        }
+        // Truly unnamed layouts use declared order only at matching width.
         if configured.len()!=count{
             // A partial catalogue gives no evidence for which unnamed
             // column belongs to which style. Neutral synthesis is safe;
@@ -316,8 +327,10 @@ mod acoustic_style_tests{
     fn fixture(named:bool,labels:&[&str])->PreparedTree{
         let plain=|children:Vec<usize>|Record{bytes:vec![0;16],children};
         let mut bytes=if named{STYLE_TYPE.to_vec()}else{vec![0;16]};
-        bytes.extend((labels.len() as u32).to_le_bytes());
-        for name in labels{bytes.extend((name.len() as u32).to_le_bytes());bytes.extend(name.as_bytes());}
+        if named||!labels.is_empty(){
+            bytes.extend((labels.len() as u32).to_le_bytes());
+            for name in labels{bytes.extend((name.len() as u32).to_le_bytes());bytes.extend(name.as_bytes());}
+        }
         let records=vec![plain(vec![]),plain(vec![]),plain(vec![]),
             plain(vec![0,1,2]),plain(vec![]),Record{bytes,children:vec![3,4]},
             plain(vec![0,5])];
@@ -342,6 +355,14 @@ mod acoustic_style_tests{
         let catalogue=vec!["Soft".into(),"Powerful".into()];
         assert_eq!(model_acoustic_style_names(&tree,&catalogue).unwrap(),["Powerful","Soft"]);
         assert_eq!(model_acoustic_style_names(&tree,&[]).unwrap(),["Powerful","Soft"]);
+    }
+    #[test]
+    fn legacy_dds_node_names_override_public_order(){
+        let public=vec!["Soft".into(),"Powerful".into()];
+        assert_eq!(model_acoustic_style_names(&fixture(false,&["Powerful","Soft"]),&public).unwrap(),["Powerful","Soft"]);
+        assert_eq!(model_acoustic_style_names(&fixture(false,&["Powerful","Soft"]),&[]).unwrap(),["Powerful","Soft"]);
+        assert!(model_acoustic_style_names(&fixture(false,&["Soft"]),&public).unwrap().is_empty());
+        assert!(model_acoustic_style_names(&fixture(false,&["Soft","Soft"]),&public).unwrap().is_empty());
     }
     #[test]
     fn malformed_named_and_incompatible_unnamed_bases_are_rejected(){

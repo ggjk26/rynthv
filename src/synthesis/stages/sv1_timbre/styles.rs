@@ -40,13 +40,8 @@ pub(super) fn prepare(
     if weights.values.iter().all(|&weight| weight == 0.0) {
         return Ok(None);
     }
-    let mut output = Sequence::zeros(frames, styles.neutral.len())?;
-    for (row, weights) in output
-        .values
-        .chunks_exact_mut(styles.neutral.len())
-        .zip(weights.values.chunks_exact(weights.channels))
-    {
-        row.copy_from_slice(&styles.blend(weights)?);
-    }
-    Ok(Some(output))
+    // Share the exact SV2 blend path; constant and repeated rows no longer
+    // allocate a separate embedding for every DDS frame.
+    let positions:Vec<_>=(0..frames).collect();
+    styles.sample_frames(Some(weights),frames,&positions).map(Some)
 }

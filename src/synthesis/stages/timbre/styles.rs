@@ -33,7 +33,8 @@ impl TimbreStyles {
         let (neutral, variants) = vectors
             .split_first()
             .ok_or_else(|| VoiceError::new("Timbre style map has no neutral row"))?;
-        if neutral.is_empty() || variants.iter().any(|row| row.len() != neutral.len()) {
+        if neutral.is_empty() || neutral.iter().any(|v|!v.is_finite())
+            || variants.iter().any(|row| row.len() != neutral.len() || row.iter().any(|v|!v.is_finite())) {
             return Err(VoiceError::new(
                 "Timbre style rows have incompatible dimensions",
             ));
@@ -53,12 +54,19 @@ impl TimbreStyles {
             ));
         }
         let mut output = self.neutral.to_vec();
-        for (row, &weight) in self.variants.iter().zip(weights) {
-            for (target, &value) in output.iter_mut().zip(row.iter()) {
-                *target += value * weight;
+        self.add_offsets(&mut output,weights);
+        Ok(output)
+    }
+
+    fn add_offsets(&self,output:&mut [f32],weights:&[f32]){
+        for (row,&weight) in self.variants.iter().zip(weights){
+            if weight==0.0{continue;}
+            for (target,&value) in output.iter_mut().zip(row.iter()){
+                // Preserve serialized order and separate multiplication and
+                // addition, as in aosumi-rena/rynthv's arithmetic tests (MIT).
+                *target+=value*weight;
             }
         }
-        Ok(output)
     }
 
     /// Read weights at absolute source frames, preserving the acoustic stride
@@ -84,23 +92,44 @@ impl TimbreStyles {
             }
         }
         let mut output = Sequence::zeros(positions.len(), self.neutral.len())?;
-        for (target, &position) in output
-            .values
-            .chunks_exact_mut(self.neutral.len())
-            .zip(positions)
-        {
-            target.copy_from_slice(&self.neutral);
-            if let Some(weights) = weights {
-                for (variant, &weight) in self.variants.iter().zip(weights.frame(position)?) {
-                    if weight == 0.0 {
-                        continue;
-                    }
-                    for (value, &offset) in target.iter_mut().zip(variant.iter()) {
-                        *value += offset * weight;
-                    }
+        // The common constant-mode case only needs one blend. Reuse adjacent
+        // equal rows even for automation, without quantizing or smoothing.
+        let mut previous:Option<&[f32]>=None;
+        let mut cached=self.neutral.to_vec();
+        for (target,&position) in output.values.chunks_exact_mut(self.neutral.len()).zip(positions){
+            if let Some(weights)=weights{
+                let current=weights.frame(position)?;
+                if previous!=Some(current){
+                    cached.copy_from_slice(&self.neutral);
+                    self.add_offsets(&mut cached,current);
+                    previous=Some(current);
                 }
             }
+            target.copy_from_slice(&cached);
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod upstream_arithmetic_tests{
+    use super::*;
+    #[test]
+    fn ordered_addition_and_cached_rows_match_direct_blend(){
+        let model=TimbreStyles{neutral:Arc::from([1.0e20_f32]),variants:vec![Arc::from([-1.0e20_f32]),Arc::from([3.0_f32])]};
+        assert_eq!(model.blend(&[1.,1.]).unwrap(),vec![3.]);
+        let weights=Sequence::new(4,2,vec![1.,1.,1.,1.,0.,0.,1.,1.]).unwrap();
+        let positions=[1,0,2,3,1];
+        let actual=model.sample_frames(Some(&weights),4,&positions).unwrap();
+        let expected=positions.iter().flat_map(|&p|model.blend(weights.frame(p).unwrap()).unwrap()).collect::<Vec<_>>();
+        assert_eq!(actual.values,expected);
+    }
+    #[test]
+    fn no_fused_multiply_add(){
+        let a=std::hint::black_box(1.0_f32+f32::EPSILON);
+        let b=std::hint::black_box(1.0_f32-f32::EPSILON);
+        let model=TimbreStyles{neutral:Arc::from([-1.0_f32]),variants:vec![Arc::from([a])]};
+        assert_eq!(model.blend(&[b]).unwrap()[0].to_bits(),0.0_f32.to_bits());
+        assert_ne!(a.mul_add(b,-1.0).to_bits(),0.0_f32.to_bits());
     }
 }
