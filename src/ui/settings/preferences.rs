@@ -56,6 +56,10 @@ impl UiLanguage {
             Language::Spanish => self.text("西班牙语", "Spanish", "スペイン語"),
             Language::Cantonese => self.text("汉语广东话", "Cantonese Chinese", "広東語"),
             Language::Korean => self.text("韩语", "Korean", "韓国語"),
+            Language::French => self.text("法语", "French", "フランス語"),
+            Language::German => self.text("德语", "German", "ドイツ語"),
+            Language::Portuguese => self.text("葡萄牙语", "Portuguese", "ポルトガル語"),
+            Language::Italian => self.text("意大利语", "Italian", "イタリア語"),
         }
     }
 
@@ -181,6 +185,26 @@ impl UiLanguage {
 }
 
 
+/// Local preset, scoped to an exact voice database and revision.
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VocalModePreset {
+    pub voice:crate::synthesis::settings::VoiceSelection,
+    pub name:String,
+    pub modes:std::collections::BTreeMap<String,[f64;3]>,
+    pub components:[bool;3],
+}
+
+impl VocalModePreset{
+    pub fn valid_for(&self,voice:&crate::synthesis::settings::VoiceSelection,styles:&[String],components:[bool;3])->bool{
+        &self.voice==voice&&self.components==components
+            &&!self.name.trim().is_empty()&&self.name.len()<=128
+            &&self.modes.len()<=256&&self.modes.len()==styles.len()
+            &&styles.iter().all(|name|self.modes.contains_key(name))
+            &&self.modes.values().all(|values|crate::model::VocalModeValues::from_array(*values).valid())
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Preferences {
     #[serde(default)]
@@ -188,6 +212,11 @@ pub struct Preferences {
     pub zoom: f32,
     pub show_status_bar: bool,
     pub control_hints: bool,
+    /// Presentation only; the underlying voice parameters are unchanged.
+    #[serde(default)]
+    pub voice_parameter_knobs: bool,
+    #[serde(default)]
+    pub vocal_mode_presets:Vec<VocalModePreset>,
     #[serde(default = "default_voice_illustration_opacity")]
     pub voice_illustration_opacity: u8,
     #[serde(default)]
@@ -215,6 +244,8 @@ impl Default for Preferences {
             zoom: 1.0,
             show_status_bar: true,
             control_hints: false,
+            voice_parameter_knobs: false,
+            vocal_mode_presets:Vec::new(),
             voice_illustration_opacity: default_voice_illustration_opacity(),
             graphics_backend: super::GraphicsBackend::default(),
             quality_rendering: false,
@@ -281,5 +312,43 @@ impl Preferences {
         ctx.style_mut_of(eframe::egui::Theme::Dark, |style| {
             style.explanation_tooltips = self.control_hints
         });
+    }
+}
+
+
+#[cfg(test)]
+mod rotary_preference_tests{
+    use super::*;
+    #[test]
+    fn rotary_layout_is_backward_compatible_and_persisted(){
+        let mut json=serde_json::to_value(Preferences::default()).unwrap();
+        json.as_object_mut().unwrap().remove("voice_parameter_knobs");
+        let mut old:Preferences=serde_json::from_value(json).unwrap();
+        assert!(!old.voice_parameter_knobs);
+        old.voice_parameter_knobs=true;
+        let restored:Preferences=serde_json::from_value(serde_json::to_value(old).unwrap()).unwrap();
+        assert!(restored.voice_parameter_knobs);
+    }
+}
+
+
+#[cfg(test)]
+mod preset_scope_tests{
+    use super::*;
+    use crate::synthesis::settings::VoiceSelection;
+    #[test]
+    fn scoped_presets_roundtrip_and_reject_wrong_catalogue(){
+        let voice=VoiceSelection{database_id:"example".into(),revision:106};
+        let preset=VocalModePreset{voice:voice.clone(),name:"Soft mix".into(),components:[true;3],
+            modes:std::collections::BTreeMap::from([("Soft".into(),[20.0,40.0,60.0])])};
+        let names=vec!["Soft".to_owned()];
+        assert!(preset.valid_for(&voice,&names,[true;3]));
+        assert!(!preset.valid_for(&VoiceSelection{revision:107,..voice.clone()},&names,[true;3]));
+        assert!(!preset.valid_for(&voice,&["Other".into()],[true;3]));
+        assert!(!preset.valid_for(&voice,&names,[false,true,false]));
+        let mut preferences=Preferences::default();
+        preferences.vocal_mode_presets.push(preset.clone());
+        let decoded:Preferences=serde_json::from_value(serde_json::to_value(preferences).unwrap()).unwrap();
+        assert_eq!(decoded.vocal_mode_presets,vec![preset]);
     }
 }

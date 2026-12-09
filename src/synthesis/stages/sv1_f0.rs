@@ -296,6 +296,13 @@ impl<'a> Sv1F0Stage<'a> {
                 "Compatible DDS F0 produced non-finite pitch",
             ));
         }
+        // TrainSV's DDS pitch postprocessing targets long-note intonation
+        // after denormalization, before any downstream drawn pitch override.
+        // Do not change the distinct SV2 compatibility contract.
+        if matches!(self.contract, Contract::Native { .. }) {
+            calibrate_native_pitch(&mut pitch, &encoded.vowel_mask, notes, &note_frames,
+                f64::from(self.frontend.frame_seconds));
+        }
         Ok(PitchResult {
             pitch,
             frame_seconds: f64::from(self.frontend.frame_seconds),
@@ -324,4 +331,100 @@ fn transposition(notes: &[FrontendNote]) -> Result<f32> {
     } else {
         0.0
     })
+}
+
+
+/// Adapted from TrainSV opensv_train/pitch.py::postprocess. The RynthV
+/// adaptation uses corrected frame counts and model-local vowel masks,
+/// excludes rests and explicitly controlled note centres, and tapers the
+/// correction to zero at note boundaries. MIDI pitch is not a voicing flag.
+fn calibrate_native_pitch(
+    pitch: &mut [f32],
+    vowels: &[bool],
+    notes: &[FrontendNote],
+    counts: &[usize],
+    frame_seconds: f64,
+) {
+    if !frame_seconds.is_finite() || frame_seconds <= 0.0 || notes.len() != counts.len() {
+        return;
+    }
+    let mut start = 0usize;
+    for (note, &count) in notes.iter().zip(counts) {
+        let Some(end) = start.checked_add(count) else { return; };
+        let range = start.min(pitch.len())..end.min(pitch.len());
+        start = end;
+        if note.kind == 1 || note.performance.r_intonation.is_some()
+            || note.performance.r_tone.is_some()
+            || note.phones.iter().all(|p| matches!(p.as_str(), "sil" | "pau" | "br"))
+                && note.kind != 2
+        {
+            continue;
+        }
+        calibrate_note_center(&mut pitch[range.clone()],
+            vowels.get(range).unwrap_or(&[]), note.pitch + note.pitch_offset, frame_seconds);
+    }
+}
+
+fn calibrate_note_center(pitch: &mut [f32], vowels: &[bool], target: f32, hop: f64) {
+    crate::synthesis::stages::f0::postprocess::calibrate_note_center(pitch, vowels, target, hop, 2.0);
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::*;
+
+    #[test]
+    fn train_sv_long_note_correction_preserves_boundaries_and_vibrato() {
+        let mut pitch = (0..100).map(|i| 59.0 + if i % 2 == 0 { 0.1 } else { -0.1 }).collect::<Vec<f32>>();
+        let before = pitch.clone();
+        calibrate_note_center(&mut pitch, &[true; 100], 60.0, 0.005);
+        assert_eq!(pitch[0], before[0]);
+        assert_eq!(pitch[99], before[99]);
+        assert!((pitch[50] - 60.1).abs() < 0.001);
+        assert!(((pitch[50] - pitch[51]) - (before[50] - before[51])).abs() < 0.001);
+    }
+
+    #[test]
+    fn calibration_skips_short_and_unvoiced_notes_and_small_errors() {
+        let mut short = [58.0; 40];
+        calibrate_note_center(&mut short, &[true; 40], 60.0, 0.005);
+        assert_eq!(short, [58.0; 40]);
+        let mut unvoiced = [58.0; 100];
+        calibrate_note_center(&mut unvoiced, &[false; 100], 60.0, 0.005);
+        assert_eq!(unvoiced, [58.0; 100]);
+        let mut close = [59.9; 100];
+        calibrate_note_center(&mut close, &[true; 100], 60.0, 0.005);
+        assert_eq!(close, [59.9; 100]);
+    }
+
+    #[test]
+    fn calibration_uses_vowel_center_and_limits_large_errors() {
+        let mut pitch = [20.0; 100];
+        pitch[40..60].fill(55.0);
+        let mut mask = [false; 100];
+        mask[40..60].fill(true);
+        calibrate_note_center(&mut pitch, &mask, 60.0, 0.005);
+        assert_eq!(pitch[50], 57.0);
+        assert_eq!(pitch[0], 20.0);
+        assert_eq!(pitch[99], 20.0);
+        assert_eq!(&pitch[..40], &[20.0; 40]);
+        assert_eq!(&pitch[60..], &[20.0; 40]);
+        assert_eq!(pitch[40], 55.0);
+        assert_eq!(pitch[59], 55.0);
+    }
+
+    #[test]
+    fn calibration_preserves_consonants_between_vowel_runs() {
+        let mut pitch = [59.0; 120];
+        let mut mask = [true; 120];
+        mask[50..70].fill(false);
+        pitch[50..70].fill(48.0);
+        calibrate_note_center(&mut pitch, &mask, 60.0, 0.005);
+        assert_eq!(&pitch[50..70], &[48.0; 20]);
+        assert_eq!(pitch[49], 59.0);
+        assert_eq!(pitch[70], 59.0);
+        assert!((pitch[40] - 60.0).abs() < 0.001);
+        assert!((pitch[80] - 60.0).abs() < 0.001);
+        assert!(pitch[48] > pitch[49] && pitch[48] < pitch[40]);
+    }
 }

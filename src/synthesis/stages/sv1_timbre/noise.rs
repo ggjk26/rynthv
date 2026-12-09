@@ -18,6 +18,7 @@ struct SeedEntry {
 /// owner forwards its note seed; SV1 default phone options leave it zero.
 pub(super) struct Generator {
     normal: Normal,
+    reference: bool,
     queue: VecDeque<SeedEntry>,
     remaining: usize,
     channels: usize,
@@ -72,6 +73,7 @@ impl Generator {
         };
         Ok(Self {
             normal: Normal::new(5489),
+            reference: crate::synthesis::execution::reference_dsp(),
             queue,
             remaining,
             channels,
@@ -101,13 +103,18 @@ impl Generator {
                 }
                 self.queue.push_back(entry);
             }
-            if self.queue.front().is_some_and(|entry| entry.remaining == 0) {
-                // Pop exactly one boundary, including zero-duration phones.
-                // Binding clears the initial dummy boundary, so the first
-                // positive phone keeps the MT default seed rather than reseeding.
+            // In the ordinary path, consume all coincident boundaries
+            // before drawing the next audible frame. Otherwise consecutive
+            // zero-frame phones leave a negative countdown that never reaches
+            // zero again, losing every later phone's seed event.
+            // The reference path retains the recovered one-pop convention.
+            while self.queue.front().is_some_and(|entry| entry.remaining == 0) {
                 self.queue.pop_front();
                 if let Some(entry) = self.queue.front() {
                     self.normal.reseed(entry.seed);
+                }
+                if self.reference {
+                    break;
                 }
             }
             if let Some(entry) = self.queue.front_mut() {
@@ -131,5 +138,52 @@ fn hash(bytes: &[u8]) -> u32 {
         (0x811c_9dc5_u32 ^ u32::from(b' ')).wrapping_mul(0x0100_0193)
     } else {
         value
+    }
+}
+
+
+#[cfg(test)]
+mod zero_frame_tests {
+    use super::*;
+
+    #[test]
+    fn zero_frame_phones_do_not_block_later_acoustic_seed_events() {
+        for contract in [Contract::Native, Contract::Compatible] {
+            let ids = [10, 11, 12, 13, 14];
+            let lengths = [2, 0, 0, 3, 2];
+            let seeds = [0; 5];
+            let mut generator = Generator::new(&ids, &lengths, &seeds, 2, contract).unwrap();
+            let actual = generator.next(7).unwrap();
+            let mut expected = Vec::new();
+            let mut normal = Normal::new(5489);
+            // The initial positive phone retains the native default RNG.
+            expected.extend((0..4).map(|_| normal.next()));
+            normal.reseed(hash(b"12_11_13_00"));
+            expected.extend((0..6).map(|_| normal.next()));
+            normal.reseed(hash(b"13_12_14_00"));
+            expected.extend((0..4).map(|_| normal.next()));
+            assert_eq!(actual.values, expected);
+
+            let mut split = Generator::new(&ids, &lengths, &seeds, 2, contract).unwrap();
+            let mut chunks = split.next(2).unwrap().values;
+            assert!(split.next(0).unwrap().values.is_empty());
+            chunks.extend(split.next(1).unwrap().values);
+            chunks.extend(split.next(4).unwrap().values);
+            assert_eq!(chunks, actual.values);
+            assert!(split.next(1).is_err());
+        }
+    }
+
+    #[test]
+    fn leading_and_trailing_zero_frame_phones_preserve_output_length() {
+        for contract in [Contract::Native, Contract::Compatible] {
+            let mut generator = Generator::new(&[1, 2, 3, 4, 5], &[0, 0, 2, 0, 0],
+                &[0; 5], 2, contract).unwrap();
+            let actual = generator.next(2).unwrap();
+            let mut normal = Normal::new(hash(b"2_1_3_00"));
+            let expected: Vec<_> = (0..4).map(|_| normal.next()).collect();
+            assert_eq!(actual.values, expected);
+            assert!(generator.next(0).unwrap().values.is_empty());
+        }
     }
 }

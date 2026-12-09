@@ -149,6 +149,13 @@ impl MandarinLexicon {
         Ok(result)
     }
 
+    /// Context across note boundaries must be a genuine dictionary word,
+    /// not a successful concatenation of unrelated single-character readings.
+    pub(super) fn exact_word(&self, word:&str)->Option<Vec<Vec<String>>> {
+        if word.chars().count()<2 || !self.words.contains_key(word) {return None;}
+        self.resolve_word(word).ok()
+    }
+
     fn resolve_word(&self, word: &str) -> Result<Vec<Vec<String>>> {
         let alternatives = self.words.get(word).ok_or_else(|| unknown(word))?;
         let mut phoneme_readings = Vec::new();

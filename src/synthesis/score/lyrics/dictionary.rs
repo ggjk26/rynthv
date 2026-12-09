@@ -167,6 +167,11 @@ impl Dictionary {
         }
     }
 
+    pub(super) fn builtin_spanish()->Self{
+        Self{language:Language::Spanish,phones:PhoneTable::default(),words:WordReadings::default(),
+            nuclei:["a","e","i","o","u"].into_iter().map(str::to_owned).collect()}
+    }
+
     pub(super) fn overlay_english(&mut self, directory: &Path) -> Result<()> {
         self.phones.overlay(PhoneTable::load(&directory.join("cmudict-07b.txt"), true)?);
         Ok(())
@@ -180,13 +185,23 @@ impl Dictionary {
 
     pub(super) fn load(directory: &Path, language: Language) -> Result<Self> {
         let name = format!("{}-dict.txt", language.phone_set());
-        let phones = PhoneTable::load(&directory.join(name), false)?;
+        let path=directory.join(&name);
+        // The reference names the Brazilian Portuguese legacy dictionary
+        // separately. Do not substitute system-alphabet files for X-SAMPA.
+        let path=if language==Language::Portuguese && !path.exists(){
+            directory.join("portuguese-brazil-xsampa-dict.txt")
+        }else{path};
+        let phones = PhoneTable::load(&path, false)?;
         let words = if language == Language::Cantonese {
             WordReadings::load(&directory.join("cedict-canto.txt"))?
         } else {
             WordReadings::default()
         };
-        let nuclei = read(&directory.join(format!("{}-phones.txt", language.phone_set())))?
+        let classes_path=directory.join(format!("{}-phones.txt",language.phone_set()));
+        let classes_path=if language==Language::Portuguese && !classes_path.exists(){
+            directory.join("portuguese-brazil-xsampa-phones.txt")
+        }else{classes_path};
+        let nuclei = read(&classes_path)?
             .lines()
             .filter_map(|line| {
                 let mut fields = line.split_whitespace();
@@ -242,12 +257,29 @@ impl Dictionary {
                     token.trim_end_matches(['1', '2', '3', '4', '5', '6']),
                 )?])
             }
-            // Korean dictionary entries are romanized syllables. The installed
-            // korean-dict.txt contains placeholder readings, not usable G2P.
-            Language::Korean => Ok(vec![self.phones.get(&token)?]),
+            Language::Korean => {
+                if token.is_ascii(){
+                    if self.phones.contains(&token){Ok(vec![self.phones.get(&token)?])}
+                    else{self.phones.segment(&token)}
+                }else{
+                    let parts=super::korean_phonology::syllables(&token).ok_or_else(||unknown(&token))?;
+                    super::korean_phonology::rewrite(parts).into_iter()
+                        .map(|part|self.phones.get(&part)).collect()
+                }
+            }
+            Language::French|Language::German|Language::Portuguese|Language::Italian=>{
+                let phones=self.phones.get(&token)?;
+                let positions=phones.iter().enumerate().filter_map(|(i,p)|self.nuclei.contains(p).then_some(i)).collect::<Vec<_>>();
+                Ok(super::european_onset::split(phones,&positions,self.language))
+            }
             Language::Spanish => {
-                let phones = self.phones.segment(&token)?.into_iter().flatten().collect();
-                Ok(split_nuclei(phones, &self.nuclei))
+                // Explicit installed whole-word readings take precedence.
+                // Otherwise use a contextual orthographic transducer rather
+                // than independent letter substitutions.
+                let phones=if self.phones.contains(&token){self.phones.get(&token)?}
+                    else{super::spanish::reading(&token)?};
+                let positions=phones.iter().enumerate().filter_map(|(i,p)|self.nuclei.contains(p).then_some(i)).collect::<Vec<_>>();
+                Ok(super::european_onset::split(phones,&positions,self.language))
             }
             _ => unreachable!("dedicated language adapters"),
         }
@@ -359,4 +391,46 @@ pub(super) fn unknown(text: &str) -> VoiceError {
     VoiceError::new(format!(
         "词典未覆盖歌词 {text:?}，请使用对应语言的注音或显式音素"
     ))
+}
+
+
+#[cfg(test)]
+mod extended_language_tests {
+    use super::*;
+    fn fixture(language:Language,rows:&[(&str,&str)])->Dictionary{
+        let mut phones=PhoneTable::default();
+        for (key,reading) in rows{phones.insert_reading(key,reading);}
+        Dictionary{language,phones,words:WordReadings::default(),nuclei:vec!["a".into(),"e".into(),"u".into()]}
+    }
+    #[test]
+    fn korean_hangul_uses_rewritten_syllables_not_english_g2p(){
+        let dictionary=fixture(Language::Korean,&[("gung","k u N"),("mul","m u l")]);
+        assert_eq!(dictionary.resolve("국물").unwrap(),vec![vec!["k","u","N"],vec!["m","u","l"]]);
+        assert!(dictionary.resolve("한").is_err());
+    }
+    #[test]
+    fn european_whole_word_lookup_preserves_clusters_and_rejects_unknown_words(){
+        for language in [Language::French,Language::German,Language::Portuguese,Language::Italian]{
+            let dictionary=fixture(language,&[("abra","a b r a"),("a","a")]);
+            let reading=dictionary.resolve("abra").unwrap();
+            assert_eq!(reading.len(),2);
+            assert_eq!(reading.into_iter().flatten().collect::<Vec<_>>(),["a","b","r","a"]);
+            assert!(dictionary.resolve("aaaa").is_err());
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod spanish_builtin_tests{
+    use super::*;
+    #[test]
+    fn builtin_spanish_and_installed_word_override(){
+        let mut dict=Dictionary::builtin_spanish();
+        assert_eq!(dict.resolve("hola").unwrap(),vec![vec!["o"],vec!["l","a"]]);
+        assert_eq!(dict.resolve("queso").unwrap(),vec![vec!["k","e"],vec!["s","o"]]);
+        dict.phones.insert_reading("hola","o l o");
+        assert_eq!(dict.resolve("hola").unwrap(),vec![vec!["o"],vec!["l","o"]]);
+        assert!(dict.resolve("hola123").is_err());
+    }
 }

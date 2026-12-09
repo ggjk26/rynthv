@@ -145,7 +145,7 @@ impl<'network, 'tree> Program<'network, 'tree> {
             final_batch,
         )?)?;
         let (encoded, controls) = align(&mut self.encoded, &mut self.down_controls, final_batch)?;
-        let low_range = self.ppg_rows..self.ppg_rows + encoded.frames;
+        let low_range = checked_range(self.ppg_rows, encoded.frames, input.ppg_noise.frames)?;
         let prior = Sequence::concat_channels(&[
             &encoded,
             &identity(network, layout.default_style, encoded.frames)?,
@@ -173,7 +173,7 @@ impl<'network, 'tree> Program<'network, 'tree> {
             true,
         )?)?;
 
-        let refine_range = self.refinement_rows..self.refinement_rows + ppg_latent.frames;
+        let refine_range = checked_range(self.refinement_rows, ppg_latent.frames, input.secondary_style.frames)?;
         let refinement_input = Sequence::concat_channels(&[
             &ppg_latent,
             &identity(network, layout.default_secondary_style, ppg_latent.frames)?,
@@ -196,7 +196,7 @@ impl<'network, 'tree> Program<'network, 'tree> {
         self.refined_auxiliary.push(&refined)?;
 
         let (prior, hidden) = align(&mut self.refined_low, &mut self.ppg_hidden, final_batch)?;
-        let timbre_range = self.timbre_rows..self.timbre_rows + prior.frames;
+        let timbre_range = checked_range(self.timbre_rows, prior.frames, input.timbre_noise.frames)?;
         let noise = input.timbre_noise.slice_frames(timbre_range.clone())?;
         let (data, condition) = conditions::timbre(
             sampler,
@@ -261,9 +261,10 @@ impl<'network, 'tree> Program<'network, 'tree> {
             .range_normalizer(layout.acoustic_normalizer)?
             .denormalize(&normalized, &mut acoustics)
             .map_err(|e| VoiceError::new(e.to_string()))?;
+        let output_range = checked_range(self.emitted, count, target)?;
         let acoustics = insert_vocoder_pitch(
             &acoustics,
-            &input.pitch_hz[self.emitted..self.emitted + count],
+            &input.pitch_hz[output_range.clone()],
         )?;
         let output = TimbreOutput {
             first_frame: input.first_frame + self.emitted,
@@ -271,7 +272,7 @@ impl<'network, 'tree> Program<'network, 'tree> {
             controls: Some(controls),
         };
         self.consumed = end;
-        self.emitted += count;
+        self.emitted = output_range.end;
         if final_batch && self.emitted != target {
             return Err(VoiceError::new(
                 "Timbre final flush did not cover its complete source timeline",
@@ -284,4 +285,28 @@ impl<'network, 'tree> Program<'network, 'tree> {
 fn identity(network: &TimbreNetwork<'_>, node: usize, frames: usize) -> Result<Sequence> {
     let vector=crate::synthesis::voice::speakers::vector(network.tree,node,network.speaker)?;
     Sequence::new(frames, vector.len(), vector.repeat(frames))
+}
+
+
+/// The 19-child graph runs at two rates. Check every branch's absolute
+/// cursor against its own timeline before slicing scalar conditions or pitch.
+fn checked_range(start: usize, count: usize, total: usize) -> Result<std::ops::Range<usize>> {
+    let end = start.checked_add(count).filter(|&end| end <= total)
+        .ok_or_else(|| VoiceError::new("19-child acoustic branch exceeded source timeline"))?;
+    Ok(start..end)
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_branch_cursors_allow_empty_batches_and_exact_tail() {
+        assert_eq!(checked_range(4, 0, 8).unwrap(), 4..4);
+        assert_eq!(checked_range(4, 4, 8).unwrap(), 4..8);
+        assert_eq!(checked_range(8, 0, 8).unwrap(), 8..8);
+        assert!(checked_range(8, 1, 8).is_err());
+        assert!(checked_range(9, 0, 8).is_err());
+        assert!(checked_range(usize::MAX, 1, usize::MAX).is_err());
+    }
 }

@@ -10,15 +10,48 @@ use std::{
     time::{Duration, Instant},
 };
 
+enum Operation {
+    Affine { op: Affine, transient: bool },
+    Special { opcode: u64, metadata: [u64;8], output_len: usize },
+}
 struct Request {
-    op: Affine,
+    operation: Operation,
     input: Vec<f32>,
     result: mpsc::Sender<io::Result<Vec<f32>>>,
 }
 
+type Response = mpsc::Receiver<io::Result<Vec<f32>>>;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+
 struct Worker {
     child: Child,
     requests: mpsc::Sender<Request>,
+    // An obsolete render can stop waiting without interrupting the pipe
+    // protocol. Until this response arrives, new layers use CPU.
+    abandoned: Option<(Response, Instant)>,
+}
+
+enum Awaited {
+    Finished(io::Result<Vec<f32>>),
+    Cancelled,
+}
+
+fn wait_response(response: &Response, deadline: Instant, cancelled: impl Fn() -> bool) -> Awaited {
+    loop {
+        if cancelled() {
+            return Awaited::Cancelled;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Awaited::Finished(Err(io::Error::new(io::ErrorKind::TimedOut, "GPU request timed out")));
+        }
+        match response.recv_timeout(remaining.min(CANCEL_POLL)) {
+            Ok(result) => return Awaited::Finished(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(error) => return Awaited::Finished(Err(io::Error::other(error))),
+        }
+    }
 }
 
 fn message(output: &mut impl Read) -> io::Result<String> {
@@ -48,13 +81,18 @@ fn write_tensor(pipe: &mut impl Write, values: &[f32]) -> io::Result<()> {
 }
 
 fn transfer(input: &mut impl Write, output: &mut impl Read, job: &Request) -> io::Result<Vec<f32>> {
-    let op = &job.op;
+    let (op, transient) = match &job.operation {
+        Operation::Affine { op, transient } => (op, *transient),
+        Operation::Special { opcode, metadata, output_len } =>
+            return transfer_special(input, output, *opcode, metadata, &job.input, *output_len),
+    };
     let rows = op.output_channels();
     let cols = op.input_channels();
     let frames = job.input.len() / cols;
     // One pipe write instead of four tiny system calls per affine batch.
     let mut header = [0_u8;32];
-    for (target,value) in header.chunks_exact_mut(8).zip([op.id, rows as u64, cols as u64, frames as u64]) {
+    let key = if transient { 0 } else { op.id };
+    for (target,value) in header.chunks_exact_mut(8).zip([key, rows as u64, cols as u64, frames as u64]) {
         target.copy_from_slice(&value.to_le_bytes());
     }
     input.write_all(&header)?;
@@ -96,6 +134,30 @@ fn transfer(input: &mut impl Write, output: &mut impl Read, job: &Request) -> io
     Ok(values)
 }
 
+fn transfer_special(input: &mut impl Write, output: &mut impl Read, opcode: u64,
+    metadata: &[u64;8], payload: &[f32], length: usize) -> io::Result<Vec<f32>> {
+    let mut header = [0_u8;96];
+    for (target,value) in header.chunks_exact_mut(8).zip(
+        [u64::MAX,opcode,payload.len() as u64,length as u64].into_iter().chain(metadata.iter().copied())) {
+        target.copy_from_slice(&value.to_le_bytes());
+    }
+    input.write_all(&header)?;
+    write_tensor(input,payload)?;
+    match tag(output)? {
+        0 => (),
+        3 => return Err(io::Error::new(io::ErrorKind::Unsupported,message(output)?)),
+        _ => return Err(io::Error::other("invalid GPU operation reply")),
+    }
+    let mut values = vec![0.0_f32;length];
+    // All bit patterns are valid f32 and the buffer is exclusively borrowed.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(),length*4) };
+    output.read_exact(bytes)?;
+    if values.iter().any(|x| !x.is_finite()) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,"non-finite GPU operation result"));
+    }
+    Ok(values)
+}
+
 fn validate_samples(op: &Affine, input: &[f32], output: &[f32]) -> io::Result<()> {
     let cols = op.input_channels();
     let rows = op.output_channels();
@@ -127,6 +189,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancelled_wait_does_not_consume_or_publish_late_response() {
+        let (sender, response) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(matches!(wait_response(&response, deadline, || true), Awaited::Cancelled));
+        sender.send(Ok(vec![3.0, 4.0])).unwrap();
+        assert_eq!(response.try_recv().unwrap().unwrap(), vec![3.0, 4.0]);
+    }
+
+    #[test]
+    fn wait_handles_completed_failed_and_expired_requests() {
+        let (sender, response) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        sender.send(Ok(vec![2.0])).unwrap();
+        match wait_response(&response, deadline, || false) {
+            Awaited::Finished(Ok(values)) => assert_eq!(values, vec![2.0]),
+            _ => panic!("expected completed GPU response"),
+        }
+        sender.send(Err(io::Error::other("test failure"))).unwrap();
+        assert!(matches!(wait_response(&response, deadline, || false), Awaited::Finished(Err(_))));
+        match wait_response(&response, Instant::now(), || false) {
+            Awaited::Finished(Err(error)) => assert_eq!(error.kind(), io::ErrorKind::TimedOut),
+            _ => panic!("expected GPU deadline error"),
+        }
+    }
+
+    #[test]
+    fn special_protocol_uses_reserved_id_and_recovers_unsupported_reply() {
+        let mut request = Vec::new();
+        let mut reply = io::Cursor::new([3_u8,3,0,b'b',b'a',b'd']);
+        let error = transfer_special(&mut request,&mut reply,2,&[4,2,1,0,0,0,0,0],&[1.0;8],2).unwrap_err();
+        assert_eq!(error.kind(),io::ErrorKind::Unsupported);
+        assert_eq!(&request[..8],&u64::MAX.to_le_bytes());
+        assert_eq!(&request[8..16],&2_u64.to_le_bytes());
+        assert_eq!(request.len(),96+8*4);
+        let mut request = Vec::new();
+        let mut reply = io::Cursor::new([vec![0_u8],1.25_f32.to_le_bytes().to_vec(),(-0.5_f32).to_le_bytes().to_vec()].concat());
+        assert_eq!(transfer_special(&mut request,&mut reply,1,&[0;8],&[0.0;2],2).unwrap(),vec![1.25,-0.5]);
+    }
+
+    #[test]
     fn parity_check_accepts_rounding_but_rejects_corruption() {
         assert!(within_tolerance(0.0, 0.00001));
         assert!(within_tolerance(4.0, 4.0001));
@@ -138,6 +240,24 @@ mod tests {
 }
 
 impl Worker {
+    /// Discard an obsolete result without copying any of its rows into a
+    /// later render. Never enqueue another job behind an outstanding one.
+    fn available(&mut self) -> io::Result<bool> {
+        let Some((response, deadline)) = &self.abandoned else { return Ok(true); };
+        match response.try_recv() {
+            Ok(result) => {
+                self.abandoned = None;
+                match result {
+                    Err(error) if error.kind()==io::ErrorKind::Unsupported => Ok(true),
+                    other => other.map(|_| true),
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) if Instant::now() < *deadline => Ok(false),
+            Err(mpsc::TryRecvError::Empty) => Err(io::Error::new(io::ErrorKind::TimedOut, "Abandoned GPU request timed out")),
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+
     fn start(python: &Path, mode: &str) -> io::Result<(Self, String)> {
         let candidates = python::candidates_for(python, mode);
         if candidates.is_empty() {
@@ -183,7 +303,7 @@ impl Worker {
         let mut input = child.stdin.take().unwrap();
         let mut output = child.stdout.take().unwrap();
         let (requests, jobs) = mpsc::channel::<Request>();
-        let worker = Self { child, requests };
+        let worker = Self { child, requests, abandoned: None };
         let (ready, handshake) = mpsc::channel();
         std::thread::Builder::new().spawn(move || {
             let name = tag(&mut output).and_then(|code| {
@@ -275,8 +395,30 @@ pub fn probe() {
     }
 }
 
-pub(super) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
-    if tuning::active().backend == Backend::Cpu {
+/// Shared device entry for eligible affine and lowered convolution batches.
+/// The caller owns whole-operator CPU fallback and cancellation checks.
+pub(in crate::synthesis::inference) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
+    run_request(Operation::Affine { op: op.clone(), transient: false }, input, output)
+}
+
+/// Dynamic activation matrices must never consume persistent weight cache space.
+pub(in crate::synthesis::inference) fn run_transient(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
+    run_request(Operation::Affine { op: op.clone(), transient: true }, input, output)
+}
+
+/// One bounded, device-resident operation group. Caller checks numeric
+/// parity with its original operator before publishing any result.
+pub(crate) fn run_special(opcode: u64, metadata: [u64;8], input: &[f32], output: &mut [f32]) -> bool {
+    if input.is_empty() || input.len()>8*1024*1024 || output.is_empty() || output.len()>4*1024*1024 {
+        return false;
+    }
+    run_request(Operation::Special {opcode,metadata,output_len:output.len()},input,output)
+}
+
+fn run_request(operation: Operation, input: &[f32], output: &mut [f32]) -> bool {
+    let cancellation = crate::synthesis::execution::current();
+    let cancelled = || cancellation.as_ref().is_some_and(crate::synthesis::execution::Cancellation::is_cancelled);
+    if tuning::active().backend == Backend::Cpu || cancelled() {
         return false;
     }
     // A preview layer must not wait for a different owner's device job
@@ -289,31 +431,56 @@ pub(super) fn run(op: &Affine, input: &[f32], output: &mut [f32]) -> bool {
             _ => initialize(&mut slot), // explicit CLI/offline first use
         }
     }
-    let Some(worker) = slot.as_ref() else {
+    let Some(worker) = slot.as_mut() else {
         return false;
     };
+    match worker.available() {
+        Ok(true) => (),
+        Ok(false) => return false,
+        Err(error) => {
+            *slot = None;
+            failed(error);
+            return false;
+        }
+    }
+    if cancelled() {
+        return false;
+    }
     let (result, response) = mpsc::channel();
     let _ = worker.requests.send(Request {
-        op: op.clone(),
+        operation,
         input: input.to_vec(),
         result,
     });
-    match response
-        .recv_timeout(Duration::from_secs(30))
-        .map_err(io::Error::other)
-        .and_then(|r| r)
-    {
-        Ok(values) => {
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    match wait_response(&response, deadline, cancelled) {
+        Awaited::Cancelled => {
+            // The Python request may already be on the device. Keep its
+            // receiver attached to the worker until it completes, so stale
+            // renders release the Rust lock without losing cached weights.
+            worker.abandoned = Some((response, deadline));
+            false
+        }
+        Awaited::Finished(Ok(values)) => {
+            if cancelled() {
+                return false;
+            }
             output.copy_from_slice(&values);
             if let Status::Ready { batches, .. } = &mut *STATUS.lock().unwrap() {
                 if *batches == 0 {
-                    eprintln!("RynthV GPU affine inference active");
+                    eprintln!("RynthV GPU inference active");
                 }
                 *batches += 1;
             }
             true
         }
-        Err(error) => {
+        Awaited::Finished(Err(error)) if error.kind() == io::ErrorKind::Unsupported => {
+            // A synchronized special-operation failure is not a transport
+            // error. Keep the worker and its resident model weights alive.
+            eprintln!("RynthV GPU operation rejected, using CPU: {error}");
+            false
+        }
+        Awaited::Finished(Err(error)) => {
             *slot = None;
             failed(error);
             false

@@ -154,9 +154,14 @@ impl<'a> Frontend<'a> {
             ));
         }
         let mut output = vec![0.0; log_hz.len()];
-        self.pitch
-            .normalize(log_hz, &mut output, true)
-            .map_err(error)?;
+        // Native DDS/Flat acoustic conditioning follows the legacy MinMax
+        // input contract. Keep the captured reference and SV2 compatibility
+        // implementations separate from this ordinary-render correction.
+        if self.contract == Contract::Native && !crate::synthesis::execution::reference_dsp() {
+            self.pitch.normalize_minmax(log_hz, &mut output).map_err(error)?;
+        } else {
+            self.pitch.normalize(log_hz, &mut output, true).map_err(error)?;
+        }
         if let Some(bounds) = self.pitch_bounds {
             for value in &mut output {
                 *value = value.clamp(bounds[0], bounds[1]);
@@ -180,8 +185,8 @@ impl<'a> Frontend<'a> {
             .map_err(error)?;
         for row in output.values.chunks_exact_mut(self.output_width) {
             // Retain the decoder's confidence for periodic excitation.
-            // The vocoder still receives the legacy binary condition on
-            // its learned-network path, separately from the LF source.
+            // The legacy NHV learned network receives continuous confidence;
+            // its LF source selects the binary gate independently.
             row[0] = row[0].clamp(0.0, 1.0);
             row[1] = row[1].clamp(0.01, 3.0);
             for value in &mut row[self.aperiodicity_start..self.aperiodicity_start + 5] {

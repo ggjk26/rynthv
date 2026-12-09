@@ -1,7 +1,14 @@
 mod dictionary;
+mod alphabet;
+mod cache;
+pub(super) use alphabet::Alphabet;
 pub(in crate::synthesis) mod english;
 mod japanese;
 mod mandarin;
+mod european_onset;
+mod spanish;
+#[path="korean/phonology.rs"]
+mod korean_phonology;
 
 use crate::{
     model::{Language, PronunciationDictionary},
@@ -23,6 +30,8 @@ use std::{
 pub struct LyricFrontend {
     directory: Option<PathBuf>,
     default_language: Language,
+    phoneme_catalog: OnceLock<Result<Option<alphabet::Catalog>>>,
+    lexical_cache:std::sync::Mutex<cache::LexicalCache>,
     dictionaries: HashMap<Language, OnceLock<Result<Lexicon>>>,
 }
 
@@ -56,6 +65,8 @@ impl LyricFrontend {
         Ok(Self {
             directory: directory.map(Path::to_owned),
             default_language,
+            phoneme_catalog:OnceLock::new(),
+            lexical_cache:Default::default(),
             dictionaries,
         })
     }
@@ -86,8 +97,22 @@ impl LyricFrontend {
         // Latin-language defaults must not send Hanzi through an English
         // dictionary/G2P fallback (e.g. ting -> t ih n). Preserve deliberate
         // per-note language overrides and a matching project dictionary.
-        let explicit_language=["languageOverride","phonesetOverride"].iter().any(|key|
-            note.attributes.get(*key).and_then(serde_json::Value::as_str).is_some_and(|v|!v.is_empty()));
+        // A phonetic alphabet tag is not a language selection. In particular,
+        // imported System-alphabet notes still need script-aware language routing.
+        let explicit_language = note.attributes.get("languageOverride")
+            .and_then(serde_json::Value::as_str).is_some_and(|v| !v.is_empty());
+        let project_reading = dictionary.is_some_and(|dict|
+            dict.language == language && dict.entries.contains_key(lyric));
+        // Kana (including mixed kanji/kana words) is unambiguous Japanese
+        // evidence. Do this before the Hanzi fallback on English defaults.
+        // The prolonged sound mark alone is not a language selector.
+        if !explicit_language && !project_reading && !lyric.starts_with('.')
+            && !crate::model::is_sustain_lyric(lyric)
+            && lyric.chars().any(|ch| matches!(ch, '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}'))
+            && self.dictionaries.contains_key(&Language::Japanese)
+        {
+            return Ok(Language::Japanese);
+        }
         if language==Language::English && !explicit_language
             && lyric.chars().any(mandarin::is_han)
             && self.dictionaries.contains_key(&Language::Mandarin)
@@ -99,10 +124,7 @@ impl LyricFrontend {
             || matches!(lyric.to_ascii_lowercase().as_str(), "-" | "+" | "sil" | "pau" | "br")
             || lyric.starts_with('.')
             || (!note.automatic_phonemes && !note.phonemes.trim().is_empty())
-            || ["languageOverride", "phonesetOverride"].iter().any(|key| {
-                note.attributes.get(*key).and_then(serde_json::Value::as_str)
-                    .is_some_and(|value| !value.is_empty())
-            })
+            || explicit_language
             || dictionary.is_some_and(|dict| {
                 dict.language == language && dict.entries.contains_key(lyric)
             })
@@ -119,13 +141,19 @@ impl LyricFrontend {
         }
         // Han characters are shared with Japanese and Cantonese. Keep the
         // inherited reading if it works, including valid rōmaji or pinyin.
-        let candidate = if lyric.chars().any(mandarin::is_han) {
+        let candidate = if lyric.chars().any(|ch| matches!(ch as u32,0xac00..=0xd7a3|0x1100..=0x11ff)) {
+            Language::Korean
+        } else if lyric.chars().any(mandarin::is_han) {
             Language::Mandarin
         } else if lyric.is_ascii() && lyric.bytes().any(|ch| ch.is_ascii_alphabetic()) {
             Language::English
         } else {
             return Ok(language);
         };
+        // Do not silently reinterpret a missing European word/dictionary
+        // as English. Explicit language selection and local vocabulary win.
+        if matches!(language,Language::Spanish|Language::French|Language::German|Language::Portuguese|Language::Italian)
+            && candidate==Language::English{return Ok(language);}
         if language != candidate
             && self.dictionaries.contains_key(&candidate)
             && self.resolve(language, lyric).is_err()
@@ -136,10 +164,44 @@ impl LyricFrontend {
         Ok(language)
     }
 
+    /// Load the optional alphabet table once per immutable voice frontend.
+    /// Malformed resources do not disable legacy native lookup.
+    fn phoneme_catalog(&self)->Result<Option<&alphabet::Catalog>>{
+        self.phoneme_catalog.get_or_init(||{
+            let Some(path)=self.directory.as_ref().map(|d|d.join("phoneme-table.tsv")) else{return Ok(None);};
+            if !path.is_file(){return Ok(None);}
+            alphabet::Catalog::load(&path).map(Some)
+        }).as_ref().map(|value|value.as_ref()).map_err(Clone::clone)
+    }
+
+    pub(in crate::synthesis::score) fn input_phone(&self,language:Language,token:&str,source:Alphabet,tree:&crate::synthesis::voice::PreparedTree)->Result<Option<String>>{
+        if source==Alphabet::Native || matches!(token,"sil"|"pau"|"br"|"cl"|"vf"){
+            return Ok(Some(token.to_owned()));
+        }
+        // Explicit original spelling: preserve the exact native token when
+        // present. For explicitly System input, require a catalogue row;
+        // a spelling collision alone does not identify the intended sound.
+        if source==Alphabet::Original && alphabet::native(tree,language,token)?{
+            return Ok(Some(token.to_owned()));
+        }
+        match self.phoneme_catalog(){
+            Ok(Some(catalog))=>alphabet::choose(tree,language,catalog.candidates(language,token,source)),
+            Ok(None)=>Ok(None),
+            Err(error)=>{eprintln!("RynthV: phoneme alphabet conversion unavailable: {error}");Ok(None)}
+        }
+    }
+
     pub(super) fn english_reading(&self, word: &str) -> Option<Vec<Vec<String>>> {
         match self.lexicon(Language::English).ok()? {
             Lexicon::Dictionary(dictionary) => dictionary.english_reading(word),
             _ => None,
+        }
+    }
+
+    pub(super) fn mandarin_word_reading(&self,word:&str)->Option<Vec<Vec<String>>> {
+        match self.lexicon(Language::Mandarin).ok()? {
+            Lexicon::Mandarin(dictionary)=>dictionary.exact_word(word),
+            _=>None,
         }
     }
 
@@ -164,6 +226,17 @@ impl LyricFrontend {
                 (Some(directory), Language::English) => Ok(Lexicon::Dictionary(Arc::new(
                     self.english_dictionary(directory)
                 ))),
+                (Some(directory), Language::Spanish) => {
+                    let dictionary=match Dictionary::load(directory,Language::Spanish){
+                        Ok(value)=>value,
+                        Err(error)=>{
+                            eprintln!("RynthV: Spanish dictionary fallback: {error}");
+                            Dictionary::builtin_spanish()
+                        }
+                    };
+                    Ok(Lexicon::Dictionary(Arc::new(dictionary)))
+                },
+                (None, Language::Spanish) => Ok(Lexicon::Dictionary(Arc::new(Dictionary::builtin_spanish()))),
                 (Some(directory), language) =>
                     Dictionary::load(directory, language).map(Arc::new).map(Lexicon::Dictionary),
                 (None, Language::Mandarin) => Ok(Lexicon::Mandarin(Arc::clone(
@@ -199,6 +272,7 @@ impl LyricFrontend {
     }
 
     pub(crate) fn resolve(&self, language: Language, lyrics: &str) -> Result<Vec<Vec<String>>> {
+        if let Some(reading)=self.lexical_cache.lock().ok().and_then(|cache|cache.get(language,lyrics)){return Ok(reading);}
         let result = match self.lexicon(language)? {
             Lexicon::Mandarin(dictionary) => dictionary.resolve(lyrics),
             Lexicon::Japanese(dictionary) => dictionary.resolve(lyrics),
@@ -210,6 +284,54 @@ impl LyricFrontend {
                 language.label()
             )));
         }
+        // Only successful raw dictionary/G2P output; validation, aliases,
+        // source timing and per-note overrides remain outside this cache.
+        if let Ok(mut cache)=self.lexical_cache.lock(){cache.insert(language,lyrics,&result);}
         Ok(result)
+    }
+}
+
+
+#[cfg(test)]
+mod alphabet_integration_tests{
+    use super::*;
+    #[test]
+    fn kana_routes_before_hanzi_and_alphabet_is_not_language() {
+        use crate::{model::{Note, QUARTER}, synthesis::plan::NoteInput};
+        let frontend = LyricFrontend::new(None, "english", &[
+            "english".into(), "japanese".into(), "mandarin".into(),
+        ]).unwrap();
+        for (lyric, inherited, expected) in [
+            ("歌う", Language::English, Language::Japanese),
+            ("しょう", Language::Mandarin, Language::Japanese),
+            ("スーパー", Language::English, Language::Japanese),
+            ("亭", Language::English, Language::Mandarin),
+            ("ー", Language::Mandarin, Language::Mandarin),
+        ] {
+            let mut note = Note::new(0, QUARTER, 60);
+            note.lyrics = lyric.into();
+            note.attributes.insert("phonesetOverride".into(), "system".into());
+            assert_eq!(frontend.note_language(&NoteInput::from(&note), inherited, None, false).unwrap(), expected, "{lyric}");
+        }
+        let mut note = Note::new(0, QUARTER, 60);
+        note.lyrics = "歌う".into();
+        note.attributes.insert("languageOverride".into(), "english".into());
+        assert_eq!(frontend.note_language(&NoteInput::from(&note), Language::English, None, false).unwrap(), Language::English);
+        let no_japanese = LyricFrontend::new(None, "english", &["english".into()]).unwrap();
+        note.attributes.clear();
+        assert_eq!(no_japanese.note_language(&NoteInput::from(&note), Language::English, None, false).unwrap(), Language::English);
+    }
+    #[test]
+    fn tagged_system_reading_uses_model_local_spelling_without_changing_input(){
+        let frontend=LyricFrontend::new(None,"japanese",&["japanese".into()]).unwrap();
+        let catalogue=alphabet::Catalog::parse("Language\tPhoneme (System)\tPhoneme (XSAMPA)\tSys. Category\nJapanese\tA\ta\tvowel\n").unwrap();
+        assert!(frontend.phoneme_catalog.set(Ok(Some(catalogue))).is_ok());
+        let tree=crate::synthesis::voice::test_sustain_phone_tree().unwrap();
+        let input=".A";
+        let rows=super::super::pronunciation::split_input_phones(input,Language::Japanese,&frontend,Alphabet::System,&tree).unwrap();
+        assert_eq!(rows,Some(vec![vec!["a".to_owned()]]));
+        assert_eq!(input,".A");
+        assert!(super::super::pronunciation::split_input_phones(".unknown",Language::Japanese,&frontend,Alphabet::System,&tree).unwrap().is_none());
+        assert_eq!(super::super::pronunciation::split_input_phones(".a",Language::Japanese,&frontend,Alphabet::Original,&tree).unwrap(),Some(vec![vec!["a".to_owned()]]));
     }
 }

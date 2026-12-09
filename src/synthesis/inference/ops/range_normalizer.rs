@@ -89,6 +89,16 @@ impl RangeNormalizer {
         Ok(mapped.max(self.output_minimum).min(self.output_maximum))
     }
 
+    /// Legacy DDS/NHV acoustic frontends normalize whole phone or pitch
+    /// rows with the same bounded MinMax contract as their vocoder.
+    pub(crate) fn normalize_minmax(&self, input: &[f32], output: &mut [f32]) -> Result<(), RangeError> {
+        self.check_buffers(input, output)?;
+        for (position, (&value, target)) in input.iter().zip(output.iter_mut()).enumerate() {
+            *target = self.normalize_minmax_scalar(position % self.channels(), value)?;
+        }
+        Ok(())
+    }
+
     pub fn denormalize_scalar(&self, channel: usize, value: f32) -> Result<f32, RangeError> {
         self.check_channel(channel)?;
         Ok(self.denormalize_value(channel, value))
@@ -160,6 +170,16 @@ impl RangeNormalizer {
 #[cfg(test)]
 mod legacy_tests {
     use super::*;
+    #[test]
+    fn legacy_batch_uses_model_bounds_for_each_channel_and_frame() {
+        let n = RangeNormalizer::new(vec![1.0, 0.0, 2.0].into(), vec![3.0, 1.0, 2.0].into(), &[-1.0, 1.0]).unwrap();
+        let input = [0.0, 0.5, 2.0, 4.0, -1.0, 2.001];
+        let mut output = [0.0; 6];
+        n.normalize_minmax(&input, &mut output).unwrap();
+        assert_eq!(output, [-1.0, 0.0, -1.0, 1.0, -1.0, 1.0]);
+        assert!(n.normalize_minmax(&input[..5], &mut output).is_err());
+    }
+
     #[test]
     fn minmax_and_sv2_range_have_distinct_out_of_range_contracts() {
         let n = RangeNormalizer::new(vec![1.0, 1.0].into(), vec![3.0, 1.0].into(), &[-1.0, 1.0]).unwrap();

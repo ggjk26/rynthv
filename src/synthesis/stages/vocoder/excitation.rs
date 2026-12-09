@@ -30,6 +30,7 @@ pub struct ExcitationBatch {
 pub struct Excitation {
     hop: usize,
     reference: bool,
+    legacy_clock: bool,
     frame_period: f32,
     sample_rate: f32,
     window: Vec<f32>,
@@ -80,6 +81,7 @@ impl Excitation {
         Ok(Self {
             hop,
             reference: crate::synthesis::execution::reference_dsp(),
+            legacy_clock: false,
             frame_period,
             sample_rate,
             window,
@@ -99,6 +101,15 @@ impl Excitation {
             priming: true,
             finished: false,
         })
+    }
+
+    /// The 13-child NHV graph was conditioned on the serialized source
+    /// clock (f32 increments, f64 cumulative sum). Select this independently
+    /// of reference arithmetic so FFT acceleration and precise chirps remain
+    /// available in ordinary legacy rendering.
+    pub(super) fn with_legacy_clock(mut self, enabled: bool) -> Self {
+        self.legacy_clock = enabled;
+        self
     }
 
     /// Reset is an explicit stream boundary, not an unvoiced-frame action.
@@ -164,7 +175,7 @@ impl Excitation {
             // Unvoiced acoustic frames can carry a placeholder F0. Do not
             // interpolate that value into the first audible voiced window.
             // Keep the phase clock running for the learned modulation path.
-            phase = if self.reference {
+            phase = if self.reference || self.legacy_clock {
                 // Float32 hop increment, float64 cumulative sum; unvoiced
                 // frames still advance with their supplied physical F0.
                 phase + f64::from(self.frame_period * frame.f0_hz)
@@ -174,21 +185,36 @@ impl Excitation {
             if !phase.is_finite() {
                 return Err(VoiceError::new("Vocoder excitation phase overflow"));
             }
-            overlap.copy_within(self.hop.., 0);
-            overlap[self.hop..].fill(0.0);
-            if frame.voicing > 0.0 {
-                self.synthesize_frame(*frame, phase)?;
-                for ((sample, &value), &window) in
-                    overlap.iter_mut().zip(&self.waveform).zip(&self.window)
-                {
-                    *sample += window * value * frame.voicing;
-                }
-            }
-            if !priming {
-                samples.extend_from_slice(&overlap[..self.hop]);
-            }
             phase_cycles.push(phase);
-            priming = false;
+        }
+        // All source phase clocks are computed chronologically above.
+        // Independent two-hop harmonic windows may now be synthesized in
+        // bounded GPU batches, but their overlap is still joined in order.
+        let width = self.hop * 2;
+        let batch_frames = (1024*1024 / width).clamp(1,128);
+        for (chunk, phases) in frames.chunks(batch_frames).zip(phase_cycles.chunks(batch_frames)) {
+            let device = self.try_device_waveforms(chunk, phases)?;
+            for (index, (frame, &phase)) in chunk.iter().zip(phases).enumerate() {
+                checkpoint()?;
+                overlap.copy_within(self.hop.., 0);
+                overlap[self.hop..].fill(0.0);
+                if frame.voicing > 0.0 {
+                    if let Some(waveforms) = &device {
+                        self.waveform.copy_from_slice(&waveforms[index*width..(index+1)*width]);
+                    } else {
+                        self.synthesize_frame(*frame, phase)?;
+                    }
+                    for ((sample, &value), &window) in
+                        overlap.iter_mut().zip(&self.waveform).zip(&self.window)
+                    {
+                        *sample += window * value * frame.voicing;
+                    }
+                }
+                if !priming {
+                    samples.extend_from_slice(&overlap[..self.hop]);
+                }
+                priming = false;
+            }
         }
         if flush_tail {
             samples.extend_from_slice(&overlap[self.hop..]);
@@ -209,12 +235,48 @@ impl Excitation {
         })
     }
 
+    fn try_device_waveforms(&mut self,frames:&[ExcitationFrame],phases:&[f64])->Result<Option<Vec<f32>>>{
+        if self.reference || frames.len()<16 || frames.len()>128
+            || crate::synthesis::execution::reference_dsp()
+            || crate::synthesis::tuning::active().backend!=crate::synthesis::tuning::Backend::Cuda
+            || frames.iter().filter(|f|f.voicing>0.0).count()<16 {
+            return Ok(None);
+        }
+        let width=self.hop*2;
+        let mut angles=Vec::new();
+        let mut coefficients=Vec::new();
+        let mut positions=Vec::new();
+        for (i,(frame,&phase)) in frames.iter().zip(phases).enumerate(){
+            checkpoint()?;
+            if frame.voicing>0.0 {
+                if let Some(angle)=self.prepare_frame(*frame,phase)?{
+                    angles.push(angle);
+                    positions.push(i);
+                    for (&real,&imag) in self.real[..width].iter().zip(&self.imag[..width]){
+                        coefficients.extend([real,imag]);
+                    }
+                }
+            }
+        }
+        let Some(waves)=self.fourier.try_batch(&angles,&coefficients)? else{return Ok(None);};
+        let mut aligned=vec![0.0;frames.len()*width];
+        for (i,row) in positions.into_iter().zip(waves.chunks_exact(width)){
+            aligned[i*width..(i+1)*width].copy_from_slice(row);
+        }
+        Ok(Some(aligned))
+    }
+
     fn synthesize_frame(&mut self, frame: ExcitationFrame, phase: f64) -> Result<()> {
+        let Some(angle)=self.prepare_frame(frame,phase)? else{return Ok(());};
+        self.fourier.synthesize(angle,&self.real,&self.imag,&mut self.waveform)
+    }
+
+    fn prepare_frame(&mut self, frame: ExcitationFrame, phase: f64) -> Result<Option<f32>> {
         let limit = (self.sample_rate * 0.5) / frame.f0_hz;
         // An out-of-range harmonic count skips excitation. A saturating cast
         // would instead create the maximum allowed set of harmonics.
         let width = self.hop * 2;
-        let count = if self.reference {
+        let count = if self.reference || self.legacy_clock {
             // The reference normalizes by min(floor(Nyquist/F0), width),
             // even though bin zero is DC and the final bin is not generated.
             (limit as usize).min(width)
@@ -227,7 +289,7 @@ impl Excitation {
         let count = count.min(width - 1);
         self.waveform.fill(0.0);
         if count == 0 {
-            return Ok(());
+            return Ok(None);
         }
         self.real.fill(0.0);
         self.imag.fill(0.0);
@@ -248,7 +310,11 @@ impl Excitation {
         }
         let phase_reference = -self.phases[0];
         let fraction = phase.fract() as f32;
-        let normalization = limit.min((width - 1) as f32);
+        let normalization = if self.legacy_clock {
+            normalization_count as f32
+        } else {
+            limit.min((width - 1) as f32)
+        };
         for harmonic in 1..=count {
             let (amplitude, angle) = if self.reference {
                 let magnitude = (((self.amplitudes[harmonic - 1] * (1.0 / normalization_count as f32))
@@ -270,12 +336,7 @@ impl Excitation {
             self.real[harmonic] = cosine * amplitude;
             self.imag[harmonic] = sine * amplitude;
         }
-        self.fourier.synthesize(
-            (frame.f0_hz * -std::f32::consts::TAU) / self.sample_rate,
-            &self.real,
-            &self.imag,
-            &mut self.waveform,
-        )
+        Ok(Some((frame.f0_hz * -std::f32::consts::TAU) / self.sample_rate))
     }
 }
 
@@ -353,6 +414,35 @@ mod phase_tests {
 #[cfg(test)]
 mod native_clock_tests {
     use super::*;
+    #[test]
+    fn legacy_model_clock_preserves_serialized_phase_without_reference_fft() {
+        let frames: Vec<_> = (0..37).map(|i| ExcitationFrame {
+            f0_hz: 180.0 + 6.7 * i as f32,
+            shape: 1.2,
+            voicing: if (11..16).contains(&i) {0.0} else {1.0},
+        }).collect();
+        let mut source = crate::synthesis::execution::with_reference_dsp(false, ||
+            Excitation::new(240, 0.005, 1.0)).unwrap().with_legacy_clock(true);
+        assert!(!source.reference);
+        let whole = source.process(&frames, true).unwrap();
+        let mut phase = 0.0;
+        for (frame, actual) in frames.iter().zip(&whole.phase_cycles) {
+            phase += f64::from(0.005_f32 * frame.f0_hz);
+            assert_eq!(*actual, phase);
+        }
+        source.reset();
+        let mut samples = Vec::new();
+        let mut phases = Vec::new();
+        for chunk in frames.chunks(7) {
+            let batch = source.process(chunk, false).unwrap();
+            samples.extend(batch.samples);
+            phases.extend(batch.phase_cycles);
+        }
+        samples.extend(source.process(&[], true).unwrap().samples);
+        assert_eq!(samples, whole.samples);
+        assert_eq!(phases, whole.phase_cycles);
+    }
+
     #[test]
     fn native_clock_consumes_unvoiced_pitch_and_is_chunk_invariant() {
         let frames = [ExcitationFrame { f0_hz: 220.0, shape: 1.2, voicing: 1.0 },

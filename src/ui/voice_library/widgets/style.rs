@@ -15,9 +15,9 @@ pub(crate) fn style(
     let id = ui.make_persistent_id(("vocal-mode", name));
     let expanded_id = id.with("expanded");
     let expanded = ui.data_mut(|data| data.get_temp::<bool>(expanded_id).unwrap_or(false));
-    // Collapsed vocal styles are lightweight summary rows; the controls
-    // expand to the full three-component editor only when requested.
-    let height = if expanded { 100.0 } else { 38.0 };
+    // Collapsed styles expose a real master knob, with separate rings for
+    // the three model-supported components. Expanded rows keep their own knobs.
+    let height = if expanded { 100.0 } else { 76.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     ui.painter().rect_filled(rect, 3, STYLE_FILL);
     ui.painter().text(
@@ -34,7 +34,7 @@ pub(crate) fn style(
     let row = if expanded {
         None
     } else {
-        Some(ui.interact(rect, id.with("summary-row"), Sense::click())
+        Some(ui.interact(Rect::from_min_max(rect.min,pos2((rect.right()-108.0).max(rect.left()),rect.bottom())), id.with("summary-row"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand))
     };
     let toggle_rect = Rect::from_center_size(
@@ -67,17 +67,31 @@ pub(crate) fn style(
     if expanded {
         components(ui, id, rect, values, enabled_components, lang)
     } else {
-        let level = numeric::mean(values, &enabled_components);
-        let summary = format!("{level:.0}%");
-        ui.painter().text(
-            pos2(rect.right() - 45.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            summary,
-            FontId::proportional(12.0),
-            MUTED,
-        );
-        ControlResponse::default()
+        master(ui,id,rect,values,enabled_components,lang)
     }
+}
+
+fn master(ui:&mut Ui,id:Id,rect:Rect,values:&mut [f64;3],enabled:[bool;3],lang:crate::ui::settings::UiLanguage)->ControlResponse{
+    // Reuse the existing transactional control implementation (drag origin,
+    // cancellation, precise entry, fine stepping and undo). A group drag
+    // applies one relative delta only to enabled components.
+    let center=pos2(rect.right()-65.0,rect.top()+29.0);
+    let pointer=Rect::from_center_size(center,vec2(54.0,54.0));
+    let number=Rect::from_center_size(pos2(center.x,rect.bottom()-10.0),vec2(66.0,16.0));
+    let response=numeric::control(ui,id.with("master"),values,&enabled,
+        Geometry{pointer,number,vertical:true,centered:true},percentage(),lang);
+    let painter=ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    for (index,radius) in [19.0,23.0,27.0].into_iter().enumerate(){
+        arc(&painter,center,radius,1.0,BUTTON);
+        if enabled[index]&&values[index]>0.0{arc(&painter,center,radius,(values[index]/150.0) as f32,MUTED);}
+    }
+    let mean=numeric::mean(values,&enabled);
+    dial(&painter,center,14.0,mean,if ui.is_enabled(){TEXT}else{MUTED});
+    // The shared numeric widget owns text editing. Do not paint over it.
+    if !response.active && !ui.rect_contains_pointer(number){
+        painter.text(number.center(),Align2::CENTER_CENTER,format!("{mean:.0}%"),FontId::proportional(11.0),MUTED);
+    }
+    response
 }
 
 fn components(
@@ -177,6 +191,7 @@ fn percentage() -> Spec<'static> {
 }
 
 fn arc(painter: &Painter, center: Pos2, radius: f32, amount: f32, color: Color32) {
+    if amount<=0.0{return;}
     let points: Vec<_> = (0..=60)
         .map(|step| {
             let angle = (135.0 + step as f32 / 60.0 * 270.0 * amount.clamp(0.0, 1.0)).to_radians();

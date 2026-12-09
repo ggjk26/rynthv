@@ -50,9 +50,16 @@ pub(super) fn generate(
     let mut current_text = 0;
     // Noise must be replayed from zero even when feature preparation starts at
     // a later aligned frame. Resets also discard the cached normal partner.
+    let reference = crate::synthesis::execution::reference_dsp();
     for frame in 0..total {
-        let note_event = note_seed.next_event();
-        let text_event = text_seed.next_event();
+        if frame.is_multiple_of(256) {
+            crate::synthesis::execution::checkpoint()?;
+        }
+        // An edited phone may occupy zero frames. Process all coincident
+        // events before sampling, so neither seed stream runs late relative
+        // to the acoustic timeline. Preserve the recovered diagnostic cadence.
+        let note_event = if reference { note_seed.next_event() } else { note_seed.next_aligned_event() };
+        let text_event = if reference { text_seed.next_event() } else { text_seed.next_aligned_event() };
         if let Some(seed) = note_event {
             current_note = seed;
         }
@@ -82,6 +89,52 @@ pub(super) fn generate(
 mod reference_tests {
     use super::*;
     use crate::synthesis::stages::timbre::records::{AcousticNote, AcousticPhone};
+
+    #[test]
+    fn zero_frame_events_align_both_acoustic_noise_streams() {
+        use crate::synthesis::inference::noise::seeds::context_hash;
+        let notes = [2, 0, 0, 6].into_iter().zip([1, 2, 3, 4])
+            .map(|(frames, seed)| AcousticNote {
+                frames, timbre_seed: Some(seed), kind: 0, factor: None,
+            }).collect::<Vec<_>>();
+        let phones = [2, 0, 0, 6].into_iter().zip(["a", "k", "t", "i"])
+            .map(|(frames, token)| AcousticPhone { frames, token, impulse: None })
+            .collect::<Vec<_>>();
+        let pitch = [60.0; 8];
+        let input = RecordsInput {
+            notes: &notes, phones: &phones, midi_pitch: &pitch,
+            controls: None, requested_frame: 0,
+        };
+        for salt in ["pingpongpingpong", "non terrae plus ultra"] {
+            for retained_noise_only in [false, true] {
+                let config = RecordsConfig { stride: 4, retained_noise_only, ..Default::default() };
+                let mut normal = NormalNoise::default();
+                let mut expected = Vec::new();
+                for frame in 0..8 {
+                    if frame == 0 {
+                        normal.reseed(1 ^ context_hash(format!("{salt}_a_k_0").as_bytes()));
+                    } else if frame == 2 {
+                        normal.reseed(4 ^ context_hash(format!("{salt}t_i__0").as_bytes()));
+                    }
+                    let retain = frame % 4 == 3;
+                    if !retained_noise_only || retain {
+                        for _ in 0..3 {
+                            let value = normal.next_sample();
+                            if retain { expected.push(value); }
+                        }
+                    }
+                }
+                let actual = generate(&config, &input, 0, 3, 1.0, salt).unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(generate(&config, &input, 4, 3, 1.0, salt).unwrap(), actual[3..]);
+            }
+            let config = RecordsConfig { stride: 1, ..Default::default() };
+            let aligned = generate(&config, &input, 0, 3, 1.0, salt).unwrap();
+            let reference = crate::synthesis::execution::with_reference_dsp(true,
+                || generate(&config, &input, 0, 3, 1.0, salt)).unwrap();
+            assert_ne!(aligned, reference);
+        }
+    }
 
     #[test]
     fn retained_cadence_preserves_absolute_seed_events_and_crop(){

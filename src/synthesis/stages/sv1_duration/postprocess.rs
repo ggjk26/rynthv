@@ -97,6 +97,16 @@ pub(super) fn execute(
         let reserved=if target<seconds{extra*target/seconds}else{extra};
         redistribute(&mut seconds_by_phone, &classes, target-reserved)?;
         if let Some(index)=sustained{seconds_by_phone[index]+=reserved;}
+        // The native DDS clock reserves a single frame, but a consonant
+        // whose continuous allocation collapsed can still lose its attack.
+        // Preserve the borrowed record target and the independent F0 clock.
+        if !crate::synthesis::execution::reference_dsp()
+            && crate::synthesis::stages::duration::frontend::automatic_articulation(record) {
+            let step=frontend::timing(record)?.0;
+            let classes=crate::synthesis::stages::duration::frontend::articulation_classes(tree,record)?;
+            crate::synthesis::stages::duration::frontend::protect_articulation(
+                &mut seconds_by_phone,&classes,step,step*2.0,step*4.0);
+        }
         result.extend(seconds_by_phone.into_iter().enumerate().map(
             |(phone_index, duration_seconds)| PhoneDuration {
                 record_index,

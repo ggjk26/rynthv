@@ -280,6 +280,7 @@ pub(crate) fn postprocess_typed(
                 .clamp(0.0,rounded_frames(total_frames))
         }else{0.0};
         let base=rounded_frames(total_frames)-extra;
+        let start = output.len();
         let mut accumulated = 0.0;
         let mut previous = 0_usize;
         for (phone_index, weight) in weights.iter().enumerate() {
@@ -302,9 +303,71 @@ pub(crate) fn postprocess_typed(
                 frames,
             });
         }
+        // A later global boundary clamp cannot recover an onset that
+        // received zero frames inside its own syllable. Protect only very
+        // short articulation from a neighboring vowel in this record.
+        if !crate::synthesis::execution::reference_dsp() && automatic_articulation(record) {
+            let classes = articulation_classes(tree,record)?;
+            let rows = &mut output[start..];
+            let mut lengths: Vec<f64> = rows.iter().map(|p|p.frames as f64).collect();
+            protect_articulation(&mut lengths,&classes,1.0,2.0,4.0);
+            for (row, length) in rows.iter_mut().zip(lengths) {
+                row.frames = length as usize;
+                row.duration_seconds = length*step;
+            }
+        }
     }
     let (step, _) = records[0].timing()?;
     super::controls::allocate_boundaries(records, output, step, phrase_start_seconds)
+}
+
+/// Only automatic timing is eligible. Never overwrite explicit phoneme
+/// duration, left-offset, strength or other per-phone user controls.
+pub(crate) fn automatic_articulation(record:&DurationRecord)->bool {
+    record.phones.iter().all(|p|p.duration_seconds.is_none() && p.attributes==Default::default())
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ArticulationClass { Vowel, Consonant, Barrier, Other }
+
+pub(crate) fn articulation_classes(tree:&PreparedTree,record:&DurationRecord)->Result<Vec<ArticulationClass>> {
+    record.phones.iter().map(|phone|{
+        let p=tree.resolve_phone(&phone.language,&phone.token)?;
+        Ok(if p.used_silence_fallback || matches!(phone.token.as_str(),"sil"|"pau"|"br")
+            || matches!(p.source_class,Some("silence"|"breath")) {
+            ArticulationClass::Barrier
+        } else {
+            match p.source_class {
+                Some("vowel"|"diphthong")=>ArticulationClass::Vowel,
+                Some("stop"|"fricative"|"affricate"|"nasal"|"coda"|"semivowel"|"liquid")=>ArticulationClass::Consonant,
+                _=>ArticulationClass::Other,
+            }
+        })
+    }).collect()
+}
+
+/// Repair only collapsed or <= one-hop consonants, keeping normal model
+/// predictions unchanged. Borrow from the nearest eligible vowel on either
+/// side in the same uninterrupted segment; preserve a four-hop vowel core.
+/// The caller supplies either integer frame units or continuous seconds.
+pub(crate) fn protect_articulation(lengths:&mut [f64],classes:&[ArticulationClass],short:f64,target:f64,vowel_floor:f64) {
+    if lengths.len()!=classes.len() || lengths.iter().any(|v|!v.is_finite()||*v<0.0) {return;}
+    let mut start=0;
+    while start<classes.len(){
+        if classes[start]==ArticulationClass::Barrier {start+=1;continue;}
+        let end=classes[start..].iter().position(|c|*c==ArticulationClass::Barrier)
+            .map_or(classes.len(),|i|start+i);
+        for i in start..end {
+            if classes[i]!=ArticulationClass::Consonant || lengths[i]>short {continue;}
+            let donor=(start..end).filter(|&j|classes[j]==ArticulationClass::Vowel && lengths[j]>vowel_floor)
+                .min_by_key(|&j|i.abs_diff(j));
+            if let Some(j)=donor {
+                let delta=(target-lengths[i]).min(lengths[j]-vowel_floor);
+                if delta>0.0 {lengths[j]-=delta;lengths[i]+=delta;}
+            }
+        }
+        start=end;
+    }
 }
 
 pub(super) fn rounded_frames(value: f64) -> f64 {
@@ -358,5 +421,37 @@ mod linked_tests{
         assert_eq!(linked_nucleus(&tree,&record).unwrap(),Some(1));
         record.linked_durations_seconds.clear();
         assert_eq!(linked_nucleus(&tree,&record).unwrap(),None);
+    }
+}
+
+
+#[cfg(test)]
+mod articulation_tests {
+    use super::*;
+    use ArticulationClass::*;
+    #[test]
+    fn collapsed_consonants_borrow_only_local_vowel_time(){
+        let mut frames=[0.0,14.0,1.0,0.0,0.0,12.0,3.0];
+        let classes=[Consonant,Vowel,Consonant,Barrier,Consonant,Vowel,Consonant];
+        let total=frames.iter().sum::<f64>();
+        protect_articulation(&mut frames,&classes,1.0,2.0,4.0);
+        assert_eq!(frames,[2.0,11.0,2.0,0.0,2.0,10.0,3.0]);
+        assert_eq!(frames.iter().sum::<f64>(),total);
+    }
+    #[test]
+    fn tiny_syllable_and_pause_do_not_steal_time(){
+        let mut frames=[0.0,4.0,0.0,0.0,25.0];
+        protect_articulation(&mut frames,&[Consonant,Vowel,Consonant,Barrier,Vowel],1.0,2.0,4.0);
+        assert_eq!(frames,[0.0,4.0,0.0,0.0,25.0]);
+    }
+    #[test]
+    fn continuous_seconds_preserve_total(){
+        let mut seconds=[0.002,0.1,0.005,0.025];
+        let total=seconds.iter().sum::<f64>();
+        protect_articulation(&mut seconds,&[Consonant,Vowel,Consonant,Consonant],0.005,0.01,0.02);
+        assert!((seconds[0]-0.01).abs()<1e-12);
+        assert!((seconds[2]-0.01).abs()<1e-12);
+        assert_eq!(seconds[3],0.025);
+        assert!((seconds.iter().sum::<f64>()-total).abs()<1e-12);
     }
 }
