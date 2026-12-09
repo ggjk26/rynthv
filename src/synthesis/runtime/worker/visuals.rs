@@ -95,6 +95,12 @@ impl SessionVisuals {
     }
 
     fn store(&mut self, patch: VisualPatch) {
+        // Forward streaming normally appends disjoint patches. Preserve the
+        // existing overlap/split path for seeks and seam replacements.
+        if self.patches.last().is_none_or(|last| last.range.end <= patch.range.start) {
+            self.patches.push(patch);
+            return;
+        }
         let mut retained = Vec::with_capacity(self.patches.len() + 2);
         for previous in self.patches.drain(..) {
             if previous.range.end <= patch.range.start || previous.range.start >= patch.range.end {
