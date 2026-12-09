@@ -162,7 +162,7 @@ impl Mobile {
         }
         self.context_ui(ui);
         ui.label(
-            "在系统文件管理器的 RynthV 中放入 SV1、SV2 或 Flat 声库。Flat 的共享模型放在 Models。",
+            "SFPK：返回启动界面，选择「导入外部 SFPK 声库」，然后进入编辑器并选择声库。也可在系统文件管理器的 RynthV 中放入已解包的 SV1、SV2 或 Flat 声库。Flat 的共享模型放在 Models。",
         );
     }
 

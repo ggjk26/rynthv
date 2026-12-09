@@ -179,6 +179,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Test local SFPK installer with synthetic archives
+        run: |
+          mkdir -p "$RUNNER_TEMP/sfpk-tests"
+          javac -d "$RUNNER_TEMP/sfpk-tests" android/java/SfpkInstaller.java android/tests/SfpkInstallerTest.java
+          java -cp "$RUNNER_TEMP/sfpk-tests" org.rynthv.mobile.SfpkInstallerTest
       - uses: android-actions/setup-android@v4
         with:
           packages: platform-tools

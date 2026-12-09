@@ -235,7 +235,14 @@ fn entry_nofs(
     if flat::is_flat(path) || flat::is_flat_package(path) {
         flat::entry(path, models, flat_timing)
     } else {
-        nofs::entry(path)
+        let native = nofs::entry(path)?;
+        // A complete native NOFS remains preferred. SFPK voice.nofs may
+        // instead be a partial/opaque resource with a descriptive sidecar.
+        if !native.availability.is_loadable() && flat::has_package_sidecar(path) {
+            flat::entry(path, models, flat_timing)
+        } else {
+            Ok(native)
+        }
     }
 }
 

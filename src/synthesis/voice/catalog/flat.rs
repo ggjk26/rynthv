@@ -26,6 +26,15 @@ pub(in crate::synthesis::voice) fn is_flat(path: &Path) -> bool {
 }
 
 /// A native binary NOFS signature takes precedence over the package filename.
+pub(super) fn has_package_sidecar(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("voice.nofs") || name.eq_ignore_ascii_case("info.nofs"))
+        && path.parent().is_some_and(|parent| {
+            parent.join("config.json").is_file() || fs::read_dir(parent).ok().is_some_and(|entries| {
+                entries.take(512).flatten().any(|item| item.file_name().eq_ignore_ascii_case("config.json") && item.path().is_file())
+            })
+        })
+}
+
 pub(in crate::synthesis::voice) fn is_flat_package(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("info.nofs"))
         && !File::open(path).is_ok_and(|mut file| {
@@ -51,7 +60,7 @@ pub(super) fn entry(
         model_version: None,
         family: None,
         directory: path.to_owned(),
-        display_name: if is_flat_package(path) {
+        display_name: if is_flat_package(path) || has_package_sidecar(path) {
             path.parent().and_then(Path::file_name).unwrap_or_default()
                 .to_string_lossy().into_owned()
         } else {
@@ -101,7 +110,7 @@ pub(super) fn entry(
                 format!("Flat NOFS-JSON 解析失败：{error}")
             ),
         }
-    } else if is_flat_package(path) {
+    } else if is_flat_package(path) || has_package_sidecar(path) {
         let parent = path.parent().ok_or_else(|| {
             VoiceError::new("Flat info.nofs 没有可用的上级目录")
         })?;
@@ -128,27 +137,22 @@ pub(super) fn entry(
                 entry.model_dependencies = manifest.model_ids.iter().enumerate()
                     .map(|(i, id)| {
                         let role = manifest.model_types.get(i).map(String::as_str).unwrap_or("unknown");
-                        let found = model_root.is_some_and(|root| manifest_model_exists(root, role, id))
+                        let found = manifest_model_exists(parent, role, id)
+                            || model_root.is_some_and(|root| manifest_model_exists(root, role, id))
                             || (is_timing_role(role)
                                 && timing_override.is_some_and(|path| matching_model_path(path, id)));
                         if found { installed += 1; }
                         let status = if found {
                             "已找到文件"
-                        } else if model_root.is_some() {
-                            "未找到文件"
                         } else {
-                            "未检查：未配置模型目录"
+                            "未找到文件"
                         };
                         format!("{role}：{id}（{status}）")
                     })
                     .collect();
-                let check = if model_root.is_some() || timing_override.is_some() {
-                    format!("依赖模型 {installed}/{} 已找到", manifest.model_ids.len())
-                } else {
-                    "未配置 Flat 模型目录".to_owned()
-                };
+                let check = format!("依赖模型 {installed}/{} 已找到", manifest.model_ids.len());
                 entry.availability = VoiceAvailability::Unsupported(format!(
-                    "Flat SFPK 安装清单 v{}：{check}。{}。info.nofs 二进制格式未解码；暂不能试听/导出",
+                    "Flat SFPK 安装清单 v{}：{check}。{}。NOFS 二进制资源未受当前 Flat 合成引擎支持；暂不能试听/导出",
                     manifest.version, manifest.notes.join("；")
                 ));
             }

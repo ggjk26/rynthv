@@ -296,7 +296,7 @@ impl FlatManifest {
         let model_types = text_array(object, "model_types")?;
         let phonesets = text_array(object, "phonesets")?;
         let mut notes = Vec::new();
-        if model_ids.len() != model_types.len() {
+        if !model_types.is_empty() && model_ids.len() != model_types.len() {
             notes.push(format!(
                 "config.json 的 models ({}) 与 model_types ({}) 数量不一致",
                 model_ids.len(), model_types.len()
@@ -317,7 +317,7 @@ impl FlatManifest {
                 notes.push(format!("model_types[{index}] 包含不支持的角色字符"));
             }
         }
-        notes.push("info.nofs 是未解析的二进制资源；仅解析相邻 config.json".to_owned());
+        notes.push("NOFS 是未解析或不完整的二进制资源；仅解析相邻 config.json".to_owned());
         Ok(Self {
             name: optional_text(object, "name")?.unwrap_or("SV Flat Package").to_owned(),
             version: version(object)?,
