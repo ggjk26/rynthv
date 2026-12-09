@@ -210,6 +210,24 @@ mod tests {
         }
     }
     #[test]
+    fn gender_combination_clamps_only_after_ensemble_offset(){
+        let mut project=Project::default();
+        project.tracks[0].main_ref.extra.insert("voice".into(),serde_json::json!({"paramGender":1.0}));
+        let group=&mut project.tracks[0].main_group;
+        group.notes.push(Note::new(0,QUARTER,60));
+        group.parameters.insert("gender".into(),Automation{points:vec![(0,1.0),(QUARTER,1.0)],..Automation::default()});
+        let mut planner=Planner::default();
+        let plan=planner.update(&project,1,|_|None);
+        let mut input=plan.requests.values().next().unwrap().input.clone();
+        input.track_automation.insert("gender".into(),Automation{points:vec![(0,0.8),(QUARTER,0.8)],..Automation::default()});
+        let curves=PreparedAutomations::new(&input).unwrap().map(std::sync::Arc::new);
+        let mut controls=PreparedVoiceControls::new(&input,VoiceFamily::Sv2,curves,None).unwrap().unwrap();
+        controls.ensemble_gender=-0.9;
+        let result=controls.sample_vocoder_controls(0.1,0.005,1).unwrap().unwrap();
+        assert!((result[0].formant_ratio-gender_ratio(1.9)).abs()<1e-6);
+    }
+
+    #[test]
     fn gender_ratio_is_monotone_and_neutral(){
         assert_eq!(gender_ratio(0.0),1.0);
         assert!(gender_ratio(1.0)<1.0&&gender_ratio(-1.0)>1.0);

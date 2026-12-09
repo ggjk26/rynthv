@@ -350,6 +350,39 @@ mod tests {
     }
 
     #[test]
+    fn automated_gender_is_identical_across_stream_partitions() {
+        let hop=240;
+        let frames=24;
+        let params=Sequence::from_values(4,(0..frames).flat_map(|i|{
+            [0.06+(i as f32)*0.001,-0.12,0.05,0.02]
+        }).collect()).unwrap();
+        let excitation=Sequence::from_values(hop,(0..frames*hop).map(|i|{
+            if (8*hop..12*hop).contains(&i){0.0}else{
+                0.1*(TAU*220.0*i as f32/48000.0).sin()
+            }
+        }).collect()).unwrap();
+        let controls:Vec<_>=(0..frames).map(|i|SpectralControl{
+            voice:VoiceControl{formant_ratio:((i as f32/(frames-1) as f32-0.5)*1.0).exp(),..VoiceControl::default()},
+            f0_hz:220.0,shape:1.0
+        }).collect();
+        for component in [Component::Primary,Component::Secondary]{
+            let mut whole=DynamicFilter::new(hop,hop*2,1024,48000,component).unwrap();
+            let expected=whole.process(&params,&excitation,&controls,true).unwrap();
+            for size in [1,3,7,13]{
+                let mut split=DynamicFilter::new(hop,hop*2,1024,48000,component).unwrap();
+                let mut actual=Vec::new();
+                for start in (0..frames).step_by(size){
+                    let end=(start+size).min(frames);
+                    actual.extend(split.process(&params.slice_frames(start..end).unwrap(),&excitation.slice_frames(start..end).unwrap(),&controls[start..end],false).unwrap().values);
+                }
+                actual.extend(split.process(&Sequence::zeros(0,4).unwrap(),&Sequence::zeros(0,hop).unwrap(),&[],true).unwrap().values);
+                assert_eq!(actual,expected.values,"chunk size {size}");
+                assert!(actual.iter().all(|v|v.is_finite()));
+            }
+        }
+    }
+
+    #[test]
     fn final_overlap_retains_last_learned_filter_and_controls() {
         let hop = 240;
         let frames = 4;
