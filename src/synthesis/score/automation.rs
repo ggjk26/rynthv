@@ -135,7 +135,10 @@ impl PreparedAutomations {
                         CurveGrid {
                             default: 0.0,
                             baseline: 0.0,
-                            range: (-150.0, 150.0),
+                            // Local + track automation must be added to the
+                            // static amount before final component saturation.
+                            // Early clipping loses cancellation with baseline.
+                            range: (f64::NEG_INFINITY, f64::INFINITY),
                             begin: acoustic_begin,
                             end: acoustic_end,
                             step: ACOUSTIC_GRID,

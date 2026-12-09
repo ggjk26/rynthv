@@ -87,6 +87,31 @@ mod tests{
     use crate::model::VocalModeValues;
     use std::collections::BTreeMap;
     #[test]
+    fn inherited_modes_and_combined_automation_reach_the_same_stage(){
+        use crate::{model::{Automation,Note,Project,QUARTER},synthesis::{plan::Planner,score::PreparedAutomations}};
+        let mut project=Project::default();
+        project.tracks[0].main_ref.extra.insert("voice".into(),serde_json::json!({"vocalModeParams":{"Soft":100,"Joyfu":150}}));
+        project.tracks[0].main_group.notes.push(Note::new(0,QUARTER,60));
+        let mut planner=Planner::default();
+        let plan=planner.update(&project,1,|_|None);
+        let mut input=plan.requests.values().next().unwrap().input.as_ref().clone();
+        input.voice.instance_options.insert("voice".into(),serde_json::json!({"vocalModeInherited":true,"vocalModeParams":{"Soft":20}}));
+        let curve=|value|Automation{points:vec![(0,value),(QUARTER,value)],..Automation::default()};
+        input.vocal_modes.insert("Soft".into(),curve(30.));
+        input.track_vocal_modes.insert("Soft".into(),curve(-30.));
+        let curves=PreparedAutomations::new(&input).unwrap().map(std::sync::Arc::new);
+        let controls=PreparedVoiceControls::new(&input,VoiceFamily::Sv2,curves,None).unwrap().unwrap();
+        let names=["Soft".into()];
+        assert_eq!(controls.sample_styles(&names,VocalModeComponent::Timbre,0.1,0.005,2).unwrap().unwrap().values,vec![1.;2]);
+        assert_eq!(controls.sample_styles(&names,VocalModeComponent::Pitch,0.1,0.005,2).unwrap().unwrap().values,vec![1.3;2]);
+        input.voice.instance_options.insert("voice".into(),serde_json::json!({"vocalModeInherited":false}));
+        let curves=PreparedAutomations::new(&input).unwrap().map(std::sync::Arc::new);
+        let controls=PreparedVoiceControls::new(&input,VoiceFamily::Sv2,curves,None).unwrap().unwrap();
+        assert!(controls.sample_styles(&names,VocalModeComponent::Timbre,0.1,0.005,2).unwrap().is_none());
+        assert_eq!(controls.sample_styles(&names,VocalModeComponent::Pitch,0.1,0.005,2).unwrap().unwrap().values,vec![0.3;2]);
+    }
+
+    #[test]
     fn partial_catalogues_keep_stage_order_and_neutral_for_missing_modes(){
         let styles=BTreeMap::from([
             ("Soft".into(),VocalModeValues{pitch:30.,timbre:50.,pronunciation:70.}),
