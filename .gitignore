@@ -7,3 +7,10 @@
 
 # Local downloaded vocal transcription models
 /models/
+
+# Local/private Android starter data and third-party voice packages
+/android/local-assets/
+/private-assets/
+*.sfpk
+*.svpk
+*.nofs
