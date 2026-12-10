@@ -16,6 +16,17 @@ pub fn excitation_frames(
     control: f32,
     voicing_bias: f32,
 ) -> Result<Vec<ExcitationFrame>> {
+    excitation_frames_with_gate(physical, shape_logits, control, voicing_bias, false)
+}
+
+/// Select the source gate independently of the learned voicing condition.
+/// A binary model decision controls LF excitation; its two-hop Hann window
+/// still provides a continuous attack/release. Soft confidence-to-amplitude
+/// conversion remains available for isolated A/B experiments.
+pub(super) fn excitation_frames_with_gate(
+    physical: &Sequence, shape_logits: &Sequence, control: f32,
+    voicing_bias: f32, binary_gate: bool,
+) -> Result<Vec<ExcitationFrame>> {
     #[cfg(feature = "synth-profile")]
     let _profile = crate::synthesis::profiling::span("vocoder.source.excitation_frames");
     let reference = crate::synthesis::execution::reference_dsp();
@@ -59,6 +70,8 @@ pub fn excitation_frames(
             // acoustic predictions taper into one another through overlap-add.
             let voicing = if reference {
                 if frame[0] >= 0.5 { 1.0 } else { 0.0 }
+            } else if binary_gate {
+                binary_voicing(frame[0], voicing_bias)
             } else {
                 source_voicing(frame[0], voicing_bias)
             };
@@ -69,6 +82,10 @@ pub fn excitation_frames(
             })
         })
         .collect()
+}
+
+fn binary_voicing(confidence: f32, bias: f32) -> f32 {
+    if confidence + bias >= 0.5 { 1.0 } else { 0.0 }
 }
 
 fn source_voicing(confidence: f32, bias: f32) -> f32 {
@@ -124,5 +141,31 @@ mod reference_tests {
         let logits = Sequence::zeros(4, 1).unwrap();
         let frames = crate::synthesis::execution::with_native_fixedpoint(|| excitation_frames(&input, &logits, 0.0, 0.0)).unwrap();
         assert_eq!(frames.iter().map(|f| f.voicing).collect::<Vec<_>>(), vec![0.0,1.0,1.0,0.0]);
+    }
+}
+
+#[cfg(test)]
+mod source_gate_tests {
+    use super::*;
+
+    #[test]
+    fn model_gate_avoids_reusing_confidence_as_amplitude() {
+        let confidence = [0.0, 0.35, 0.49, 0.5, 0.55, 0.65, 1.0];
+        let mut physical = Sequence::zeros(confidence.len(), CHANNELS).unwrap();
+        for (row, value) in physical.values.chunks_exact_mut(CHANNELS).zip(confidence) {
+            row[0] = value;
+            row[1] = 220.0;
+        }
+        let logits = Sequence::zeros(confidence.len(), 1).unwrap();
+        crate::synthesis::execution::with_reference_dsp(false, || {
+            let hard = excitation_frames_with_gate(&physical, &logits, 0.0, 0.0, true).unwrap();
+            let soft = excitation_frames_with_gate(&physical, &logits, 0.0, 0.0, false).unwrap();
+            assert_eq!(hard.iter().map(|f| f.voicing).collect::<Vec<_>>(),
+                       [0., 0., 0., 1., 1., 1., 1.]);
+            assert!(soft[1].voicing > 0.0 && soft[4].voicing < 1.0);
+            assert!(hard.iter().zip(&soft).all(|(a,b)| a.f0_hz == b.f0_hz && a.shape == b.shape));
+            assert_eq!(binary_voicing(0.49, 0.02), 1.0);
+            assert_eq!(binary_voicing(0.51, -0.02), 0.0);
+        });
     }
 }

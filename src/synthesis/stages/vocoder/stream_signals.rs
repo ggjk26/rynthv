@@ -8,7 +8,7 @@ use crate::synthesis::{
 };
 
 use super::{
-    excitation::Excitation,
+    excitation::{Excitation, ExcitationFrame},
     gain_filter::GainFilter,
     interpolation::{SpectralFilterConfig, SpectralFilterStream},
     postfilter::Postfilter,
@@ -19,6 +19,7 @@ use super::{
 
 pub(crate) struct SignalStream {
     source: Excitation,
+    modulation_pitch: ModulationPitch,
     gain: GainFilter,
     harmonic_filter: SpectralFilterStream,
     modulated_filter: SpectralFilterStream,
@@ -73,6 +74,7 @@ impl SignalStream {
         })?;
         Ok(Self {
             source,
+            modulation_pitch: ModulationPitch::new(source_mode),
             gain: GainFilter::prepare(stage.tree, stage.modules.coefficients, hop, period)?,
             harmonic_filter: make_filter(stage.modules.harmonic_filter, Component::Primary)?,
             modulated_filter: make_filter(stage.modules.third_filter, Component::Primary)?,
@@ -110,11 +112,9 @@ impl SignalStream {
             queue.push(spectrum)?;
         }
         let excited = self.source.process(&parameters.excitation, end)?;
-        let fundamental = parameters
-            .excitation
-            .iter()
-            .map(|frame| frame.f0_hz)
-            .collect::<Vec<_>>();
+        // Match the source clock during the first release hop, not
+        // the unvoiced placeholder F0. Keep legacy/reference clocks intact.
+        let fundamental = self.modulation_pitch.frequencies(&parameters.excitation);
         let excitation = Sequence::from_values(self.hop, excited.samples)?;
         self.source_harmonic.push(excitation.clone())?;
         self.source_modulated.push(excitation.clone())?;
@@ -203,4 +203,47 @@ fn take_controls(
         ));
     }
     Ok(queue.drain(..frames).collect())
+}
+
+// Same release-hop policy as the desktop source clock.
+struct ModulationPitch {
+    reference: bool,
+    previous_voiced_hz: Option<f32>,
+}
+
+impl ModulationPitch {
+    fn new(reference: bool) -> Self {
+        Self { reference, previous_voiced_hz: None }
+    }
+
+    fn frequencies(&mut self, frames: &[ExcitationFrame]) -> Vec<f32> {
+        frames.iter().map(|frame| {
+            if self.reference {
+                return frame.f0_hz;
+            }
+            if frame.voicing > 0.0 {
+                self.previous_voiced_hz = Some(frame.f0_hz);
+                frame.f0_hz
+            } else {
+                self.previous_voiced_hz.take().unwrap_or(frame.f0_hz)
+            }
+        }).collect()
+    }
+}
+
+
+#[cfg(test)]
+mod release_pitch_tests {
+    use super::*;
+    #[test]
+    fn unvoiced_release_uses_previous_frequency_once_and_survives_chunks() {
+        let frames = [(220., 1.), (240., 1.), (80., 0.), (90., 0.), (330., 1.)]
+            .map(|(f0_hz, voicing)| ExcitationFrame { f0_hz, voicing, shape: 1.0 });
+        let mut clock = ModulationPitch::new(false);
+        let mut actual = clock.frequencies(&frames[..2]);
+        actual.extend(clock.frequencies(&frames[2..]));
+        assert_eq!(actual, [220., 240., 240., 90., 330.]);
+        assert_eq!(ModulationPitch::new(true).frequencies(&frames),
+                   [220., 240., 80., 90., 330.]);
+    }
 }

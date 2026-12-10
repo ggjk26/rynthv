@@ -27,6 +27,7 @@ pub(crate) struct ParameterStream<'a> {
     pub(crate) runtime: ModelRuntime<'a>,
     positional: Option<GruState>,
     heads: SpectralHeads,
+    binary_source_gate: bool,
     input_frames: usize,
     output_frames: usize,
     finished: bool,
@@ -51,7 +52,12 @@ impl<'a> ParameterStream<'a> {
         let positional = stage.positional.as_ref().map(|model| model.new_state());
         let harmonic_channels = GainFilter::factors(stage.tree, stage.modules.coefficients)?.len() * 2;
         let runtime = ModelRuntime::new(stage.tree);
+        // Freeze the source decision at stream construction, so different
+        // chunks cannot select different policies. Reference DSP continues
+        // to ignore calibration bias as before.
+        let binary_source_gate = std::env::var("RYNTHV_VOCODER_SOFT_VOICING").as_deref() != Ok("1");
         Ok(Self {
+            binary_source_gate,
             stage,
             runtime,
             positional,
@@ -89,8 +95,12 @@ impl<'a> ParameterStream<'a> {
         }
         physical.validate()?;
         let metadata = metadata::from_timbre(controls, physical.frames)?;
+        // Match the 13-child NHV reference and desktop path: only the
+        // LF decision is binary; the learned heads retain confidence.
+        let legacy_nhv = self.stage.positional.is_none();
         let normalized = self.stage.condition.normalize_with_voicing(
-            physical, self.stage.binary_voicing_condition && !crate::synthesis::execution::reference_dsp(),
+            physical, !legacy_nhv && self.stage.binary_voicing_condition
+                && !crate::synthesis::execution::reference_dsp(),
         )?;
         if voice_controls.is_some_and(|values| values.len() != physical.frames) {
             return Err(VoiceError::new(
@@ -187,11 +197,12 @@ impl<'a> ParameterStream<'a> {
             }
         }
         let logits = self.logits.take(source_frames)?;
-        self.excitation.extend(source::excitation_frames(
+        self.excitation.extend(source::excitation_frames_with_gate(
             &physical,
             &logits,
             self.stage.calibration.shape,
             self.stage.calibration.voicing,
+            self.binary_source_gate,
         )?);
         let output = self.take_ready(final_batch)?;
         self.finished = final_batch;
