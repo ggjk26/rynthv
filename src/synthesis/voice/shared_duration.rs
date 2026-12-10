@@ -51,3 +51,91 @@ pub(super) fn selected(path: Option<&Path>) -> Result<Option<(Arc<Archive>, Stri
         archive.map(|archive| (archive, "bundled-duration.dnni".to_owned()))
     })
 }
+
+
+/// Read-only preflight for a standalone, authenticated SV2 duration archive.
+/// This prepares the actual indexed module tree, not the Flat DDS reader.
+/// No identity is guessed and no voice weights or conditions are returned.
+pub fn probe_native_duration(path: &Path) -> Result<serde_json::Value> {
+    use crate::synthesis::stages::{
+        compatible_duration::CompatibleDurationStage,
+        duration::frontend,
+    };
+    use super::{PreparedTree, tree::ModuleTree};
+    let archive = load(path)?;
+    let index = archive.index(DURATION_ID)
+        .ok_or_else(|| VoiceError::new("SV2 Duration resource not found"))?;
+    let tree = ModuleTree::parse(&archive.read(index, None)?, &archive)?;
+    let depth = tree.maximum_depth;
+    let prepared = PreparedTree::prepare(Arc::clone(&archive), &tree)?;
+    let root = prepared.node(prepared.root_index())?;
+    let family = duration_family(root.type_id, root.children.len())?;
+    match family {
+        "sv2_compatible_v1" => CompatibleDurationStage::validate(&prepared)?,
+        "sv2_native_v2" => {
+            // The prepared tree has already checked native input projection
+            // dimensions. Check the typed frontend without executing a
+            // synthetic identity or claiming real-voice inference.
+            frontend::prepare_explicit(&prepared, &[])?;
+            let node = prepared.node(root.children[0])?;
+            for &normalizer in &node.children[2..] {
+                if prepared.range_normalizer(normalizer)?.channels() != 1 {
+                    return Err(VoiceError::new("SV2 duration normalizer requires one channel"));
+                }
+            }
+        }
+        _ => unreachable!("validated duration family"),
+    }
+    let summary = prepared.summary();
+    let projection = prepared.affine(root.children[5])?;
+    Ok(serde_json::json!({
+        "path": path,
+        "bytes": archive.file_bytes(),
+        "sha256": archive.sha256.clone(),
+        "archive_verified": true,
+        "duration_resource_found": true,
+        "family": family,
+        "root_type": super::hex(&root.type_id),
+        "root_children": root.children.len(),
+        "graph_nodes": summary.nodes,
+        "maximum_depth": depth,
+        "feature_width": projection.input_channels(),
+        "context_width": projection.output_channels(),
+        "duration_input": summary.duration_input,
+        "phone_sets": summary.phone_sets,
+        "tensor_shapes": summary.tensor_shapes,
+        "prepared_operator_counts": summary.prepared_operator_counts,
+        "state": "structure_checked",
+        "identity_required": true,
+        "inference_verified": false,
+        "synthesis_supported": false,
+        "note": "Authenticated archive and typed duration structure checked; matching voice, actual saved identity, and score inference are still required."
+    }))
+}
+
+fn duration_family(root: [u8; 16], children: usize) -> Result<&'static str> {
+    use crate::synthesis::stages::compatible_duration::ROOT_TYPE_ID;
+    match (root, children) {
+        (ROOT_TYPE_ID, 9) => Ok("sv2_compatible_v1"),
+        (super::DURATION_ROOT_TYPE_ID, 14) => Ok("sv2_native_v2"),
+        _ => Err(VoiceError::new(format!(
+            "Unsupported SV2 Duration root {} with {children} children",
+            super::hex(&root)
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_duration_family_requires_matching_root_and_child_count() {
+        let compatible = crate::synthesis::stages::compatible_duration::ROOT_TYPE_ID;
+        let native = super::super::DURATION_ROOT_TYPE_ID;
+        assert_eq!(duration_family(compatible, 9).unwrap(), "sv2_compatible_v1");
+        assert_eq!(duration_family(native, 14).unwrap(), "sv2_native_v2");
+        assert!(duration_family(compatible, 14).is_err());
+        assert!(duration_family(native, 9).is_err());
+        assert!(duration_family([0; 16], 14).is_err());
+    }
+}

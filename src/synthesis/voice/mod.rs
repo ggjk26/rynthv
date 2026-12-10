@@ -25,6 +25,7 @@ mod preparation;
 mod prepared;
 mod sidecar;
 mod shared_duration;
+pub use shared_duration::probe_native_duration;
 pub mod session_identity;
 mod stream;
 mod tensor;
