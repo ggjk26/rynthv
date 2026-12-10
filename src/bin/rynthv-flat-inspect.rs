@@ -1,6 +1,6 @@
 //! Inspect Flat metadata and run experimental inline DDS inference.
 use rynthv::synthesis::voice::{
-    VoiceCatalog,
+    VoiceCatalog, probe_native_duration,
     flat::{FlatManifest, FlatTimedScore, FlatVoice, probe::probe_model_path},
 };
 use serde_json::json;
@@ -35,6 +35,7 @@ fn inspect() -> Result<(), String> {
     let mut style = None;
     let mut probe_models = false;
     let mut probe_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut native_duration_files: Vec<PathBuf> = Vec::new();
     let mut args = env::args_os().skip(1);
     while let Some(argument) = args.next() {
         let argument_text = argument.to_string_lossy();
@@ -55,6 +56,7 @@ fn inspect() -> Result<(), String> {
             println!(
                 "直接预检：rynthv-flat-inspect --probe-file <acoustic|duration|f0|vocoder> <路径>（可重复）"
             );
+            println!("原生 SV2 时长预检：rynthv-flat-inspect --probe-native-duration <文件>（可重复；不猜测声库身份条件）");
             return Ok(());
         }
         if argument_text == "--models" {
@@ -89,6 +91,9 @@ fn inspect() -> Result<(), String> {
                     .and_then(|arg| arg.into_string().ok())
                     .ok_or("--style 需要一个唱法名")?,
             );
+        } else if argument_text == "--probe-native-duration" {
+            native_duration_files.push(PathBuf::from(args.next()
+                .ok_or("--probe-native-duration 需要模型文件路径")?));
         } else if argument_text == "--probe-file" {
             let role = args
                 .next()
@@ -109,6 +114,30 @@ fn inspect() -> Result<(), String> {
         } else {
             return Err("只能指定一个声库路径".to_owned());
         }
+    }
+    if !native_duration_files.is_empty() {
+        if path.is_some() || models.is_some() || timing.is_some()
+            || phonesets.is_some() || score_request.is_some() || style.is_some()
+            || probe_models || !probe_files.is_empty()
+        {
+            return Err("--probe-native-duration 是独立模式".into());
+        }
+        let reports: Vec<_> = native_duration_files.iter().map(|path| {
+            match probe_native_duration(path) {
+                Ok(report) => report,
+                Err(error) => json!({
+                    "path": path,
+                    "state": "rejected",
+                    "details": error.to_string(),
+                    "inference_verified": false,
+                    "synthesis_supported": false,
+                }),
+            }
+        }).collect();
+        return print_json(&json!({
+            "kind": "sv2-native-duration-preflight",
+            "models": reports,
+        }));
     }
     if !probe_files.is_empty() {
         if path.is_some()
