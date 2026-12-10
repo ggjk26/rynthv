@@ -157,17 +157,13 @@ impl SpectralControlFilter {
             *target = value[0].hypot(value[1]).max(f32::MIN_POSITIVE).ln();
         }
         if warp {
-            // The excitation supplies F0. Anchoring the envelope at F0
-            // freezes low vowel formants (e.g. /i/, /u/) and makes the
-            // transformation fluctuate with vibrato. Anchor only the
-            // sub-bass envelope, independently of the excitation pitch.
-            // A held Gender value reuses the inverse map in every filter frame.
-            // Recompute for every distinct value, so automation is not quantized.
+            // Worldline-inspired inverse envelope sampling, with a smooth
+            // high-band return to identity for the learned NHV filters.
+            // F0 is not involved. Cache exact (unquantized) frame ratios.
             if self.warp_ratio != Some(voice.formant_ratio) {
-                let last=self.frequencies[count-1];
-                let (output_hz,input_hz)=formant_anchors(last,voice.formant_ratio);
-                for (position,&frequency) in self.warp_positions.iter_mut().zip(&self.frequencies) {
-                    *position=piecewise(&output_hz,&input_hz,frequency)*count as f32/self.nyquist_hz;
+                let map = FormantMap::new(self.frequencies[count - 1], voice.formant_ratio);
+                for (position, &frequency) in self.warp_positions.iter_mut().zip(&self.frequencies) {
+                    *position = map.input_hz(frequency) * count as f32 / self.nyquist_hz;
                 }
                 self.warp_ratio=Some(voice.formant_ratio);
             }
@@ -279,33 +275,63 @@ fn adjusted_shape(shape: f32, control: f32) -> f32 {
     (((difference + original + 6.7906) / -3.1276).exp() - 0.0749).clamp(0.1, 3.0)
 }
 
-// Inverse map: at the shifted output resonance, read the original
-// resonance. Preserve the established 4/8 kHz anchors for ordinary
-// settings; give extreme upward shifts room to taper back to Nyquist.
-fn formant_anchors(last:f32,ratio:f32)->([f32;5],[f32;5]){
-    let nominal_upper=8000.0_f32.min(last*0.9);
-    let middle=4000.0_f32.min(nominal_upper*0.8);
-    // Preserve DC and sub-bass, but let the low first formant move.
-    // 80 Hz is a conservative engineering anchor, not an SVS measurement.
-    let low=80.0_f32.min(middle*0.05);
-    let desired=middle*ratio;
-    let upper=nominal_upper.max((desired*1.15).min(last*0.95));
-    let shifted=desired.clamp(low+(upper-low)*0.001,upper-(upper-low)*0.001);
-    ([0.0,low,shifted,upper,last],[0.0,low,middle,upper,last])
+// Inverse frequency mapping inspired by OpenUtau WORLDLINE ShiftGender:
+// https://github.com/openutau/OpenUtau/blob/master/cpp/worldline/model/effects.cpp
+// Unlike WORLD's clamped power-envelope sampling, the learned NHV log
+// magnitude envelope must not repeat the last bin over a broad high band.
+// Keep the established ratio calibration, use exact reciprocal scaling in
+// the formant band, then return smoothly and monotonically to identity.
+// The transition integrates positive slopes with short linear ramps;
+// both boundary derivatives match their adjoining regions.
+struct FormantMap {
+    ratio: f64,
+    knee_in: f64,
+    knee_out: f64,
+    upper: f64,
+    ramp: f64,
+    middle_slope: f64,
 }
 
-fn piecewise(x: &[f32; 5], y: &[f32; 5], value: f32) -> f32 {
-    if value <= x[0] {
-        return y[0];
+impl FormantMap {
+    fn new(last: f32, ratio: f32) -> Self {
+        let last = f64::from(last);
+        let ratio = f64::from(ratio);
+        let knee_in = 4000.0_f64.min(last * 0.5 / ratio.max(1.0));
+        let knee_out = knee_in * ratio;
+        let upper = last.min(8000.0_f64.max(1.5 * knee_in.max(knee_out)));
+        let span = upper - knee_out;
+        let rise = upper - knee_in;
+        let start_slope = 1.0 / ratio;
+        let ramp = (span * 0.25).min(rise / (2.0 * (start_slope + 1.0)));
+        let middle_slope = if span > 0.0 {
+            (rise - 0.5 * ramp * (start_slope + 1.0)) / (span - ramp)
+        } else {
+            1.0
+        };
+        Self { ratio, knee_in, knee_out, upper, ramp, middle_slope }
     }
-    let mut lower = 0;
-    while lower + 1 < x.len() && x[lower + 1] < value {
-        lower += 1;
+
+    fn input_hz(&self, output: f32) -> f32 {
+        let x = f64::from(output);
+        if self.ratio == 1.0 || x >= self.upper || self.upper == 0.0 {
+            return output;
+        }
+        if x <= self.knee_out {
+            return (x / self.ratio) as f32;
+        }
+        let t = x - self.knee_out;
+        let end = self.upper - x;
+        let start = 1.0 / self.ratio;
+        let m = self.middle_slope;
+        let value = if t < self.ramp {
+            self.knee_in + t * (start + 0.5 * (m - start) * t / self.ramp)
+        } else if end < self.ramp {
+            self.upper - end * (1.0 + 0.5 * (m - 1.0) * end / self.ramp)
+        } else {
+            self.knee_in + 0.5 * self.ramp * (start + m) + (t - self.ramp) * m
+        };
+        value as f32
     }
-    if lower + 1 == x.len() {
-        return y[lower];
-    }
-    (value - x[lower]) * (y[lower + 1] - y[lower]) / (x[lower + 1] - x[lower]) + y[lower]
 }
 
 fn uniform(values: &[f32], position: f32) -> f32 {
@@ -368,21 +394,51 @@ mod tests {
 
     #[test]
     fn formant_mapping_is_neutral_continuous_and_ordered() {
-        for last in [7950.0,11950.0,23953.125] {
-            let (out,input)=formant_anchors(last,1.0);
-            assert_eq!(out,input);
-            for ratio in [0.368,0.6065,0.99,1.01,1.6487,2.718] {
-                let (out,input)=formant_anchors(last,ratio);
-                assert!(out.windows(2).all(|w|w[0]<w[1]));
-                assert!(input.windows(2).all(|w|w[0]<w[1]));
-                assert!((piecewise(&out,&input,out[2])-input[2]).abs()<0.01);
-                assert!((piecewise(&out,&input,out[4])-out[4]).abs()<0.01);
-                assert_eq!(out[2]<input[2],ratio<1.0);
-                let mut previous=0.0;
-                for i in 1..=1000{
-                    let value=piecewise(&out,&input,last*i as f32/1000.0);
-                    assert!(value>previous);
-                    previous=value;
+        for last in [7950.0, 11950.0, 23953.125] {
+            let neutral = FormantMap::new(last, 1.0);
+            for i in 0..=1000 {
+                let hz = last * i as f32 / 1000.0;
+                assert_eq!(neutral.input_hz(hz), hz);
+            }
+            for ratio in [0.368, 0.6065, 0.99, 1.01, 1.6487, 2.718] {
+                let map = FormantMap::new(last, ratio);
+                assert_eq!(map.input_hz(0.0), 0.0);
+                assert_eq!(map.input_hz(last), last);
+                for fraction in [0.1, 0.5, 1.0] {
+                    let input = map.knee_in as f32 * fraction;
+                    assert!((map.input_hz(input * ratio) - input).abs() < 0.01);
+                }
+                let mut previous = 0.0;
+                for i in 1..=1000 {
+                    let value = map.input_hz(last * i as f32 / 1000.0);
+                    assert!(value > previous && value <= last);
+                    previous = value;
+                }
+                for boundary in [map.knee_out, map.knee_out + map.ramp,
+                                 map.upper - map.ramp, map.upper] {
+                    let h = 0.5_f32;
+                    let x = boundary as f32;
+                    let l = (map.input_hz(x) - map.input_hz(x - h)) / h;
+                    let r = (map.input_hz(x + h) - map.input_hz(x)) / h;
+                    assert!((l-r).abs() < 0.02, "ratio {ratio}, hz {x}: {l} vs {r}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gender_preserves_flat_envelopes_in_both_components() {
+        for component in [Component::Primary, Component::Secondary] {
+            let mut filter = SpectralControlFilter::new(component, 48000, 1024);
+            for ratio in [0.368, 0.6065, 0.999, 1.0, 1.001, 1.6487, 2.718] {
+                let mut spectrum = vec![[0.3, -0.4]; 513];
+                filter.apply(&mut spectrum, SpectralControl {
+                    voice: VoiceControl { formant_ratio: ratio, ..VoiceControl::default() },
+                    f0_hz: 440.0, shape: 1.0,
+                }).unwrap();
+                for value in spectrum {
+                    assert!((value[0] - 0.3).abs() < 1e-6);
+                    assert!((value[1] + 0.4).abs() < 1e-6);
                 }
             }
         }
