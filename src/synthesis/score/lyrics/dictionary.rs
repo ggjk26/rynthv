@@ -286,22 +286,64 @@ impl Dictionary {
     }
 }
 
+// Keep illegal onset prefixes with the preceding vowel. ARPABET only;
+// a heuristic, not a stress-aware or morphological syllabifier.
+fn english_onset(phones: &[String]) -> bool {
+    let p = |i: usize| phones[i].as_str();
+    match phones.len() {
+        0 => true,
+        1 => matches!(p(0), "b" | "ch" | "d" | "dh" | "f" | "g" | "hh" |
+            "jh" | "k" | "l" | "m" | "n" | "p" | "r" | "s" | "sh" |
+            "t" | "th" | "v" | "w" | "y" | "z" | "zh"),
+        2 => matches!((p(0), p(1)),
+            ("s", "p" | "t" | "k" | "m" | "n" | "l" | "w" | "f" | "y") |
+            ("p" | "b" | "k" | "g" | "f", "l" | "r") |
+            ("t" | "d" | "th" | "sh", "r") |
+            ("t" | "d" | "k" | "g" | "th" | "hh", "w") |
+            ("p" | "b" | "t" | "d" | "k" | "g" | "f" | "v" | "m" | "n" | "hh", "y")),
+        3 => matches!((p(0), p(1), p(2)),
+            ("s", "p" | "k", "l" | "r" | "y") | ("s", "t", "r" | "w" | "y") |
+            ("s", "k", "w")),
+        _ => false,
+    }
+}
+
 fn split_nuclei(phones: Phones, nuclei: &[String]) -> Vec<Phones> {
-    let positions: Vec<_> = phones
-        .iter()
-        .enumerate()
-        .filter_map(|(i, phone)| nuclei.contains(phone).then_some(i))
-        .collect();
+    let positions: Vec<_> = phones.iter().enumerate()
+        .filter_map(|(i, phone)| nuclei.contains(phone).then_some(i)).collect();
     let mut start = 0;
     let mut result = Vec::new();
-    for &index in positions.iter().take(positions.len().saturating_sub(1)) {
-        result.push(phones[start..=index].to_vec());
-        start = index + 1;
+    for pair in positions.windows(2) {
+        let next = pair[1];
+        let boundary = (pair[0]+1..=next)
+            .find(|&i| english_onset(&phones[i..next])).unwrap_or(next);
+        result.push(phones[start..boundary].to_vec());
+        start = boundary;
     }
     if start < phones.len() {
         result.push(phones[start..].to_vec());
     }
     result
+}
+
+#[cfg(test)]
+mod english_onset_tests {
+    use super::*;
+    #[test]
+    fn illegal_onsets_keep_coda_without_dropping_phones() {
+        let nuclei = ["ih", "ae", "ah", "ow"].map(str::to_owned);
+        for expected in [
+            vec![vec!["s","ih","ng"],vec!["ih","ng"]],
+            vec![vec!["ae","t"],vec!["l","ah","s"]],
+            vec![vec!["hh","ah"],vec!["l","ow"]],
+            vec![vec!["ae","k"],vec!["s","t","r","ah"]],
+        ] {
+            let expected: Vec<Phones> = expected.into_iter()
+                .map(|row| row.into_iter().map(str::to_owned).collect()).collect();
+            let input: Phones = expected.iter().flatten().cloned().collect();
+            assert_eq!(split_nuclei(input, &nuclei), expected);
+        }
+    }
 }
 
 #[derive(Default)]

@@ -328,7 +328,7 @@ pub(crate) fn automatic_articulation(record:&DurationRecord)->bool {
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum ArticulationClass { Vowel, Consonant, Barrier, Other }
+pub(crate) enum ArticulationClass { Vowel, Consonant, SustainedConsonant, Barrier, Other }
 
 pub(crate) fn articulation_classes(tree:&PreparedTree,record:&DurationRecord)->Result<Vec<ArticulationClass>> {
     record.phones.iter().map(|phone|{
@@ -339,6 +339,9 @@ pub(crate) fn articulation_classes(tree:&PreparedTree,record:&DurationRecord)->R
         } else {
             match p.source_class {
                 Some("vowel"|"diphthong")=>ArticulationClass::Vowel,
+                Some("fricative"|"affricate"|"nasal"|"coda")
+                    if matches!(phone.language.as_str(), "mandarin" | "english")
+                        => ArticulationClass::SustainedConsonant,
                 Some("stop"|"fricative"|"affricate"|"nasal"|"coda"|"semivowel"|"liquid")=>ArticulationClass::Consonant,
                 _=>ArticulationClass::Other,
             }
@@ -346,7 +349,7 @@ pub(crate) fn articulation_classes(tree:&PreparedTree,record:&DurationRecord)->R
     }).collect()
 }
 
-/// Repair only collapsed or <= one-hop consonants, keeping normal model
+/// Repair collapsed or very short consonants, keeping normal model
 /// predictions unchanged. Borrow from the nearest eligible vowel on either
 /// side in the same uninterrupted segment; preserve a four-hop vowel core.
 /// The caller supplies either integer frame units or continuous seconds.
@@ -358,12 +361,24 @@ pub(crate) fn protect_articulation(lengths:&mut [f64],classes:&[ArticulationClas
         let end=classes[start..].iter().position(|c|*c==ArticulationClass::Barrier)
             .map_or(classes.len(),|i|start+i);
         for i in start..end {
-            if classes[i]!=ArticulationClass::Consonant || lengths[i]>short {continue;}
-            let donor=(start..end).filter(|&j|classes[j]==ArticulationClass::Vowel && lengths[j]>vowel_floor)
-                .min_by_key(|&j|i.abs_diff(j));
-            if let Some(j)=donor {
-                let delta=(target-lengths[i]).min(lengths[j]-vowel_floor);
-                if delta>0.0 {lengths[j]-=delta;lengths[i]+=delta;}
+            let (threshold, goal) = match classes[i] {
+                ArticulationClass::Consonant => (short, target),
+                ArticulationClass::SustainedConsonant => (2.0 * short, target + short),
+                _ => continue,
+            };
+            if lengths[i] > threshold { continue; }
+            // Borrow from multiple eligible donors if the nearest vowel
+            // cannot spare enough time. Never cross a pause.
+            while lengths[i] < goal {
+                let donor = (start..end)
+                    .filter(|&j| classes[j] == ArticulationClass::Vowel && lengths[j] > vowel_floor)
+                    .min_by_key(|&j| i.abs_diff(j));
+                let Some(j) = donor else { break; };
+                let delta = (goal - lengths[i]).min(lengths[j] - vowel_floor);
+                let next = lengths[i] + delta;
+                if delta <= 0.0 || next == lengths[i] { break; }
+                lengths[j] = (lengths[j] - delta).max(vowel_floor);
+                lengths[i] = next;
             }
         }
         start=end;
@@ -453,5 +468,20 @@ mod articulation_tests {
         assert!((seconds[2]-0.01).abs()<1e-12);
         assert_eq!(seconds[3],0.025);
         assert!((seconds.iter().sum::<f64>()-total).abs()<1e-12);
+    }
+}
+
+#[cfg(test)]
+mod sustained_articulation_tests {
+    use super::*;
+    use ArticulationClass::*;
+    #[test]
+    fn multi_donor_repair_preserves_vowel_core_and_pauses() {
+        let mut frames = [5.0, 0.0, 6.0, 0.0, 20.0, 4.0];
+        let classes = [Vowel, SustainedConsonant, Vowel, Barrier, Vowel, SustainedConsonant];
+        let total = frames.iter().sum::<f64>();
+        protect_articulation(&mut frames, &classes, 1.0, 2.0, 4.0);
+        assert_eq!(frames, [4.0, 3.0, 4.0, 0.0, 20.0, 4.0]);
+        assert_eq!(frames.iter().sum::<f64>(), total);
     }
 }
