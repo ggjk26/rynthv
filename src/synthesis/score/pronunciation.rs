@@ -116,30 +116,33 @@ fn read_lyric(
             part
         };
         if !lyric.is_empty() {
-            let mut syllables=frontend.resolve(language,lyric).ok();
-            if language==Language::Mandarin && match syllables.as_ref(){
-                Some(rows)=>!supported_reading(rows,language,tree)?,
-                None=>true,
-            } {
-                // Installed dictionaries can contain symbols from a different
-                // alphabet. Retry native Mandarin before turning a note into sil.
-                syllables=frontend.resolve_builtin_mandarin(lyric).ok();
-            }
-            let Some(mut syllables)=syllables.take() else{
-                eprintln!("RynthV: unresolved {} lyric {lyric:?}",language.id());
-                return Ok(None);
-            };
-            // Existing automatic dictionaries produce legacy tokens. Only
-            // replace missing local spellings through verified aliases.
-            for token in syllables.iter_mut().flatten(){
-                if !supported_phone(&tree.resolve_phone(language.id(),token)?,language,token){
-                    if let Some(mapped)=frontend.input_phone(language,token,Alphabet::Original,tree)?{*token=mapped;}
+            // Try model-local aliases before falling back to a different
+            // dictionary; a valid contextual reading may use old symbols.
+            let mut primary = Some(frontend.resolve(language, lyric));
+            let mut accepted = None;
+            for attempt in 0..(if language == Language::Mandarin { 2 } else { 1 }) {
+                let candidate = if attempt == 0 {
+                    primary.take().expect("primary reading")
+                } else {
+                    frontend.resolve_builtin_mandarin(lyric)
+                };
+                let Ok(mut rows) = candidate else { continue; };
+                for token in rows.iter_mut().flatten() {
+                    if !supported_phone(&tree.resolve_phone(language.id(),token)?,language,token) {
+                        if let Some(mapped) = frontend.input_phone(language,token,Alphabet::Original,tree)? {
+                            *token = mapped;
+                        }
+                    }
+                }
+                if supported_reading(&rows,language,tree)? {
+                    accepted = Some(rows);
+                    break;
                 }
             }
-            if !supported_reading(&syllables,language,tree)?{
-                eprintln!("RynthV: {} lyric {lyric:?} contains unsupported local phonemes",language.id());
+            let Some(mut syllables) = accepted else {
+                eprintln!("RynthV: {} lyric {lyric:?} has no supported local reading", language.id());
                 return Ok(None);
-            }
+            };
             if keep_older_initials && language == Language::Mandarin {
                 super::singing_style::guoyin::restore_initials(lyric, &mut syllables, tree)?;
             }
