@@ -20,6 +20,7 @@ use crate::synthesis::{
 pub struct DynamicFilter {
     frame_samples: usize,
     reference: bool,
+    independent_spectra: bool,
     window_frames: usize,
     fft_size: usize,
     parameter_channels: Option<usize>,
@@ -85,6 +86,11 @@ impl DynamicFilter {
         Ok(Self {
             frame_samples,
             reference: crate::synthesis::execution::reference_dsp(),
+            // Capture the render's quality policy once, including GPU
+            // staging. Precise inference must not mix source rounding
+            // noise into the exponentiated learned cepstral response.
+            independent_spectra: crate::synthesis::execution::kernel()
+                == crate::synthesis::inference::quantized::Kernel::Precise,
             window_frames,
             fft_size,
             parameter_channels: None,
@@ -268,7 +274,8 @@ impl DynamicFilter {
                 let order=i.min(parameters.len()-i);
                 coefficient.abs()*(10.0/(order+1) as f32)
             }).fold(0.0_f32,f32::max);
-            if !separate_spectral_inputs(excitation_peak,cepstrum_peak) && !parameters.is_empty(){
+            if !self.reference && !self.independent_spectra
+                && !separate_spectral_inputs(excitation_peak,cepstrum_peak) && !parameters.is_empty(){
                 let half=parameters.len()/2;
                 for (i,&coefficient) in parameters[..=half].iter().enumerate(){
                     spectrum[i][1]=coefficient*10.0/(i+1) as f32;
@@ -336,7 +343,8 @@ impl DynamicFilter {
                 let order = i.min(parameters.len() - i);
                 coefficient.abs() * (10.0 / (order + 1) as f32)
             }).fold(0.0_f32, f32::max);
-            let separate_fft = self.reference || separate_spectral_inputs(excitation_peak, cepstrum_peak);
+            let separate_fft = self.reference || self.independent_spectra
+                || separate_spectral_inputs(excitation_peak, cepstrum_peak);
             let reuse_response = separate_fft && !self.reference && self.cached_response_valid;
             if !reuse_response && !parameters.is_empty() {
                 let half = parameters.len() / 2;
@@ -544,6 +552,31 @@ mod tests {
         assert_eq!(cached.process(&params, &source, &[], true).unwrap().values,
             uncached.process(&params, &source, &[], true).unwrap().values);
         assert!(!same_coefficients(&[0.0], &[-0.0]));
+    }
+
+    #[test]
+    fn quality_response_does_not_depend_on_excitation_amplitude() {
+        use crate::synthesis::{execution, inference::quantized::Kernel};
+        let hop = 240;
+        let params = Sequence::from_values(4, vec![0.11, -0.17, 0.04, 0.09]).unwrap();
+        let control = [SpectralControl {
+            voice: VoiceControl::default(), f0_hz: 220.0, shape: 1.0,
+        }];
+        let render = |gain: f32| {
+            let mut filter = execution::with_kernel(Kernel::Precise, ||
+                DynamicFilter::new(hop, hop * 2, 1024, 48_000, Component::Primary)
+            ).unwrap();
+            assert!(filter.independent_spectra);
+            let source = Sequence::from_values(hop, (0..hop)
+                .map(|i| (i as f32 * 0.13).sin() * gain).collect()).unwrap();
+            let _ = filter.process(&params, &source, &control, false).unwrap();
+            filter.response
+        };
+        assert_eq!(render(0.1), render(1.0));
+        let fast = execution::with_kernel(Kernel::Fixed14, ||
+            DynamicFilter::new(hop, hop * 2, 1024, 48_000, Component::Primary)
+        ).unwrap();
+        assert!(!fast.independent_spectra);
     }
 
     #[test]

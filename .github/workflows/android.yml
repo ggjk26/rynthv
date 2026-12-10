@@ -31,7 +31,7 @@ jobs:
         with:
           # Mobile pushes/PRs test the event revision. Manual runs on desktop
           # refs and tagged releases use the explicitly pinned mobile source.
-          ref: ${{ (github.ref == 'refs/heads/mobile/android-landscape' || github.base_ref == 'mobile/android-landscape' || github.head_ref == 'mobile/android-landscape') && github.sha || 'fbf6ba98e6066e7ad25feb59019ab99943a13cc8' }}
+          ref: ${{ (github.ref == 'refs/heads/mobile/android-landscape' || github.base_ref == 'mobile/android-landscape' || github.head_ref == 'mobile/android-landscape') && github.sha || '37a162a7a56ad1ece392a8e7282c743638966cbc' }}
           persist-credentials: false
       - name: Record Android source revision
         run: git rev-parse HEAD

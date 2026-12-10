@@ -207,3 +207,23 @@ it changes the LF gate alone, not the old Android neural conditioning or
 release clock. It does not override reference DSP. A value of 1 restores
 soft source confidence conversion, including for the legacy NHV topology.
 Do not infer improved perceptual quality solely from larger periodic RMS.
+
+## Independent spectral transforms in quality mode
+
+Precise rendering now transforms the real excitation and real learned
+cepstrum independently. Fixed14 retains the packed FFT fast path when
+its existing input balance test permits. CUDA forward staging uses the
+same captured policy as CPU processing; it must not pack the cepstrum
+when the downstream response is independently computed. The desktop
+independent learned-response cache remains valid across voice automation.
+No gain, EQ, excitation or learned model coefficients are changed here.
+There may be an additional FFT per changing filter response in quality
+mode; performance and actual listening differences require measurement.
+
+The desktop `render-score` JSON report also includes native primary /
+secondary correlation, actual mixed RMS, mixed-to-incoherent power and
+normalized first-difference energy for each component. The latter is a
+broadband high-frequency proxy, not a calibrated spectral band or
+perceptual sharpness metric. Negative correlation can reveal cancellation
+but is not automatically a bug: compare the same voice and score against
+a trusted reference before altering the learned branch balance.

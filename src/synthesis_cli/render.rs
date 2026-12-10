@@ -118,14 +118,23 @@ pub fn run(
     let secondary_power = power(secondary);
     let count = primary.len().max(1) as f64;
     let total_power = primary_power + secondary_power;
+    let cross = component_cross(primary, secondary);
+    let mixed_power = (total_power + 2.0 * cross).max(0.0);
     Ok(json!({
         "native_components": {
             "primary_rms": (primary_power / count).sqrt(),
             "secondary_rms": (secondary_power / count).sqrt(),
             "secondary_power_fraction": if total_power > 0.0 { secondary_power / total_power } else { 0.0 },
+            "mixed_rms": (mixed_power / count).sqrt(),
+            "primary_secondary_correlation": correlation(cross, primary_power, secondary_power),
+            "mixed_to_incoherent_power_db": if total_power > 0.0 {
+                Some(10.0 * (mixed_power / total_power).max(1e-12).log10())
+            } else { None },
+            "primary_difference_power_fraction": difference_power_fraction(primary, output.audio.layout().channels() as usize),
+            "secondary_difference_power_fraction": difference_power_fraction(secondary, output.audio.layout().channels() as usize),
             "primary_peak": primary.iter().fold(0.0_f32, |p, v| p.max(v.abs())),
             "secondary_peak": secondary.iter().fold(0.0_f32, |p, v| p.max(v.abs())),
-            "note": "Native components are not stereo channels; fraction is computed before summation."
+            "note": "Native components are not stereo channels. Secondary power fraction is computed before summation; correlation and mixed power reveal cancellation. Difference power fraction is mean squared first difference divided by four times mean squared signal, a broadband high-frequency proxy, not band energy or a quality score."
         },
         "wav": args.wav,
         "sample_rate": output.audio.sample_rate(),
@@ -141,4 +150,39 @@ pub fn run(
         "identity_source": if args.duration_identity.is_some() { "explicit model conditioning" } else if voice.family.requires_identity() { "saved RynthV context" } else { "not required" },
         "original_engine_bit_exact_verified": false,
     }))
+}
+
+fn component_cross(a: &[f32], b: &[f32]) -> f64 {
+    a.iter().zip(b).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum()
+}
+
+fn correlation(cross: f64, a: f64, b: f64) -> Option<f64> {
+    let norm = a.sqrt() * b.sqrt();
+    (norm > 0.0).then(|| (cross / norm).clamp(-1.0, 1.0))
+}
+
+fn difference_power_fraction(samples: &[f32], channels: usize) -> Option<f64> {
+    // Compare adjacent samples of the same channel, not interleaved L/R.
+    if channels == 0 || samples.len() <= channels { return None; }
+    let (mut delta, mut energy) = (0.0_f64, 0.0_f64);
+    for (&a, &b) in samples.iter().zip(&samples[channels..]) {
+        let (a, b) = (f64::from(a), f64::from(b));
+        delta += (b - a).powi(2);
+        energy += a*a + b*b;
+    }
+    (energy > 0.0).then(|| (delta / (2.0 * energy)).clamp(0.0, 1.0))
+}
+
+#[cfg(test)]
+mod component_diagnostics_tests {
+    use super::*;
+    #[test]
+    fn detects_cancellation_and_distinguishes_constant_from_alternating() {
+        let a = [1.0, -1.0, 1.0, -1.0];
+        let b = [-1.0, 1.0, -1.0, 1.0];
+        assert_eq!(correlation(component_cross(&a, &b), 4.0, 4.0), Some(-1.0));
+        assert_eq!(difference_power_fraction(&a, 1), Some(1.0));
+        assert_eq!(difference_power_fraction(&[1., -1., 1., -1.], 2), Some(0.0));
+        assert_eq!(difference_power_fraction(&[0.; 4], 1), None);
+    }
 }
