@@ -177,3 +177,33 @@ Regression tests cover A header/embedding, output partitioning, B's tail
 cropping/extension and note rest classification. They are synthetic;
 actual A/B model weights and native acoustic capture are still necessary
 to establish intermediate or PCM equivalence.
+
+## Source voicing isolation (articulation / vocal strength)
+
+The TrainSV NHV implementation in `opensv_train/vocoder.py` derives its LF
+voiced flag from physical channel 0 >= 0.5, while passing the original
+physical features to its learned normalization. The RynthV source now uses
+that threshold by default on both NHV topologies; the existing reference
+scope ignores calibration bias as before. The positional SV2 default is an
+experimental transfer of the reference gate, not a verified native SV2
+capture match. Hann overlap, LF shape, F0 and all learned gains are unchanged.
+Android also preserves continuous legacy neural voicing and uses the prior
+voiced frequency for the first non-reference release hop of modulation.
+
+For a controlled desktop A/B with the same pre-vocoder acoustic frames and
+voice, compare the default source to the previous soft-confidence source:
+
+```powershell
+Remove-Item Env:RYNTHV_VOCODER_SOFT_VOICING -ErrorAction SilentlyContinue
+rynthv-synth render-vocoder --voice VOICE_PATH --input frames.json --wav gate.wav
+$env:RYNTHV_VOCODER_SOFT_VOICING = '1'
+rynthv-synth render-vocoder --voice VOICE_PATH --input frames.json --wav soft.wav
+Remove-Item Env:RYNTHV_VOCODER_SOFT_VOICING
+python scripts/compare_vocal_timbre.py gate.wav soft.wav
+```
+
+The environment switch is process-local and read at stream construction;
+it changes the LF gate alone, not the old Android neural conditioning or
+release clock. It does not override reference DSP. A value of 1 restores
+soft source confidence conversion, including for the legacy NHV topology.
+Do not infer improved perceptual quality solely from larger periodic RMS.

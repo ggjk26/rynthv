@@ -26,6 +26,7 @@ pub(crate) struct ParameterStream<'a> {
     pub(crate) runtime: ModelRuntime<'a>,
     positional: Option<GruState>,
     heads: SpectralHeads,
+    binary_source_gate: bool,
     input_frames: usize,
     output_frames: usize,
     finished: bool,
@@ -49,7 +50,12 @@ impl<'a> ParameterStream<'a> {
         }
         let positional = stage.positional.as_ref().map(|model| model.new_state());
         let runtime = ModelRuntime::new(stage.tree);
+        // Freeze the source decision at stream construction, so different
+        // chunks cannot select different policies. Reference DSP continues
+        // to ignore calibration bias as before.
+        let binary_source_gate = std::env::var("RYNTHV_VOCODER_SOFT_VOICING").as_deref() != Ok("1");
         Ok(Self {
+            binary_source_gate,
             stage,
             runtime,
             positional,
@@ -89,7 +95,7 @@ impl<'a> ParameterStream<'a> {
         let metadata = metadata::from_timbre(controls, physical.frames)?;
         // TrainSV's 13-child NHV keeps the original continuous voicing
         // channel for ALL learned heads (including the residual network).
-        // Only the actual LF source is binary. Keep the positional graph's
+        // Only the actual LF source is binary by default. Keep the positional graph's
         // previous policy until its own model contract is verified.
         let legacy_nhv = self.stage.positional.is_none();
         let normalized = self.stage.condition.normalize_with_voicing(
@@ -190,7 +196,7 @@ impl<'a> ParameterStream<'a> {
             &logits,
             self.stage.calibration.shape,
             self.stage.calibration.voicing,
-            legacy_nhv,
+            self.binary_source_gate,
         )?);
         let output = self.take_ready(final_batch)?;
         self.finished = final_batch;
