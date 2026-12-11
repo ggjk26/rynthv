@@ -345,6 +345,10 @@ impl VoiceInventory {
                         "共享时长模型包含独立声库配置，不能作为 SV2 Duration 注入",
                     ));
                 }
+                let family = inventory.configuration.as_ref()
+                    .ok_or_else(|| VoiceError::new("Missing voice configuration for shared SV2 Duration"))?
+                    .family;
+                super::shared_duration::validate_for_family(&archive, family)?;
                 let (file, trees) = inspect::file(
                     Path::new(&source), &archive,
                 )?;

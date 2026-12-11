@@ -74,6 +74,27 @@ impl<'a> DurationStage<'a> {
     pub fn prepare(tree: &'a PreparedTree, identity: u64) -> Result<Self> {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("duration.prepare");
+        let (configuration, children, width) = Self::validate_structure(tree)?;
+        // Expand only the actual caller-supplied identity.
+        let identity_bits: Vec<f32> = (0..64)
+            .map(|index| ((identity >> (63 - index)) & 1) as f32)
+            .collect();
+        let identity_bias = tree.execute_node(children[6], &identity_bits)?;
+        if identity_bias.len() != width || identity_bias.iter().any(|v| !v.is_finite()) {
+            return Err(VoiceError::new(
+                "Duration identity projection returned invalid conditioning",
+            ));
+        }
+        Ok(Self { tree, children, configuration, identity_bias })
+    }
+
+    /// Validate the same structural contract in catalog diagnostics and
+    /// actual inference, without executing a fabricated identity.
+    pub fn validate(tree: &PreparedTree) -> Result<()> {
+        Self::validate_structure(tree).map(|_| ())
+    }
+
+    fn validate_structure(tree: &PreparedTree) -> Result<(DurationConfiguration, [usize; 14], usize)> {
         let root = tree.node(tree.root_index())?;
         if root.type_id != DURATION_ROOT_TYPE_ID {
             return Err(VoiceError::new(
@@ -97,22 +118,31 @@ impl<'a> DurationStage<'a> {
             input.input_features,
             constant_width,
         )?;
-        // Expand the identity from most significant to least significant bit.
-        let identity_bits: Vec<f32> = (0..64)
-            .map(|index| ((identity >> (63 - index)) & 1) as f32)
-            .collect();
-        let identity_bias = tree.execute_node(children[6], &identity_bits)?;
-        if identity_bias.len() != input.output_features {
-            return Err(VoiceError::new(
-                "Duration identity conditioning width differs from its projection",
-            ));
+        // The native encoder always uses paired sinusoidal features.
+        for width in [configuration.duration_encoding_width, configuration.pitch_encoding_width] {
+            if width < 2 || !width.is_multiple_of(2) {
+                return Err(VoiceError::new("Duration sinusoidal widths must be positive and even"));
+            }
         }
-        Ok(Self {
-            tree,
-            children,
-            configuration,
-            identity_bias,
-        })
+        // Exercise the very same embedding shape reader used in inference.
+        // No real phoneme or voice condition is needed for the shape check.
+        let mut scratch = Vec::new();
+        for (child, width) in [
+            (2, configuration.language_embedding_width),
+            (3, configuration.phone_embedding_width),
+            (4, configuration.position_embedding_width),
+        ] {
+            scratch.clear();
+            encoding::embedding(tree, children[child], 0, usize::from(width), &mut scratch)?;
+        }
+        frontend::prepare_explicit(tree, &[])?;
+        let node = tree.node(children[0])?;
+        for &normalizer in &node.children[2..] {
+            if tree.range_normalizer(normalizer)?.channels() != 1 {
+                return Err(VoiceError::new("SV2 duration normalizer requires one channel"));
+            }
+        }
+        Ok((configuration, children, input.output_features))
     }
 
     pub fn predict_explicit(
