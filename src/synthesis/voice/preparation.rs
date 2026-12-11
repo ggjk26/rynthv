@@ -150,13 +150,7 @@ impl PreparedVoice {
                 Sv1TimbreNetwork::prepare(self.model("timbre")?)?;
             }
             VoiceFamily::Sv2 => {
-                let root = duration.node(duration.root_index())?;
-                if root.type_id != super::DURATION_ROOT_TYPE_ID || root.children.len() != 14 {
-                    return Err(VoiceError::new("Unsupported duration stage structure"));
-                }
-                super::DurationConfiguration::parse(
-                    &duration.resource_bytes(duration.root_index())?,
-                )?;
+                crate::synthesis::stages::duration::DurationStage::validate(duration)?;
                 F0Stage::prepare(self.model("f0")?)?;
                 let timbre = self.model("timbre")?;
                 self.acoustic_style_names()?;

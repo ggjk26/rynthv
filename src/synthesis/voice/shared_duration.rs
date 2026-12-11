@@ -59,7 +59,7 @@ pub(super) fn selected(path: Option<&Path>) -> Result<Option<(Arc<Archive>, Stri
 pub fn probe_native_duration(path: &Path) -> Result<serde_json::Value> {
     use crate::synthesis::stages::{
         compatible_duration::CompatibleDurationStage,
-        duration::frontend,
+        duration::DurationStage,
     };
     use super::{PreparedTree, tree::ModuleTree};
     let archive = load(path)?;
@@ -72,18 +72,7 @@ pub fn probe_native_duration(path: &Path) -> Result<serde_json::Value> {
     let family = duration_family(root.type_id, root.children.len())?;
     match family {
         "sv2_compatible_v1" => CompatibleDurationStage::validate(&prepared)?,
-        "sv2_native_v2" => {
-            // The prepared tree has already checked native input projection
-            // dimensions. Check the typed frontend without executing a
-            // synthetic identity or claiming real-voice inference.
-            frontend::prepare_explicit(&prepared, &[])?;
-            let node = prepared.node(root.children[0])?;
-            for &normalizer in &node.children[2..] {
-                if prepared.range_normalizer(normalizer)?.channels() != 1 {
-                    return Err(VoiceError::new("SV2 duration normalizer requires one channel"));
-                }
-            }
-        }
+        "sv2_native_v2" => DurationStage::validate(&prepared)?,
         _ => unreachable!("validated duration family"),
     }
     let summary = prepared.summary();
@@ -113,6 +102,38 @@ pub fn probe_native_duration(path: &Path) -> Result<serde_json::Value> {
     }))
 }
 
+/// Lightweight family check for an already verified shared archive.
+/// The catalog does not allocate neural weights just to list a voice.
+pub(super) fn validate_for_family(archive: &Archive, family: super::VoiceFamily) -> Result<()> {
+    use super::tree::ModuleTree;
+    let index = archive.index(DURATION_ID)
+        .ok_or_else(|| VoiceError::new("SV2 Duration resource not found"))?;
+    if archive.index(CONFIGURATION_ID).is_some() {
+        return Err(VoiceError::new("Shared duration contains an independent voice configuration"));
+    }
+    let tree = ModuleTree::parse(&archive.read(index, None)?, archive)?;
+    let root = tree.root();
+    let resource = archive.index(root.resource)
+        .ok_or_else(|| VoiceError::new("Duration root resource not found"))?;
+    let prefix = archive.prefix(resource, 16)?;
+    let model_family = duration_family(super::array(&prefix, 0)?, root.children.len())?;
+    require_family(model_family, family)
+}
+
+fn require_family(model: &str, family: super::VoiceFamily) -> Result<()> {
+    let expected = match family {
+        super::VoiceFamily::Sv2Compatible => "sv2_compatible_v1",
+        super::VoiceFamily::Sv2 => "sv2_native_v2",
+        super::VoiceFamily::Sv1 => return Err(VoiceError::new("SV1 does not use shared SV2 Duration")),
+    };
+    if model != expected {
+        return Err(VoiceError::new(format!(
+            "SV2 Duration model family mismatch: voice needs {expected}, selected file is {model}"
+        )));
+    }
+    Ok(())
+}
+
 fn duration_family(root: [u8; 16], children: usize) -> Result<&'static str> {
     use crate::synthesis::stages::compatible_duration::ROOT_TYPE_ID;
     match (root, children) {
@@ -128,6 +149,16 @@ fn duration_family(root: [u8; 16], children: usize) -> Result<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_duration_matches_voice_generation_not_filename() {
+        use super::super::VoiceFamily;
+        assert!(require_family("sv2_native_v2", VoiceFamily::Sv2).is_ok());
+        assert!(require_family("sv2_compatible_v1", VoiceFamily::Sv2Compatible).is_ok());
+        assert!(require_family("sv2_native_v2", VoiceFamily::Sv2Compatible).is_err());
+        assert!(require_family("sv2_compatible_v1", VoiceFamily::Sv2).is_err());
+        assert!(require_family("sv2_native_v2", VoiceFamily::Sv1).is_err());
+    }
+
     #[test]
     fn native_duration_family_requires_matching_root_and_child_count() {
         let compatible = crate::synthesis::stages::compatible_duration::ROOT_TYPE_ID;

@@ -21,6 +21,7 @@ OPTIONS: --voice PATH --output REPORT.json
 Omitting --voice uses the voice selected in the saved RynthV synthesis settings.
 --voice names an exact SV2 revision, binary SV1 NOFS, or Flat NOFS-JSON file.
 A voice directory with a single .nofs file is also accepted.
+--sv2-duration FILE supplies a matching missing SV2 Duration stage for this invocation.
 --flat-models DIR overrides the configured Flat models directory.
 --flat-timing FILE overrides the selected Flat Timing model by matching its ID.
 For Flat legacy DNNI v3, set RYNTHV_FLAT_LEGACY_KEY to the local 64-digit hex key.
@@ -140,6 +141,7 @@ impl Args {
                 .filter(|key| {
                     [
                         "--voice",
+                        "--sv2-duration",
                         "--flat-models",
                         "--flat-timing",
                         "--process-id",
@@ -189,6 +191,9 @@ impl Args {
         });
         let mut resources = settings.as_ref().map(SynthesisSettings::voice_resources)
             .unwrap_or_default();
+        if let Some(path) = values.remove("--sv2-duration") {
+            resources.sv2_duration = Some(PathBuf::from(path));
+        }
         if let Some(path) = values.remove("--flat-models") {
             resources.flat_models = Some(PathBuf::from(path));
         }

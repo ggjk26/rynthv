@@ -118,12 +118,19 @@ fn entry(
             apply_configuration(&mut entry, &voice);
             let mut missing = models.missing(voice.model_version);
             if missing.contains(&"时长") {
-                match super::super::shared_duration::selected(duration_override) {
+                let selected = super::super::shared_duration::selected(duration_override)
+                    .and_then(|selected| {
+                        if let Some((archive, _)) = &selected {
+                            super::super::shared_duration::validate_for_family(archive, voice.family)?;
+                        }
+                        Ok(selected)
+                    });
+                match selected {
                     Ok(Some((_, source))) => {
                         missing.retain(|role| *role != "时长");
                         entry
                             .model_dependencies
-                            .push(format!("SV2 Duration：{source}（DNNI 资源身份已验证）"));
+                            .push(format!("SV2 Duration：{source}（DNNI 资源及模型代际已验证）"));
                     }
                     Err(error) => entry
                         .model_dependencies
